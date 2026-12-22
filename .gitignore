@@ -1,8 +1,18 @@
 # Build outputs & local caches
 build/
+dist/
+.cache/
 .godot/
 .godot_pm/
 .gdpmrc
+compile_commands.json
+.vscode/
+.idea/
+*.swp
+*.swo
+.env
+.env.*
+!.env.example
 *.o
 *.obj
 *.a
@@ -11,6 +21,13 @@ build/
 *.dll
 *.exe
 *.wasm
+*.pdb
+*.ilk
+*.exp
+*.tar.gz
+.coverage
+coverage.xml
+*.lcov
 __pycache__/
 *.pyc
 node_modules/

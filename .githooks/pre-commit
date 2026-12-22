@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+CONFLICT_MARKER_PATTERN = re.compile(r"^(<<<<<<< |=======|>>>>>>> )", re.MULTILINE)
+SECRET_PATTERN = re.compile(
+    r"(ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|"
+    r"sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----)"
+)
+PERSONAL_PATH_PATTERN = re.compile("/" + "Users/(?!dev/)[A-Za-z0-9._-]+")
+ALLOWED_TEST_TOKENS = re.compile(r"^(ghp_x+|ghp_dummy_token_for_test)$")
+
+
+def resolve_repo_root() -> Path:
+    output = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
+    return Path(output)
+
+
+def list_staged_files(repo_root: Path) -> list[str]:
+    output = subprocess.check_output(
+        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACM", "-z"],
+        cwd=repo_root,
+    )
+    if not output:
+        return []
+    return [entry.decode("utf-8", errors="surrogateescape") for entry in output.split(b"\x00") if entry]
+
+
+def read_staged_blob(repo_root: Path, relative_path: str) -> bytes:
+    return subprocess.check_output(["git", "show", f":{relative_path}"], cwd=repo_root)
+
+
+def check_staged_content(relative_path: str, raw_bytes: bytes) -> list[str]:
+    errors: list[str] = []
+    if b"\x00" in raw_bytes[:4096]:
+        errors.append(f"{relative_path}: unexpected binary NUL byte in staged file")
+        return errors
+
+    text_content = raw_bytes.decode("utf-8", errors="replace")
+
+    if CONFLICT_MARKER_PATTERN.search(text_content):
+        errors.append(f"{relative_path}: unresolved merge conflict marker detected")
+
+    for line_number, line_text in enumerate(text_content.splitlines(), 1):
+        secret_match = SECRET_PATTERN.search(line_text)
+        if secret_match and not ALLOWED_TEST_TOKENS.fullmatch(secret_match.group(1)):
+            errors.append(f"{relative_path}:{line_number}: potential secret token detected")
+        path_match = PERSONAL_PATH_PATTERN.search(line_text)
+        if path_match:
+            errors.append(f"{relative_path}:{line_number}: personal path leaked ({path_match.group(0)})")
+
+    if relative_path.endswith(".json"):
+        try:
+            json.loads(text_content)
+        except json.JSONDecodeError as error:
+            errors.append(f"{relative_path}: invalid JSON ({error})")
+
+    return errors
+
+
+def main() -> int:
+    repo_root = resolve_repo_root()
+    staged_files = list_staged_files(repo_root)
+    violations: list[str] = []
+
+    for relative_path in staged_files:
+        raw_bytes = read_staged_blob(repo_root, relative_path)
+        violations.extend(check_staged_content(relative_path, raw_bytes))
+
+    if violations:
+        for violation in violations:
+            print(f"[pre-commit] ERROR: {violation}", file=sys.stderr)
+        return 1
+
+    verify_script = repo_root / "scripts" / "verify_local.py"
+    if verify_script.is_file() and os.environ.get("GDPM_SKIP_PRECOMMIT_STATIC") != "1":
+        result = subprocess.run([sys.executable, str(verify_script), "--static-only"], cwd=repo_root)
+        if result.returncode != 0:
+            print("[pre-commit] ERROR: static verification gate failed", file=sys.stderr)
+            return result.returncode
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

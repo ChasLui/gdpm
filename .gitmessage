@@ -1,0 +1,15 @@
+# <type>(<scope>): <subject>
+#
+# Allowed types:
+#   feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert
+#
+# Recommended scopes:
+#   core, cli, gdx, mcp, gdscript, bindings, schemas, docker, ci, github, docs, tests, release
+#
+# Add "!" before ":" for breaking changes, e.g.:
+#   feat(cli)!: change default output format
+#
+# Optional trailers:
+#   Closes #<issue>
+#   Co-authored-by: Name <email>
+#   Signed-off-by: Name <email>

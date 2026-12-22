@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def resolve_repo_root() -> Path:
+    output = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
+    return Path(output)
+
+
+def main() -> int:
+    allow_main_push = os.environ.get("GDPM_ALLOW_MAIN_PUSH") == "1"
+    for raw_line in sys.stdin:
+        parts = raw_line.strip().split()
+        if len(parts) != 4:
+            continue
+        _local_ref, _local_sha, remote_ref, _remote_sha = parts
+        if remote_ref == "refs/heads/main" and not allow_main_push:
+            print(
+                "[pre-push] ERROR: direct push to refs/heads/main is blocked. "
+                "Open a pull request instead, or set GDPM_ALLOW_MAIN_PUSH=1 for an explicit override.",
+                file=sys.stderr,
+            )
+            return 1
+
+    repo_root = resolve_repo_root()
+    verify_script = repo_root / "scripts" / "verify_local.py"
+    if verify_script.is_file() and os.environ.get("GDPM_SKIP_PREPUSH_STATIC") != "1":
+        result = subprocess.run([sys.executable, str(verify_script), "--static-only"], cwd=repo_root)
+        if result.returncode != 0:
+            print("[pre-push] ERROR: static verification gate failed", file=sys.stderr)
+            return result.returncode
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

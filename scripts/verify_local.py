@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Reusable local verification lever for gdpm: static checks, Release build, ASan+UBSan build & T1-T60 suites."""
+import argparse
 import json
 import os
 import re
@@ -9,6 +10,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 SDK_PATH = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+sys.path.insert(0, str(REPO / "scripts"))
+import check_github_hygiene  # noqa: E402
 
 
 def run(cmd, env=None, label=""):
@@ -145,20 +148,33 @@ def static_audit():
             if match_path:
                 raise AssertionError(f"Personal path leaked in {rel_file}:{line_number}: {match_path.group(0)}")
 
+    hygiene_violations = check_github_hygiene.audit_repository(REPO)
+    assert not hygiene_violations, "Git/GitHub hygiene violations:\n" + "\n".join(hygiene_violations)
+
     print(
         f"[PASS] Static audit: {len(schemas)} schemas, {len(gd_files)} GDScript files, "
-        f"{len(c_funcs)} C ABI symbols, 23/23 ERR_* parity (core/catalog/skill), Agent docs & privacy clean"
+        f"{len(c_funcs)} C ABI symbols, 23/23 ERR_* parity (core/catalog/skill), Agent docs, Git/GitHub hygiene & privacy clean"
     )
 
 
+def parse_arguments():
+    parser = argparse.ArgumentParser(description="gdpm local verification gate.")
+    parser.add_argument("--static-only", action="store_true", help="Run only static audit and Git/GitHub hygiene checks.")
+    parser.add_argument("--skip-asan", action="store_true", help="Skip the ASan+UBSan build and test pass.")
+    return parser.parse_args()
+
+
 def main():
+    arguments = parse_arguments()
     clean_env = os.environ.copy()
     clean_env.pop("CMAKE_CXX_COMPILER_LAUNCHER", None)
     clean_env.pop("CMAKE_C_COMPILER_LAUNCHER", None)
 
     static_audit()
+    if arguments.static_only:
+        print("\nSTATIC VERIFICATION GATE PASSED.")
+        return
 
-    # 1. Release build (-Wall -Wextra -Werror) + full 25 suites
     cmake_base = ["cmake", "-S", "core_cpp", "-G", "Ninja"]
     if sys.platform == "darwin" and Path(SDK_PATH).exists():
         cmake_base += [f"-DCMAKE_OSX_SYSROOT={SDK_PATH}"]
@@ -170,6 +186,11 @@ def main():
     run([sys.executable, "tests/test_agent_engineering.py"], env=clean_env, label="Run Release T35-T42")
     run([sys.executable, "tests/test_roadmap_fullstack.py"], env=clean_env, label="Run Release T43-T50")
     run([sys.executable, "tests/test_completeness.py"], env=clean_env, label="Run Release T51-T60")
+    run([sys.executable, "tests/test_git_github_engineering.py"], env=clean_env, label="Run Release T61-T65")
+
+    if arguments.skip_asan:
+        print("\nRELEASE VERIFICATION GATES PASSED (Static + Release T1-T65).")
+        return
 
     asan_dir = Path("/tmp/gdpm_asan_verify")
     asan_flags = "-fsanitize=address,undefined -fno-omit-frame-pointer"
@@ -196,8 +217,9 @@ def main():
     run([sys.executable, "tests/test_agent_engineering.py"], env=asan_env, label="Run ASan+UBSan T35-T42")
     run([sys.executable, "tests/test_roadmap_fullstack.py"], env=asan_env, label="Run ASan+UBSan T43-T50")
     run([sys.executable, "tests/test_completeness.py"], env=asan_env, label="Run ASan+UBSan T51-T60")
+    run([sys.executable, "tests/test_git_github_engineering.py"], env=asan_env, label="Run ASan+UBSan T61-T65")
 
-    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T60 + ASan/UBSan T1-T60).")
+    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T65 + ASan/UBSan T1-T65).")
 
 
 if __name__ == "__main__":

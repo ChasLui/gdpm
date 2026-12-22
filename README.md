@@ -1,10 +1,19 @@
 # gdpm & gdx — Godot 4.7.2 多入口原生包管理器与临时工具运行器
 
+[![CI](https://github.com/ChasLui/gdpm/actions/workflows/ci.yml/badge.svg)](https://github.com/ChasLui/gdpm/actions/workflows/ci.yml)
+[![Security](https://github.com/ChasLui/gdpm/actions/workflows/security.yml/badge.svg)](https://github.com/ChasLui/gdpm/actions/workflows/security.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
 > [!NOTE]
 > **当前状态：一核十一端核心实现已落地并通过自动化测试验证（Implemented & Verified）**
-> 本仓库包含完整设计文档（`docs/`）、7 份 Draft 2020-12 JSON Schema（`schemas/v1/`）、零依赖 C++20 核心与原生二进制（`core_cpp/`：`libgdpm_core` + `gdpm` + `gdx`）、纯 GDScript 兜底插件（`addons/gdpm/`）、五语言绑定（`bindings/`：Python / Node.js / C# .NET / Rust / Go）、Docker OCI 定义（`docker/`）、AI Agent Skill（`skills/gdpm/`）及全量端到端测试套件（`tests/run_all_tests.py`）。
+> 本仓库包含完整设计文档（`docs/`）、7 份 Draft 2020-12 JSON Schema（`schemas/v1/`）、零依赖 C++20 核心与原生二进制（`core_cpp/`：`libgdpm_core` + `gdpm` + `gdx`）、纯 GDScript 兜底插件（`addons/gdpm/`）、五语言绑定（`bindings/`：Python / Node.js / C# .NET / Rust / Go）、Docker OCI 定义（`docker/`）、AI Agent Skill（`skills/gdpm/`）及全量端到端测试套件（`tests/`，`T1–T65`）。
 >
-> **快速构建与全量验证（静态门禁 + Release 60 组测试 + ASan/UBSan 内存安全实测）**：
+> **一键初始化本地 Git 钩子与工程配置**：
+> ```bash
+> python3 scripts/install_git_hooks.py
+> ```
+>
+> **快速构建与全量验证（静态与 Git/GitHub 门禁 + Release 65 组测试 + ASan/UBSan 内存安全实测）**：
 > ```bash
 > python3 scripts/verify_local.py
 > ```

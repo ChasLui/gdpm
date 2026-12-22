@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+import argparse
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+HOOK_NAMES = ("pre-commit", "commit-msg", "pre-push")
+
+GIT_CONFIG_SETTINGS = {
+    "core.hooksPath": ".githooks",
+    "commit.template": ".gitmessage",
+    "blame.ignoreRevsFile": ".git-blame-ignore-revs",
+    "diff.algorithm": "histogram",
+    "merge.conflictstyle": "zdiff3",
+    "rerere.enabled": "true",
+    "fetch.prune": "true",
+    "branch.sort": "-committerdate",
+    "tag.sort": "version:refname",
+}
+
+
+def run_git(repo_root: Path, args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def ensure_executable_hooks(repo_root: Path) -> None:
+    hooks_dir = repo_root / ".githooks"
+    if not hooks_dir.is_dir():
+        return
+    for hook_name in HOOK_NAMES:
+        hook_path = hooks_dir / hook_name
+        if hook_path.is_file():
+            current_mode = hook_path.stat().st_mode
+            hook_path.chmod(current_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH | 0o755)
+
+
+def install_configuration(repo_root: Path) -> int:
+    ensure_executable_hooks(repo_root)
+    for key, value in GIT_CONFIG_SETTINGS.items():
+        run_git(repo_root, ["config", "--local", key, value])
+    print(f"[install_git_hooks] Configured {len(GIT_CONFIG_SETTINGS)} local git settings in {repo_root}")
+    return 0
+
+
+def check_configuration(repo_root: Path) -> int:
+    errors: list[str] = []
+    for key, expected_value in GIT_CONFIG_SETTINGS.items():
+        result = run_git(repo_root, ["config", "--local", "--get", key], check=False)
+        actual_value = result.stdout.strip()
+        if result.returncode != 0 or actual_value != expected_value:
+            errors.append(f"{key}: expected {expected_value!r}, got {actual_value!r}")
+
+    hooks_dir = repo_root / ".githooks"
+    if hooks_dir.is_dir():
+        for hook_name in HOOK_NAMES:
+            hook_path = hooks_dir / hook_name
+            if not hook_path.is_file():
+                errors.append(f"missing hook: {hook_path}")
+            elif not (hook_path.stat().st_mode & stat.S_IXUSR):
+                errors.append(f"hook not executable: {hook_path}")
+
+    if errors:
+        for error in errors:
+            print(f"[install_git_hooks] CHECK FAILED: {error}", file=sys.stderr)
+        return 1
+
+    print(f"[install_git_hooks] All {len(GIT_CONFIG_SETTINGS)} local git settings and hooks verified.")
+    return 0
+
+
+def uninstall_configuration(repo_root: Path) -> int:
+    for key in GIT_CONFIG_SETTINGS:
+        run_git(repo_root, ["config", "--local", "--unset-all", key], check=False)
+    print(f"[install_git_hooks] Removed {len(GIT_CONFIG_SETTINGS)} local git settings in {repo_root}")
+    return 0
+
+
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Install, verify, or remove gdpm local git configuration and hooks.")
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1], help="Target git repository path.")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--check", action="store_true", help="Verify local git config and hook permissions.")
+    mode_group.add_argument("--uninstall", action="store_true", help="Remove configured local git settings.")
+    return parser.parse_args()
+
+
+def main() -> int:
+    arguments = parse_arguments()
+    repo_root = arguments.repo.resolve()
+    if arguments.check:
+        return check_configuration(repo_root)
+    if arguments.uninstall:
+        return uninstall_configuration(repo_root)
+    return install_configuration(repo_root)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+import re
+import sys
+from pathlib import Path
+
+CONVENTIONAL_HEADER_PATTERN = re.compile(
+    r"^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)"
+    r"(\([a-z0-9._/-]+\))?!?: .{1,120}$"
+)
+EXEMPT_HEADER_PATTERNS = (
+    re.compile(r"^Merge "),
+    re.compile(r'^Revert "'),
+    re.compile(r"^(fixup|squash)! "),
+)
+
+
+def extract_subject_line(message_text: str) -> str:
+    for raw_line in message_text.splitlines():
+        stripped_line = raw_line.strip()
+        if not stripped_line or stripped_line.startswith("#"):
+            continue
+        return stripped_line
+    return ""
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("[commit-msg] ERROR: missing commit message file argument", file=sys.stderr)
+        return 1
+
+    message_path = Path(sys.argv[1])
+    if not message_path.is_file():
+        print(f"[commit-msg] ERROR: commit message file not found: {message_path}", file=sys.stderr)
+        return 1
+
+    subject = extract_subject_line(message_path.read_text(encoding="utf-8", errors="replace"))
+    if not subject:
+        print("[commit-msg] ERROR: commit message subject is empty", file=sys.stderr)
+        return 1
+
+    if CONVENTIONAL_HEADER_PATTERN.match(subject):
+        return 0
+    if any(pattern.match(subject) for pattern in EXEMPT_HEADER_PATTERNS):
+        return 0
+
+    print(f"[commit-msg] ERROR: invalid commit subject: {subject!r}", file=sys.stderr)
+    print(
+        "[commit-msg] Expected Conventional Commits format:\n"
+        "  <type>(<optional-scope>)<!>: <description>\n"
+        "Examples:\n"
+        "  feat(cli): add --static-only flag\n"
+        "  fix(cas): handle hardlink permission fallback\n"
+        "  ci(github): pin actions to verified commit SHAs",
+        file=sys.stderr,
+    )
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,50 @@
+name: Bug Report
+description: Report a defect in gdpm, gdx, the MCP server, GDScript fallback, or SDK bindings
+title: "fix(<scope>): "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! For security vulnerabilities, please use [Private Vulnerability Reporting](https://github.com/ChasLui/gdpm/security/advisories/new) instead.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - C++ Native CLI (gdpm / gdx)
+        - MCP Server (gdpm mcp)
+        - Pure GDScript Fallback (addons/gdpm)
+        - GDExtension / libgodot / WASM
+        - Language Binding (Python / Node.js / C# / Rust / Go)
+        - Schemas / Validation
+        - Docker / CI / GitHub Workflows
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Versions
+      placeholder: "gdpm 0.1.0, Godot 4.7.2, OS/Arch"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the observed behavior and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps / command
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output (`--json` envelope if available)
+      description: Remove any tokens or personal paths before pasting.
+      render: json
