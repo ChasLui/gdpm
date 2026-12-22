@@ -3,9 +3,6 @@
 #include <iostream>
 #include <string>
 #include <vector>
-#if !defined(_WIN32)
-#include <unistd.h>
-#endif
 
 int main(int argc, char** argv) {
     auto print_help = []() {
@@ -21,12 +18,7 @@ int main(int argc, char** argv) {
     }
     gdpm::JsonValue req = gdpm::JsonValue::object();
     req.as_object_mut()["command"] = std::string("dlx");
-    req.as_object_mut()["is_tty"] =
-#if !defined(_WIN32)
-        (::isatty(STDIN_FILENO) != 0);
-#else
-        false;
-#endif
+    req.as_object_mut()["is_tty"] = gdpm::is_interactive_stdin();
     bool json_mode = false;
     bool after_dashdash = false;
     gdpm::JsonValue tool_args = gdpm::JsonValue::array();

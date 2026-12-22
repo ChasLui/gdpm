@@ -67,7 +67,59 @@ def static_audit():
     missing_errs = [c for c in err_codes if len(re.findall(rf'"{c}"', cpp_txt)) < 2]
     assert not missing_errs, f"ERR_* codes not emitted in C++ core: {missing_errs}"
 
-    print(f"[PASS] Static audit: {len(schemas)} schemas, {len(gd_files)} GDScript files, {len(c_funcs)} C ABI symbols, 23/23 ERR_* emitted, GDExtension symbol matched")
+    agent_support_txt = (REPO / "core_cpp/src/agent_support.hpp").read_text()
+    remediation_doc_txt = (REPO / "skills/gdpm/references/error-remediation.md").read_text()
+    missing_catalog = [c for c in err_codes if f'"{c}"' not in agent_support_txt]
+    missing_skill_doc = [c for c in err_codes if f"`{c}`" not in remediation_doc_txt]
+    assert not missing_catalog, f"ERR_* codes missing from agent_support.hpp: {missing_catalog}"
+    assert not missing_skill_doc, f"ERR_* codes missing from error-remediation.md: {missing_skill_doc}"
+
+    for required_doc in [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "skills/gdpm/SKILL.md",
+        "skills/gdpm/references/cli-json-schema.md",
+        "skills/gdpm/references/error-remediation.md",
+        "skills/gdpm/references/codemode-recipes.md",
+    ]:
+        assert (REPO / required_doc).exists(), f"Missing Agent guardrail/skill file: {required_doc}"
+    skill_lines = (REPO / "skills/gdpm/SKILL.md").read_text().splitlines()
+    assert skill_lines and skill_lines[0].strip() == "---", "skills/gdpm/SKILL.md missing YAML frontmatter"
+    assert len(skill_lines) <= 200, f"skills/gdpm/SKILL.md exceeds 200 lines ({len(skill_lines)})"
+
+    tracked_out = subprocess.check_output(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+        cwd=REPO,
+        text=True,
+    )
+    secret_pattern = re.compile(
+        r"(ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|"
+        r"sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----)"
+    )
+    personal_path_pattern = re.compile("/" + "Users/(?!dev/)[A-Za-z0-9._-]+")
+    for rel_file in tracked_out.splitlines():
+        if not rel_file.strip():
+            continue
+        file_path = REPO / rel_file
+        if not file_path.is_file():
+            continue
+        raw_bytes = file_path.read_bytes()
+        assert b"\x00" not in raw_bytes[:4096], f"Unexpected binary tracked file: {rel_file}"
+        text_content = raw_bytes.decode("utf-8", errors="replace")
+        for line_number, line_text in enumerate(text_content.splitlines(), 1):
+            match_secret = secret_pattern.search(line_text)
+            if match_secret:
+                token_value = match_secret.group(1)
+                if not re.fullmatch(r"ghp_x+|ghp_dummy_token_for_test", token_value):
+                    raise AssertionError(f"Potential secret in {rel_file}:{line_number}")
+            match_path = personal_path_pattern.search(line_text)
+            if match_path:
+                raise AssertionError(f"Personal path leaked in {rel_file}:{line_number}: {match_path.group(0)}")
+
+    print(
+        f"[PASS] Static audit: {len(schemas)} schemas, {len(gd_files)} GDScript files, "
+        f"{len(c_funcs)} C ABI symbols, 23/23 ERR_* parity (core/catalog/skill), Agent docs & privacy clean"
+    )
 
 
 def main():
@@ -86,8 +138,8 @@ def main():
     run(["cmake", "--build", "build"], env=clean_env, label="Build Release targets (-Werror)")
     run([sys.executable, "tests/run_all_tests.py"], env=clean_env, label="Run Release T1-T17")
     run([sys.executable, "tests/test_advanced.py"], env=clean_env, label="Run Release T18-T34")
+    run([sys.executable, "tests/test_agent_engineering.py"], env=clean_env, label="Run Release T35-T42")
 
-    # 2. ASan + UBSan build + full live sanitizer run on T1-T34
     asan_dir = Path("/tmp/gdpm_asan_verify")
     asan_flags = "-fsanitize=address,undefined -fno-omit-frame-pointer"
     run(
@@ -110,8 +162,9 @@ def main():
     asan_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
     run([sys.executable, "tests/run_all_tests.py"], env=asan_env, label="Run ASan+UBSan T1-T17 (CLI/MCP)")
     run([sys.executable, "tests/test_advanced.py"], env=asan_env, label="Run ASan+UBSan T18-T34")
+    run([sys.executable, "tests/test_agent_engineering.py"], env=asan_env, label="Run ASan+UBSan T35-T42")
 
-    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T34 + ASan/UBSan T1-T34).")
+    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T42 + ASan/UBSan T1-T42).")
 
 
 if __name__ == "__main__":

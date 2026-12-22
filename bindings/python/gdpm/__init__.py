@@ -111,3 +111,121 @@ class GdpmClient:
         if store_dir:
             kw["store_dir"] = store_dir
         return self.exec("store_status", **kw)
+
+    def list(self, **kwargs: Any) -> Dict[str, Any]:
+        return self.exec("list", **kwargs)
+
+    def inspect(self, **kwargs: Any) -> Dict[str, Any]:
+        return self.exec("inspect", **kwargs)
+
+    def search(self, query: str = "", limit: int = 50, cursor: int = 0, **kwargs: Any) -> Dict[str, Any]:
+        return self.exec("search", query=query, limit=limit, cursor=cursor, **kwargs)
+
+    def outdated(self, limit: int = 50, cursor: int = 0, **kwargs: Any) -> Dict[str, Any]:
+        return self.exec("outdated", limit=limit, cursor=cursor, **kwargs)
+
+    def add(self, spec: str, **kwargs: Any) -> Dict[str, Any]:
+        return self.exec("add", spec=spec, **kwargs)
+
+    def remove(self, pkg: str, **kwargs: Any) -> Dict[str, Any]:
+        return self.exec("remove", pkg=pkg, **kwargs)
+
+    def update(self, **kwargs: Any) -> Dict[str, Any]:
+        return self.exec("update", **kwargs)
+
+    def override(self, pkg: str, version: str = "", remove: bool = False, **kwargs: Any) -> Dict[str, Any]:
+        return self.exec("override", pkg=pkg, version=version, remove=remove, **kwargs)
+
+    def eject(self, pkg: str, **kwargs: Any) -> Dict[str, Any]:
+        return self.exec("eject", pkg=pkg, **kwargs)
+
+    def export_prepare(self, **kwargs: Any) -> Dict[str, Any]:
+        return self.exec("export_prepare", **kwargs)
+
+    def store_verify(self, store_dir: Optional[str] = None, fast: bool = False) -> Dict[str, Any]:
+        kw: Dict[str, Any] = {"fast": fast}
+        if store_dir:
+            kw["store_dir"] = store_dir
+        return self.exec("store_verify", **kw)
+
+    def store_prune(self, store_dir: Optional[str] = None, dry_run: bool = True, max_age_days: int = 14, force: bool = False) -> Dict[str, Any]:
+        kw: Dict[str, Any] = {"dry_run": dry_run, "max_age_days": max_age_days, "force": force}
+        if store_dir:
+            kw["store_dir"] = store_dir
+        return self.exec("store_prune", **kw)
+
+    def pack(self, **kwargs: Any) -> Dict[str, Any]:
+        return self.exec("pack", **kwargs)
+
+    def schema(self, target: str = "godot", fmt: str = "jsonschema", out: str = "") -> Dict[str, Any]:
+        kw: Dict[str, Any] = {"target": target, "format": fmt}
+        if out:
+            kw["out"] = out
+        return self.exec("schema", **kw)
+
+    def plan_and_apply(
+        self,
+        allow_tool_scripts: bool = False,
+        allow_editor_plugins: bool = False,
+        allow_gdextensions: bool = False,
+        allow_executables: bool = False,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        plan_res = self.plan(**kwargs)
+        if not plan_res.get("ok"):
+            return plan_res
+        plan_data = plan_res["data"]
+        risk_summary = plan_data.get("risk_summary", {})
+        blocked_risks: Dict[str, Any] = {}
+        if not allow_tool_scripts and risk_summary.get("tool_scripts"):
+            blocked_risks["tool_scripts"] = risk_summary["tool_scripts"]
+        if not allow_editor_plugins and risk_summary.get("editor_plugins"):
+            blocked_risks["editor_plugins"] = risk_summary["editor_plugins"]
+        if not allow_gdextensions and risk_summary.get("gdextensions"):
+            blocked_risks["gdextensions"] = risk_summary["gdextensions"]
+        if not allow_executables and risk_summary.get("executable_paths"):
+            blocked_risks["executable_paths"] = risk_summary["executable_paths"]
+        if blocked_risks:
+            return {
+                "schema_version": 1,
+                "command": "plan_and_apply",
+                "gdpm_version": self.core_version,
+                "ok": False,
+                "exit_code": 5,
+                "duration_ms": plan_res.get("duration_ms", 0),
+                "data": None,
+                "warnings": plan_res.get("warnings", []),
+                "error": {
+                    "code": "ERR_USER_REJECTED",
+                    "message": "Plan contains unapproved risk files; review risk_summary before applying.",
+                    "context": {
+                        "plan_hash": plan_data.get("plan_hash"),
+                        "blocked_risks": blocked_risks,
+                    },
+                    "remediation": [
+                        {
+                            "action": "review_risk_summary",
+                            "description": "Inspect blocked_risks and explicitly allow the approved risk categories.",
+                            "safe_auto": False,
+                        }
+                    ],
+                },
+            }
+        install_res = self.install(**kwargs)
+        if not install_res.get("ok"):
+            return install_res
+        return {
+            "schema_version": 1,
+            "command": "plan_and_apply",
+            "gdpm_version": self.core_version,
+            "ok": True,
+            "exit_code": 0,
+            "duration_ms": plan_res.get("duration_ms", 0) + install_res.get("duration_ms", 0),
+            "data": {
+                "plan_hash": plan_data.get("plan_hash"),
+                "operations": plan_data.get("operations", []),
+                "install": install_res.get("data"),
+            },
+            "warnings": list(plan_res.get("warnings", [])) + list(install_res.get("warnings", [])),
+            "error": None,
+        }

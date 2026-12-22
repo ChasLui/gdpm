@@ -4,7 +4,7 @@
 > **当前状态：一核十一端核心实现已落地并通过自动化测试验证（Implemented & Verified）**
 > 本仓库包含完整设计文档（`docs/`）、7 份 Draft 2020-12 JSON Schema（`schemas/v1/`）、零依赖 C++20 核心与原生二进制（`core_cpp/`：`libgdpm_core` + `gdpm` + `gdx`）、纯 GDScript 兜底插件（`addons/gdpm/`）、五语言绑定（`bindings/`：Python / Node.js / C# .NET / Rust / Go）、Docker OCI 定义（`docker/`）、AI Agent Skill（`skills/gdpm/`）及全量端到端测试套件（`tests/run_all_tests.py`）。
 >
-> **快速构建与全量验证（静态门禁 + Release 31 组测试 + ASan/UBSan 内存安全实测）**：
+> **快速构建与全量验证（静态门禁 + Release 42 组测试 + ASan/UBSan 内存安全实测）**：
 > ```bash
 > python3 scripts/verify_local.py
 > ```
