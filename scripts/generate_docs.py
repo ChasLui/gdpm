@@ -74,10 +74,10 @@ def parse_cli_commands(repo_root: Path) -> list[dict[str, str]]:
     line_pattern = re.compile(r'<<\s*"\s{2}([^"]+)\\n"')
     for match in line_pattern.finditer(help_match.group(1)):
         raw_entry = match.group(1).strip()
-        split_match = re.match(r"^(\S+(?:\s+(?:<[^>]+>|/|\S+))*?)\s{2,}(.+)$", raw_entry)
-        if split_match:
-            usage = split_match.group(1).strip()
-            summary = split_match.group(2).strip()
+        parts = re.split(r"\s{2,}", raw_entry, maxsplit=1)
+        if len(parts) == 2:
+            usage = parts[0].strip()
+            summary = parts[1].strip()
             primary = usage.split()[0].rstrip(",")
             commands.append({"primary": primary, "usage": usage, "summary": summary})
     return commands
