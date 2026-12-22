@@ -1,6 +1,6 @@
-// Entrypoint 9: WebAssembly (Emscripten / WASI Preview 2) Bridge
-// Exports gdpm_wasm_exec over the shared C ABI (import_method automatically degrades to copy).
 #include "../../include/gdpm_c_api.h"
+#include <cstddef>
+#include <cstdlib>
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
@@ -11,6 +11,22 @@
 
 extern "C" {
 
+GDPM_WASM_EXPORT uint32_t gdpm_wasm_abi_version(void) {
+    return gdpm_abi_version();
+}
+
+GDPM_WASM_EXPORT const char* gdpm_wasm_core_version(void) {
+    return gdpm_core_version();
+}
+
+GDPM_WASM_EXPORT void* gdpm_wasm_alloc(size_t size) {
+    return std::malloc(size == 0 ? 1 : size);
+}
+
+GDPM_WASM_EXPORT void gdpm_wasm_free(void* ptr) {
+    std::free(ptr);
+}
+
 GDPM_WASM_EXPORT const char* gdpm_wasm_exec(const char* req_json) {
     static thread_local gdpm_result_t last_res{0, nullptr, 0};
     gdpm_result_free(&last_res);
@@ -20,4 +36,4 @@ GDPM_WASM_EXPORT const char* gdpm_wasm_exec(const char* req_json) {
     return last_res.json_envelope ? last_res.json_envelope : "{}";
 }
 
-} // extern "C"
+}

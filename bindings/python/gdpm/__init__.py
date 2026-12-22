@@ -3,7 +3,10 @@ import json
 import os
 import platform
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
+
+ProgressCallback = Callable[[str, int, int], None]
+_CProgressFn = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p)
 
 
 class _GdpmResult(ctypes.Structure):
@@ -78,10 +81,16 @@ class GdpmClient:
         if getattr(self, "_ctx", None):
             self._lib.gdpm_cancel(self._ctx)
 
-    def exec(self, command: str, **kwargs: Any) -> Dict[str, Any]:
+    def exec(self, command: str, progress_cb: Optional[ProgressCallback] = None, **kwargs: Any) -> Dict[str, Any]:
         payload = {"command": command, "project": self.project, **kwargs}
         raw_req = json.dumps(payload).encode("utf-8")
-        res = self._lib.gdpm_exec_command(self._ctx, raw_req, None, None)
+        c_cb: Any = None
+        if progress_cb is not None:
+            def _trampoline(stage_ptr: bytes, current: int, total: int, _ud: Any) -> None:
+                stage_text = stage_ptr.decode("utf-8", errors="replace") if stage_ptr else ""
+                progress_cb(stage_text, int(current), int(total))
+            c_cb = _CProgressFn(_trampoline)
+        res = self._lib.gdpm_exec_command(self._ctx, raw_req, c_cb, None)
         try:
             raw_json = ctypes.string_at(res.json_envelope, res.json_len).decode("utf-8")
             return json.loads(raw_json)
@@ -91,11 +100,25 @@ class GdpmClient:
     def init(self, **kwargs: Any) -> Dict[str, Any]:
         return self.exec("init", **kwargs)
 
-    def validate(self, file: Optional[str] = None, schema: str = "godot") -> Dict[str, Any]:
-        kw: Dict[str, Any] = {"schema": schema}
+    def validate(self, file: Optional[str] = None, schema: str = "") -> Dict[str, Any]:
+        kw: Dict[str, Any] = {}
+        if schema:
+            kw["schema"] = schema
         if file:
             kw["file"] = file
         return self.exec("validate", **kw)
+
+    def validate_many(self, files: List[str], schema: str = "") -> Dict[str, Any]:
+        kw: Dict[str, Any] = {"files": list(files)}
+        if schema:
+            kw["schema"] = schema
+        return self.exec("validate", **kw)
+
+    def dlx(self, tool: str, **kwargs: Any) -> Dict[str, Any]:
+        return self.exec("dlx", tool=tool, **kwargs)
+
+    def exec_tool(self, tool: str, **kwargs: Any) -> Dict[str, Any]:
+        return self.exec("exec", tool=tool, **kwargs)
 
     def plan(self, **kwargs: Any) -> Dict[str, Any]:
         return self.exec("plan", **kwargs)

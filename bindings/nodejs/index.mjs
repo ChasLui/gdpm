@@ -28,8 +28,11 @@ export class GdpmClient {
     }
   }
 
-  init() { return this.run(["init"]); }
-  validate(file) { return this.run(file ? ["validate", file] : ["validate"]); }
+  init(extra = []) { return this.run(["init", ...extra]); }
+  validate(file, extra = []) { return this.run(file ? ["validate", file, ...extra] : ["validate", ...extra]); }
+  validateMany(files = [], extra = []) { return this.run(["validate", ...files, ...extra]); }
+  dlx(tool, extra = []) { return this.run(["dlx", tool, ...extra]); }
+  execTool(tool, extra = []) { return this.run(["exec", tool, ...extra]); }
   plan(extra = []) { return this.run(["install", "--dry-run", ...extra]); }
   install(extra = []) { return this.run(["install", ...extra]); }
   ciInstall(extra = []) { return this.run(["ci-install", ...extra]); }

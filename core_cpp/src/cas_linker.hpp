@@ -21,6 +21,14 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 namespace gdpm {
@@ -28,7 +36,11 @@ namespace gdpm {
 namespace fs = std::filesystem;
 
 class ScopedFileLock {
+#if !defined(_WIN32)
     int fd_ = -1;
+#else
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+#endif
     std::string path_;
 public:
     ScopedFileLock() = default;
@@ -50,6 +62,26 @@ public:
         }
         return true;
 #else
+        handle_ = ::CreateFileA(
+            path_.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr
+        );
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            err_out = "Cannot open lock file: " + path_;
+            return false;
+        }
+        OVERLAPPED overlapped{};
+        if (!::LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &overlapped)) {
+            ::CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
+            err_out = "LockFileEx failed on: " + path_;
+            return false;
+        }
         return true;
 #endif
     }
@@ -59,6 +91,13 @@ public:
             ::flock(fd_, LOCK_UN);
             ::close(fd_);
             fd_ = -1;
+        }
+#else
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            OVERLAPPED overlapped{};
+            ::UnlockFileEx(handle_, 0, 1, 0, &overlapped);
+            ::CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
         }
 #endif
     }
@@ -362,6 +401,10 @@ inline uint64_t get_link_count(const fs::path& p) {
 #if !defined(_WIN32)
     struct stat st{};
     if (::stat(p.c_str(), &st) == 0) return static_cast<uint64_t>(st.st_nlink);
+#else
+    std::error_code ec;
+    auto count = fs::hard_link_count(p, ec);
+    if (!ec) return static_cast<uint64_t>(count);
 #endif
     return 1;
 }
@@ -372,6 +415,14 @@ inline int64_t file_age_seconds(const fs::path& p) {
     if (::stat(p.c_str(), &st) == 0) {
         auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
         return static_cast<int64_t>(now) - static_cast<int64_t>(st.st_mtime);
+    }
+#else
+    std::error_code ec;
+    auto mtime = fs::last_write_time(p, ec);
+    if (!ec) {
+        auto now_fs = fs::file_time_type::clock::now();
+        auto diff = std::chrono::duration_cast<std::chrono::seconds>(now_fs - mtime).count();
+        return static_cast<int64_t>(diff);
     }
 #endif
     return 0;

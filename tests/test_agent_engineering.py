@@ -257,6 +257,10 @@ def main():
         r8 = mcp_rpc({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "gdpm_apply", "arguments": {"plan_hash": rem_plan_fresh["data"]["plan_hash"]}}})
         rem_apply = json.loads(r8["result"]["content"][0]["text"])
         assert rem_apply["ok"] is True and not (proj / "addons" / "beta_ui").exists()
+        lock_after_rem = json.loads((proj / "godot-lock.json").read_text())
+        assert "beta_ui" not in lock_after_rem["packages"] and "beta_ui" not in lock_after_rem["root_dependencies"]
+        rc_sync, out_sync, _ = run_cli(["list", "--project", str(proj), "--json"])
+        assert rc_sync == 0 and json.loads(out_sync)["data"]["lockfile_synced"] is True
 
         mcp_proc.stdin.close()
         mcp_proc.wait(timeout=5)
@@ -343,6 +347,8 @@ def main():
         rc_bad_cur, out_bad_cur, _ = run_cli(["search", "", "--cursor", "-1", "--project", str(proj), "--json"])
         assert rc_bad_cur == 2 and json.loads(out_bad_cur)["error"]["code"] == "ERR_INVALID_ARGS"
 
+        rc_add_real, out_add_real, _ = run_cli(["add", "gamma_net@1.0.0", "--project", str(proj), "--store-dir", str(store_dir), "--json"])
+        assert rc_add_real == 0, f"real add gamma_net failed: {out_add_real}"
         rc_list_p, out_list_p, _ = run_cli(["list", "--limit", "1", "--cursor", "0", "--project", str(proj), "--json"])
         list_page = json.loads(out_list_p)["data"]
         assert rc_list_p == 0 and len(list_page["packages"]) == 1

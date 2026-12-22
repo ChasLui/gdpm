@@ -62,6 +62,42 @@ func (c *Client) execPayload(ctx context.Context, payload map[string]any) (int32
 	return c.ExecCommand(ctx, string(raw))
 }
 
+func (c *Client) Init(ctx context.Context, project string) (int32, string) {
+	return c.execPayload(ctx, map[string]any{"command": "init", "project": project})
+}
+
+func (c *Client) Add(ctx context.Context, project string, spec string) (int32, string) {
+	return c.execPayload(ctx, map[string]any{"command": "add", "project": project, "spec": spec})
+}
+
+func (c *Client) Remove(ctx context.Context, project string, pkg string) (int32, string) {
+	return c.execPayload(ctx, map[string]any{"command": "remove", "project": project, "pkg": pkg})
+}
+
+func (c *Client) Update(ctx context.Context, project string) (int32, string) {
+	return c.execPayload(ctx, map[string]any{"command": "update", "project": project})
+}
+
+func (c *Client) Outdated(ctx context.Context, project string) (int32, string) {
+	return c.execPayload(ctx, map[string]any{"command": "outdated", "project": project})
+}
+
+func (c *Client) Search(ctx context.Context, project string, query string) (int32, string) {
+	return c.execPayload(ctx, map[string]any{"command": "search", "project": project, "query": query})
+}
+
+func (c *Client) Override(ctx context.Context, project string, pkg string, version string) (int32, string) {
+	return c.execPayload(ctx, map[string]any{"command": "override", "project": project, "pkg": pkg, "version": version})
+}
+
+func (c *Client) Eject(ctx context.Context, project string, pkg string) (int32, string) {
+	return c.execPayload(ctx, map[string]any{"command": "eject", "project": project, "pkg": pkg})
+}
+
+func (c *Client) ExportPrepare(ctx context.Context, project string, dereference bool) (int32, string) {
+	return c.execPayload(ctx, map[string]any{"command": "export_prepare", "project": project, "dereference": dereference})
+}
+
 func (c *Client) List(ctx context.Context, project string) (int32, string) {
 	return c.execPayload(ctx, map[string]any{"command": "list", "project": project})
 }
@@ -88,6 +124,30 @@ func (c *Client) Validate(ctx context.Context, project string, file string) (int
 
 func (c *Client) StoreStatus(ctx context.Context, project string, storeDir string) (int32, string) {
 	return c.execPayload(ctx, map[string]any{"command": "store_status", "project": project, "store_dir": storeDir})
+}
+
+func (c *Client) StoreVerify(ctx context.Context, project string, storeDir string, fast bool) (int32, string) {
+	return c.execPayload(ctx, map[string]any{"command": "store_verify", "project": project, "store_dir": storeDir, "fast": fast})
+}
+
+func (c *Client) StorePrune(ctx context.Context, project string, storeDir string, dryRun bool) (int32, string) {
+	return c.execPayload(ctx, map[string]any{"command": "store_prune", "project": project, "store_dir": storeDir, "dry_run": dryRun})
+}
+
+func (c *Client) Pack(ctx context.Context, project string, dryRun bool) (int32, string) {
+	return c.execPayload(ctx, map[string]any{"command": "pack", "project": project, "dry_run": dryRun})
+}
+
+func (c *Client) Schema(ctx context.Context, target string, format string) (int32, string) {
+	return c.execPayload(ctx, map[string]any{"command": "schema", "target": target, "format": format})
+}
+
+func (c *Client) Dlx(ctx context.Context, project string, tool string, yes bool) (int32, string) {
+	return c.execPayload(ctx, map[string]any{"command": "dlx", "project": project, "tool": tool, "yes": yes})
+}
+
+func (c *Client) ExecTool(ctx context.Context, project string, tool string) (int32, string) {
+	return c.execPayload(ctx, map[string]any{"command": "exec", "project": project, "tool": tool})
 }
 
 func (c *Client) Close() {

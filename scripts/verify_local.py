@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reusable local verification lever for gdpm: static checks, Release build, ASan+UBSan build & 25 test suites."""
+"""Reusable local verification lever for gdpm: static checks, Release build, ASan+UBSan build & T1-T60 suites."""
 import json
 import os
 import re
@@ -69,10 +69,31 @@ def static_audit():
 
     agent_support_txt = (REPO / "core_cpp/src/agent_support.hpp").read_text()
     remediation_doc_txt = (REPO / "skills/gdpm/references/error-remediation.md").read_text()
+    gdpm_result_txt = (REPO / "addons/gdpm/core/gdpm_result.gd").read_text()
     missing_catalog = [c for c in err_codes if f'"{c}"' not in agent_support_txt]
     missing_skill_doc = [c for c in err_codes if f"`{c}`" not in remediation_doc_txt]
+    missing_gd_err = [c for c in err_codes if f'"{c}"' not in gdpm_result_txt]
     assert not missing_catalog, f"ERR_* codes missing from agent_support.hpp: {missing_catalog}"
     assert not missing_skill_doc, f"ERR_* codes missing from error-remediation.md: {missing_skill_doc}"
+    assert not missing_gd_err, f"ERR_* codes missing from addons/gdpm/core/gdpm_result.gd: {missing_gd_err}"
+
+    embedded_hdr_txt = (REPO / "core_cpp/src/embedded_schemas.hpp").read_text()
+    for schema_path in schemas:
+        raw_schema = schema_path.read_text()
+        assert raw_schema in embedded_hdr_txt, f"Embedded schema drift for {schema_path.name}"
+
+    binding_checks = {
+        "bindings/python/gdpm/__init__.py": ["validate_many", "dlx", "exec_tool", "progress_cb"],
+        "bindings/nodejs/index.mjs": ["validateMany", "dlx", "execTool"],
+        "bindings/csharp/GdpmClient.cs": ["Init", "Add", "Remove", "Update", "Outdated", "Search", "Override", "Eject", "ExportPrepare", "StoreVerify", "StorePrune", "Pack", "Schema", "Dlx", "ExecTool"],
+        "bindings/rust/src/lib.rs": ["pub fn init", "pub fn add", "pub fn remove", "pub fn update", "pub fn outdated", "pub fn search", "pub fn override_pkg", "pub fn eject", "pub fn export_prepare", "pub fn store_verify", "pub fn store_prune", "pub fn pack", "pub fn schema", "pub fn dlx", "pub fn exec_tool"],
+        "bindings/go/gdpm_cgo.go": ["func (c *Client) Init", "func (c *Client) Schema", "func (c *Client) StoreVerify", "func (c *Client) StorePrune", "func (c *Client) Pack", "func (c *Client) Dlx", "func (c *Client) ExecTool"],
+        "bindings/go/gdpm_wazero.go": ["func (c *Client) Init", "func (c *Client) Schema", "func (c *Client) StoreVerify", "func (c *Client) StorePrune", "func (c *Client) Pack", "func (c *Client) Dlx", "func (c *Client) ExecTool"],
+    }
+    for rel_bind, symbols in binding_checks.items():
+        btxt = (REPO / rel_bind).read_text()
+        for sym in symbols:
+            assert sym in btxt, f"Missing helper '{sym}' in {rel_bind}"
 
     for required_doc in [
         "AGENTS.md",
@@ -148,6 +169,7 @@ def main():
     run([sys.executable, "tests/test_advanced.py"], env=clean_env, label="Run Release T18-T34")
     run([sys.executable, "tests/test_agent_engineering.py"], env=clean_env, label="Run Release T35-T42")
     run([sys.executable, "tests/test_roadmap_fullstack.py"], env=clean_env, label="Run Release T43-T50")
+    run([sys.executable, "tests/test_completeness.py"], env=clean_env, label="Run Release T51-T60")
 
     asan_dir = Path("/tmp/gdpm_asan_verify")
     asan_flags = "-fsanitize=address,undefined -fno-omit-frame-pointer"
@@ -173,8 +195,9 @@ def main():
     run([sys.executable, "tests/test_advanced.py"], env=asan_env, label="Run ASan+UBSan T18-T34")
     run([sys.executable, "tests/test_agent_engineering.py"], env=asan_env, label="Run ASan+UBSan T35-T42")
     run([sys.executable, "tests/test_roadmap_fullstack.py"], env=asan_env, label="Run ASan+UBSan T43-T50")
+    run([sys.executable, "tests/test_completeness.py"], env=asan_env, label="Run ASan+UBSan T51-T60")
 
-    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T50 + ASan/UBSan T1-T50).")
+    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T60 + ASan/UBSan T1-T60).")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 #include "engine.hpp"
 #include "cas_linker.hpp"
+#include "embedded_schemas.hpp"
 #include "gdpmrc.hpp"
 #include "http_client.hpp"
 #include "resolver.hpp"
@@ -7,6 +8,7 @@
 #include "semver.hpp"
 #include "sha256.hpp"
 #include "zip_guard.hpp"
+#include "../targets/libgodot_host/libgodot_host.hpp"
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -108,6 +110,14 @@ fs::path resolve_store_dir(const fs::path& project_root, const JsonValue& manife
         return fs::path(home) / ".local" / "share" / "gdpm" / "store";
 #endif
     }
+#if defined(_WIN32)
+    if (const char* local_app_data = std::getenv("LOCALAPPDATA"); local_app_data && *local_app_data) {
+        return fs::path(local_app_data) / "gdpm" / "store";
+    }
+    if (const char* user_profile = std::getenv("USERPROFILE"); user_profile && *user_profile) {
+        return fs::path(user_profile) / "AppData" / "Local" / "gdpm" / "store";
+    }
+#endif
     return project_root / ".godot_pm" / "store";
 }
 
@@ -471,7 +481,10 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb cb, void* u
     return result;
 }
 
-CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*cb*/, void* /*ud*/) {
+CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb cb, void* ud) {
+    auto emit_progress = [&](const char* stage, uint64_t current, uint64_t total) {
+        if (cb) cb(stage, current, total, ud);
+    };
     std::string cmd = req.get_string("command", "");
     fs::path project_root = fs::path(req.get_string("project", "."));
     std::string store_override = req.get_string("store_dir", "");
@@ -517,6 +530,8 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
         }
         if (name.empty()) name = project_root.filename().string();
         if (name.empty() || !is_valid_pkg_id(name)) name = "my-godot-game";
+        std::string template_kind = req.get_string("template", "game");
+        bool write_git_config = req.get_bool("write_git_config", false);
         JsonValue m = JsonValue::object();
         auto& mo = m.as_object_mut();
         mo["$schema"] = std::string("./.godot_pm/schemas/godot.schema.json");
@@ -533,6 +548,14 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
         mo["dependencies"] = JsonValue::object();
         mo["dev_dependencies"] = JsonValue::object();
         mo["overrides"] = JsonValue::object();
+        if (template_kind == "tool") {
+            JsonValue bin_obj = JsonValue::object();
+            bin_obj.as_object_mut()[name] = std::string("bin/cli.gd");
+            mo["bin"] = std::move(bin_obj);
+            mo["requires_editor"] = false;
+        } else if (template_kind == "addon") {
+            mo["executable_paths"] = JsonValue::array();
+        }
 
         ensure_gdignore(project_root / ".godot_pm");
         std::string err;
@@ -542,35 +565,31 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
         JsonValue d = JsonValue::object();
         d.as_object_mut()["manifest"] = (project_root / "godot.json").string();
         d.as_object_mut()["gdignore"] = (project_root / ".godot_pm" / ".gdignore").string();
+        d.as_object_mut()["template"] = template_kind;
+        if (write_git_config) {
+            std::string existing_ignore;
+            read_file_text(project_root / ".gitignore", existing_ignore);
+            if (existing_ignore.find(".godot_pm/") == std::string::npos) {
+                if (!existing_ignore.empty() && existing_ignore.back() != '\n') existing_ignore.push_back('\n');
+                existing_ignore += ".godot_pm/\n.gdpmrc\naddons/*\n!addons/gdpm/\n";
+                write_file_atomic(project_root / ".gitignore", existing_ignore, err);
+            }
+            std::string existing_attrs;
+            read_file_text(project_root / ".gitattributes", existing_attrs);
+            if (existing_attrs.find("godot-lock.json") == std::string::npos) {
+                if (!existing_attrs.empty() && existing_attrs.back() != '\n') existing_attrs.push_back('\n');
+                existing_attrs += "godot-lock.json text eol=lf linguist-generated=true\n";
+                write_file_atomic(project_root / ".gitattributes", existing_attrs, err);
+            }
+            d.as_object_mut()["git_config_written"] = true;
+        }
         return CommandResult::success(cmd, std::move(d));
     }
 
-    // 2. SCHEMA (supports all 7 canonical targets + 'all' + ts/pyi)
     if (cmd == "schema") {
         std::string fmt = req.get_string("format", "jsonschema");
         std::string target_name = req.get_string("target", "godot");
         std::string out_dir = req.get_string("out", "");
-        auto make_schema = [](const std::string& id_slug, const std::string& title, const std::vector<std::string>& req_fields) {
-            JsonValue s = JsonValue::object();
-            s.as_object_mut()["$schema"] = std::string("https://json-schema.org/draft/2020-12/schema");
-            s.as_object_mut()["$id"] = "urn:gdpm:schema:v1:" + id_slug;
-            s.as_object_mut()["title"] = title;
-            s.as_object_mut()["type"] = std::string("object");
-            JsonValue rarr = JsonValue::array();
-            for (const auto& f : req_fields) rarr.as_array_mut().push_back(f);
-            s.as_object_mut()["required"] = std::move(rarr);
-            return dump_json(s);
-        };
-        struct SchemaDef { const char* key; const char* fname; const char* id_slug; const char* title; std::vector<std::string> req; };
-        static const std::vector<SchemaDef> kSchemas = {
-            {"godot", "godot.schema.json", "godot", "gdpm Project & Plugin Manifest", {"name", "version"}},
-            {"lock", "godot-lock.schema.json", "godot-lock", "gdpm Deterministic Lockfile v1", {"lockfile_version", "gdpm_version", "godot_version_constraint", "manifest_hash", "root_dependencies", "packages"}},
-            {"registry-index", "registry-index.schema.json", "registry-index", "gdpm Static Registry Root Index", {"index_version", "name", "layout", "packages"}},
-            {"registry-package", "registry-package.schema.json", "registry-package", "gdpm Static Registry Package Metadata", {"schema_version", "name", "versions"}},
-            {"cli-envelope", "cli-envelope.schema.json", "cli-envelope", "gdpm CLI --json Envelope", {"schema_version", "command", "gdpm_version", "ok", "exit_code", "duration_ms", "data", "warnings", "error"}},
-            {"mcp-plan", "mcp-plan.schema.json", "mcp-plan", "gdpm MCP / Dry-Run Execution Plan", {"plan_hash", "manifest_hash", "operations", "risk_summary"}},
-            {"cas-project-refs", "cas-project-refs.schema.json", "cas-project-refs", "gdpm CAS Sharded Project Reference", {"schema_version", "project_root", "lockfile", "lockfile_sha256", "last_seen_at", "referenced_hashes", "referenced_trees"}},
-        };
         std::string content;
         JsonValue written = JsonValue::array();
         if (fmt == "ts") {
@@ -589,15 +608,15 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
             }
         } else {
             bool matched = false;
-            for (const auto& sd : kSchemas) {
+            for (const auto& sd : embedded_schemas()) {
                 if (target_name == "all" || target_name == sd.key) {
                     matched = true;
-                    std::string s_txt = make_schema(sd.id_slug, sd.title, sd.req);
-                    if (content.empty()) content = s_txt;
+                    std::string schema_text(sd.content);
+                    if (content.empty()) content = schema_text;
                     if (!out_dir.empty()) {
                         std::string err;
-                        fs::path p = fs::path(out_dir) / sd.fname;
-                        if (!write_file_atomic(p, s_txt, err)) return CommandResult::fail(cmd, 6, "ERR_FS_IO_FAILED", err);
+                        fs::path p = fs::path(out_dir) / sd.filename;
+                        if (!write_file_atomic(p, schema_text, err)) return CommandResult::fail(cmd, 6, "ERR_FS_IO_FAILED", err);
                         written.as_array_mut().push_back(p.string());
                     }
                 }
@@ -612,44 +631,121 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
         return CommandResult::success(cmd, std::move(d));
     }
 
-    // 3. VALIDATE
     if (cmd == "validate") {
-        std::string target_file = req.get_string("file", (project_root / "godot.json").string());
-        std::string default_schema = (fs::path(target_file).filename() == "godot-lock.json") ? "lock" : "godot";
-        std::string schema_kind = req.contains("schema") ? req.get_string("schema") : default_schema;
-        std::string raw;
-        if (!read_file_text(target_file, raw)) {
-            return CommandResult::fail(cmd, 2, "ERR_MANIFEST_INVALID", "Cannot read file: " + target_file);
+        std::vector<std::string> targets;
+        if (req.contains("files") && req.at_or_null("files").is_array() && !req.at_or_null("files").as_array().empty()) {
+            for (const auto& item : req.at_or_null("files").as_array()) {
+                if (item.is_string() && !item.as_string().empty()) targets.push_back(item.as_string());
+            }
         }
-        JsonValue doc;
-        try { doc = parse_json(raw); }
-        catch (const std::exception& e) {
-            return CommandResult::fail(cmd, 2, "ERR_MANIFEST_INVALID", std::string("JSON parse error: ") + e.what());
+        if (targets.empty()) {
+            targets.push_back(req.get_string("file", (project_root / "godot.json").string()));
         }
-        auto violations = (schema_kind == "lock") ? validate_godot_lockfile(doc) : validate_godot_manifest(doc);
-        if (!violations.empty()) {
-            JsonValue ctx = JsonValue::object();
-            ctx.as_object_mut()["file"] = target_file;
-            ctx.as_object_mut()["schema"] = schema_kind;
-            JsonValue arr = JsonValue::array();
+        bool has_explicit_schema = req.contains("schema") && !req.get_string("schema").empty();
+        std::string explicit_schema = has_explicit_schema ? req.get_string("schema") : "";
+
+        if (targets.size() == 1) {
+            const std::string& target_file = targets[0];
+            std::string schema_kind = has_explicit_schema
+                ? explicit_schema
+                : detect_schema_kind_for_path(fs::path(target_file).filename().string());
+            std::string raw;
+            if (!read_file_text(target_file, raw)) {
+                return CommandResult::fail(cmd, 2, "ERR_MANIFEST_INVALID", "Cannot read file: " + target_file);
+            }
+            JsonValue doc;
+            try { doc = parse_json(raw); }
+            catch (const std::exception& e) {
+                return CommandResult::fail(cmd, 2, "ERR_MANIFEST_INVALID", std::string("JSON parse error: ") + e.what());
+            }
+            bool known_kind = false;
+            auto violations = validate_by_schema_kind(schema_kind, doc, known_kind);
+            if (!known_kind) {
+                return CommandResult::fail(cmd, 2, "ERR_INVALID_ARGS", "Unknown schema kind: " + schema_kind);
+            }
+            if (!violations.empty()) {
+                JsonValue ctx = JsonValue::object();
+                ctx.as_object_mut()["file"] = target_file;
+                ctx.as_object_mut()["schema"] = schema_kind;
+                JsonValue arr = JsonValue::array();
+                for (const auto& vi : violations) {
+                    JsonValue vo = JsonValue::object();
+                    vo.as_object_mut()["pointer"] = vi.pointer;
+                    vo.as_object_mut()["keyword"] = vi.keyword;
+                    vo.as_object_mut()["message"] = vi.message;
+                    arr.as_array_mut().push_back(std::move(vo));
+                }
+                ctx.as_object_mut()["violations"] = std::move(arr);
+                JsonValue rem = JsonValue::array();
+                rem.as_array_mut().push_back(make_remediation("fix_manifest_field", "Fix the reported JSON Pointer violations in " + target_file, "", false));
+                return CommandResult::fail(cmd, 2, "ERR_MANIFEST_INVALID",
+                    "Schema validation failed for " + target_file + " (" + std::to_string(violations.size()) + " violations)",
+                    std::move(ctx), std::move(rem));
+            }
+            JsonValue d = JsonValue::object();
+            d.as_object_mut()["file"] = target_file;
+            d.as_object_mut()["schema"] = schema_kind;
+            d.as_object_mut()["valid"] = true;
+            return CommandResult::success(cmd, std::move(d));
+        }
+
+        JsonValue all_violations = JsonValue::array();
+        JsonValue validated_files = JsonValue::array();
+        for (const auto& target_file : targets) {
+            std::string schema_kind = has_explicit_schema
+                ? explicit_schema
+                : detect_schema_kind_for_path(fs::path(target_file).filename().string());
+            std::string raw;
+            if (!read_file_text(target_file, raw)) {
+                JsonValue vo = JsonValue::object();
+                vo.as_object_mut()["file"] = target_file;
+                vo.as_object_mut()["pointer"] = std::string("");
+                vo.as_object_mut()["keyword"] = std::string("io");
+                vo.as_object_mut()["message"] = "Cannot read file: " + target_file;
+                all_violations.as_array_mut().push_back(std::move(vo));
+                continue;
+            }
+            JsonValue doc;
+            try { doc = parse_json(raw); }
+            catch (const std::exception& e) {
+                JsonValue vo = JsonValue::object();
+                vo.as_object_mut()["file"] = target_file;
+                vo.as_object_mut()["pointer"] = std::string("");
+                vo.as_object_mut()["keyword"] = std::string("parse");
+                vo.as_object_mut()["message"] = std::string("JSON parse error: ") + e.what();
+                all_violations.as_array_mut().push_back(std::move(vo));
+                continue;
+            }
+            bool known_kind = false;
+            auto violations = validate_by_schema_kind(schema_kind, doc, known_kind);
+            if (!known_kind) {
+                return CommandResult::fail(cmd, 2, "ERR_INVALID_ARGS", "Unknown schema kind: " + schema_kind);
+            }
             for (const auto& vi : violations) {
                 JsonValue vo = JsonValue::object();
+                vo.as_object_mut()["file"] = target_file;
                 vo.as_object_mut()["pointer"] = vi.pointer;
                 vo.as_object_mut()["keyword"] = vi.keyword;
                 vo.as_object_mut()["message"] = vi.message;
-                arr.as_array_mut().push_back(std::move(vo));
+                all_violations.as_array_mut().push_back(std::move(vo));
             }
-            ctx.as_object_mut()["violations"] = std::move(arr);
-            JsonValue rem = JsonValue::array();
-            rem.as_array_mut().push_back(make_remediation("fix_manifest_field", "Fix the reported JSON Pointer violations in " + target_file, "", false));
+            JsonValue entry = JsonValue::object();
+            entry.as_object_mut()["file"] = target_file;
+            entry.as_object_mut()["schema"] = schema_kind;
+            entry.as_object_mut()["valid"] = violations.empty();
+            validated_files.as_array_mut().push_back(std::move(entry));
+        }
+        if (!all_violations.as_array().empty()) {
+            JsonValue ctx = JsonValue::object();
+            ctx.as_object_mut()["files"] = std::move(validated_files);
+            ctx.as_object_mut()["violations"] = std::move(all_violations);
             return CommandResult::fail(cmd, 2, "ERR_MANIFEST_INVALID",
-                "Schema validation failed for " + target_file + " (" + std::to_string(violations.size()) + " violations)",
-                std::move(ctx), std::move(rem));
+                "Multi-file schema validation failed (" + std::to_string(ctx.at_or_null("violations").as_array().size()) + " violations)",
+                std::move(ctx));
         }
         JsonValue d = JsonValue::object();
-        d.as_object_mut()["file"] = target_file;
-        d.as_object_mut()["schema"] = schema_kind;
         d.as_object_mut()["valid"] = true;
+        d.as_object_mut()["files"] = std::move(validated_files);
         return CommandResult::success(cmd, std::move(d));
     }
 
@@ -719,6 +815,8 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
         }
         if (cmd == "store_verify") {
             bool fast = req.get_bool("fast", false);
+            bool quarantine = req.get_bool("quarantine", false);
+            bool repair = req.get_bool("repair", false);
             std::vector<fs::path> blobs;
             if (fs::exists(store_root / "files", ec)) {
                 for (const auto& entry : fs::recursive_directory_iterator(store_root / "files", ec)) {
@@ -727,6 +825,7 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
             }
             std::vector<std::string> bad_list;
             if (!fast && !blobs.empty()) {
+                emit_progress("verify", 0, static_cast<uint64_t>(blobs.size()));
                 unsigned int n_threads = std::min<unsigned int>(std::max<unsigned int>(1, std::thread::hardware_concurrency()), 8);
                 n_threads = std::min<unsigned int>(n_threads, static_cast<unsigned int>(blobs.size()));
                 std::atomic<size_t> next_idx{0};
@@ -749,14 +848,108 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
                     });
                 }
                 for (auto& w : workers) w.join();
+                emit_progress("verify", static_cast<uint64_t>(blobs.size()), static_cast<uint64_t>(blobs.size()));
             }
             if (!bad_list.empty()) {
+                std::set<std::string> bad_set(bad_list.begin(), bad_list.end());
+                JsonValue quarantined = JsonValue::array();
+                if (quarantine || repair) {
+                    fs::path qdir = store_root / "quarantine";
+                    fs::create_directories(qdir, ec);
+                    for (const auto& bad_sha : bad_list) {
+                        fs::path src_blob = cas_blob_path(store_root, bad_sha);
+                        fs::path dst_q = qdir / bad_sha;
+                        std::error_code qec;
+                        if (fs::exists(src_blob, qec)) {
+#if !defined(_WIN32)
+                            ::chmod(src_blob.c_str(), 0644);
+#endif
+                            fs::remove(dst_q, qec);
+                            fs::rename(src_blob, dst_q, qec);
+                            if (qec) {
+                                fs::copy_file(src_blob, dst_q, fs::copy_options::overwrite_existing, qec);
+                                fs::remove(src_blob, qec);
+                            }
+                            quarantined.as_array_mut().push_back(bad_sha);
+                        }
+                    }
+                }
+                int64_t repaired_count = 0;
+                if (repair) {
+                    std::string lock_raw;
+                    if (read_file_text(project_root / "godot-lock.json", lock_raw)) {
+                        try {
+                            JsonValue lock_doc = parse_json(lock_raw);
+                            GdpmRcConfig rc = GdpmRcConfig::load(project_root);
+                            if (lock_doc.contains("packages") && lock_doc.at_or_null("packages").is_object()) {
+                                for (const auto& [pkg_id, pkg_meta] : lock_doc.at_or_null("packages").as_object()) {
+                                    if (!pkg_meta.contains("files") || !pkg_meta.at_or_null("files").is_object()) continue;
+                                    bool needs_repair = false;
+                                    for (const auto& [_, fmeta] : pkg_meta.at_or_null("files").as_object()) {
+                                        if (bad_set.count(fmeta.get_string("sha256"))) {
+                                            needs_repair = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!needs_repair) continue;
+                                    std::string dl_url = pkg_meta.at_or_null("download").get_string("url");
+                                    std::string arch_sha = pkg_meta.at_or_null("download").get_string("archive_sha256");
+                                    if (dl_url.empty()) continue;
+                                    fs::path tmp_zip = project_root / ".godot_pm" / "tmp" / (pkg_id + ".repair.zip");
+                                    fs::create_directories(tmp_zip.parent_path(), ec);
+                                    auto dl_resp = http_get(dl_url, {}, tmp_zip.string(), rc.mirrors, rc.request_timeout_sec, "", rc.max_retries);
+                                    if (!dl_resp.error.empty() || dl_resp.status_code != 200) {
+                                        fs::remove(tmp_zip, ec);
+                                        continue;
+                                    }
+                                    if (!arch_sha.empty() && dl_resp.file_sha256 != arch_sha) {
+                                        fs::remove(tmp_zip, ec);
+                                        continue;
+                                    }
+                                    std::vector<ZipEntry> entries;
+                                    std::string zerr;
+                                    if (read_and_audit_zip(tmp_zip.string(), entries, zerr)) {
+                                        for (const auto& entry : entries) {
+                                            std::string entry_sha = sha256_bytes(entry.data.data(), entry.data.size());
+                                            if (bad_set.count(entry_sha)) {
+                                                std::string out_sha, rerr;
+                                                if (cas_ingest_bytes(store_root, entry.data, out_sha, rerr) && out_sha == entry_sha) {
+                                                    bad_set.erase(entry_sha);
+                                                    ++repaired_count;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    fs::remove(tmp_zip, ec);
+                                }
+                            }
+                        } catch (...) {}
+                    }
+                    if (bad_set.empty()) {
+                        emit_progress("done", static_cast<uint64_t>(blobs.size()), static_cast<uint64_t>(blobs.size()));
+                        JsonValue d = JsonValue::object();
+                        d.as_object_mut()["store_root"] = store_root.string();
+                        d.as_object_mut()["checked"] = int64_t(blobs.size());
+                        d.as_object_mut()["fast"] = fast;
+                        d.as_object_mut()["corrupted"] = int64_t(0);
+                        d.as_object_mut()["quarantined"] = std::move(quarantined);
+                        d.as_object_mut()["repaired"] = repaired_count;
+                        return CommandResult::success(cmd, std::move(d));
+                    }
+                }
                 JsonValue corrupted = JsonValue::array();
                 for (const auto& b : bad_list) corrupted.as_array_mut().push_back(b);
                 JsonValue ctx = JsonValue::object();
                 ctx.as_object_mut()["corrupted"] = std::move(corrupted);
+                if (quarantine || repair) {
+                    ctx.as_object_mut()["quarantined"] = std::move(quarantined);
+                }
+                if (repair) {
+                    ctx.as_object_mut()["repaired"] = repaired_count;
+                }
                 return CommandResult::fail(cmd, 5, "ERR_HASH_MISMATCH", "Corrupted CAS blobs detected", std::move(ctx));
             }
+            emit_progress("done", static_cast<uint64_t>(blobs.size()), static_cast<uint64_t>(blobs.size()));
             JsonValue d = JsonValue::object();
             d.as_object_mut()["store_root"] = store_root.string();
             d.as_object_mut()["checked"] = int64_t(blobs.size());
@@ -795,7 +988,7 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
                 } catch (...) {}
             }
         }
-        uint64_t pruned = 0, pruned_trees = 0, pruned_tmp = 0, retained_window = 0, retained_nlink = 0;
+        uint64_t pruned = 0, pruned_trees = 0, pruned_tmp = 0, pruned_dlx = 0, retained_window = 0, retained_nlink = 0;
         if (fs::exists(store_root / "files", ec)) {
             for (const auto& entry : fs::recursive_directory_iterator(store_root / "files", ec)) {
                 if (!entry.is_regular_file(ec)) continue;
@@ -828,10 +1021,24 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
                 }
             }
         }
+        fs::path dlx_cache = req.contains("cache_dir") && !req.get_string("cache_dir").empty()
+            ? fs::path(req.get_string("cache_dir"))
+            : (project_root / ".godot_pm" / "dlx_cache");
+        if (fs::exists(dlx_cache, ec) && fs::is_directory(dlx_cache, ec)) {
+            for (const auto& dlx_entry : fs::directory_iterator(dlx_cache, ec)) {
+                if (!dlx_entry.is_directory(ec)) continue;
+                int64_t age = file_age_seconds(dlx_entry.path());
+                if (age < kActiveWindowSec || age < ttl_sec) { ++retained_window; continue; }
+                std::string rerr;
+                if (!dry_run) safe_remove_path(dlx_entry.path(), rerr);
+                ++pruned_dlx;
+            }
+        }
         JsonValue d = JsonValue::object();
         d.as_object_mut()["pruned"] = int64_t(pruned);
         d.as_object_mut()["pruned_trees"] = int64_t(pruned_trees);
         d.as_object_mut()["pruned_tmp"] = int64_t(pruned_tmp);
+        d.as_object_mut()["pruned_dlx"] = int64_t(pruned_dlx);
         d.as_object_mut()["retained_active_window"] = int64_t(retained_window);
         d.as_object_mut()["retained_nlink"] = int64_t(retained_nlink);
         d.as_object_mut()["dry_run"] = dry_run;
@@ -855,6 +1062,31 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
         std::string pkg_ver = manifest.get_string("version");
 
         std::vector<std::string> warnings;
+        std::vector<std::string> exec_patterns;
+        if (manifest.contains("executable_paths") && manifest.at_or_null("executable_paths").is_array()) {
+            for (const auto& ep : manifest.at_or_null("executable_paths").as_array()) {
+                if (ep.is_string()) exec_patterns.push_back(ep.as_string());
+            }
+        }
+        std::string plugin_cfg_raw;
+        if (read_file_text(project_root / "plugin.cfg", plugin_cfg_raw)) {
+            std::stringstream pcfg_stream(plugin_cfg_raw);
+            std::string pcfg_line;
+            while (std::getline(pcfg_stream, pcfg_line)) {
+                std::string trimmed = GdpmRcConfig::trim(pcfg_line);
+                if (trimmed.rfind("version=", 0) == 0) {
+                    std::string cfg_ver = GdpmRcConfig::unquote(trimmed.substr(8));
+                    if (!cfg_ver.empty() && cfg_ver != pkg_ver) {
+                        std::string mismatch_msg = "plugin.cfg version '" + cfg_ver + "' differs from godot.json version '" + pkg_ver + "'";
+                        warnings.push_back(mismatch_msg);
+                        if (strict) {
+                            return CommandResult::fail(cmd, 2, "ERR_MANIFEST_INVALID", "Strict pack failed: " + mismatch_msg);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
         std::map<std::string, std::vector<uint8_t>> zip_files;
         JsonValue files_meta = JsonValue::object();
         std::error_code ec;
@@ -869,28 +1101,41 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
                     return CommandResult::fail(cmd, 2, "ERR_MANIFEST_INVALID", "Strict pack failed: missing .uid for " + rel);
                 }
             }
+            bool is_exec = false;
+            for (const auto& pat : exec_patterns) {
+                if (pat == rel || glob_match(pat, rel)) {
+                    is_exec = true;
+                    break;
+                }
+            }
             std::ifstream f(entry.path(), std::ios::binary);
             std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
             std::string fsha = sha256_bytes(bytes.data(), bytes.size());
             JsonValue fm = JsonValue::object();
             fm.as_object_mut()["sha256"] = fsha;
             fm.as_object_mut()["size"] = int64_t(bytes.size());
-            fm.as_object_mut()["executable"] = false;
+            fm.as_object_mut()["executable"] = is_exec;
             files_meta.as_object_mut()[rel] = std::move(fm);
             zip_files[pkg_name + "-" + pkg_ver + "/" + rel] = std::move(bytes);
         }
-        fs::create_directories(out_dir, ec);
         fs::path zip_out = fs::path(out_dir) / (pkg_name + "-" + pkg_ver + ".zip");
-        std::string zerr;
-        if (!write_zip_from_memory(zip_out.string(), zip_files, zerr)) {
-            return CommandResult::fail(cmd, 6, "ERR_FS_IO_FAILED", zerr);
+        std::string arch_sha;
+        if (!dry_run) {
+            fs::create_directories(out_dir, ec);
+            std::string zerr;
+            if (!write_zip_from_memory(zip_out.string(), zip_files, zerr)) {
+                return CommandResult::fail(cmd, 6, "ERR_FS_IO_FAILED", zerr);
+            }
+            arch_sha = sha256_file(zip_out.string());
         }
-        std::string arch_sha = sha256_file(zip_out.string());
         JsonValue d = JsonValue::object();
         d.as_object_mut()["archive"] = zip_out.string();
         d.as_object_mut()["archive_sha256"] = arch_sha;
         d.as_object_mut()["file_count"] = int64_t(zip_files.size());
         d.as_object_mut()["files"] = std::move(files_meta);
+        if (dry_run) {
+            d.as_object_mut()["dry_run"] = true;
+        }
         return CommandResult::success(cmd, std::move(d), std::move(warnings));
     }
 
@@ -958,6 +1203,8 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
         fs::path install_root = resolve_install_root(project_root, manifest);
         fs::path backup_file = project_root / ".godot_pm" / "export_backup.json";
         bool deref = req.get_bool("dereference", false);
+        bool check_only = req.get_bool("check_only", false);
+        std::string platform_filter = to_lower_ascii(req.get_string("platform", ""));
         bool restore = req.get_bool("restore", false);
         std::error_code ec;
 
@@ -1003,7 +1250,7 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
             return CommandResult::success(cmd, std::move(d));
         }
 
-        bool apply_deref = deref && !dry_run;
+        bool apply_deref = deref && !dry_run && !check_only;
         JsonValue symlinks = JsonValue::array();
         JsonValue case_conflicts = JsonValue::array();
         JsonValue missing_libs = JsonValue::array();
@@ -1056,6 +1303,10 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
                                 if (in_libs) {
                                     auto eq = t.find('=');
                                     if (eq == std::string::npos) continue;
+                                    std::string lib_key = to_lower_ascii(GdpmRcConfig::trim(t.substr(0, eq)));
+                                    if (!platform_filter.empty() && lib_key.find(platform_filter) == std::string::npos) {
+                                        continue;
+                                    }
                                     std::string lib_ref = GdpmRcConfig::unquote(t.substr(eq + 1));
                                     fs::path lib_p = (lib_ref.rfind("res://", 0) == 0)
                                         ? (project_root / lib_ref.substr(6))
@@ -1078,6 +1329,12 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
         JsonValue d = JsonValue::object();
         if (dry_run) {
             d.as_object_mut()["dry_run"] = true;
+        }
+        if (check_only) {
+            d.as_object_mut()["check_only"] = true;
+        }
+        if (!platform_filter.empty()) {
+            d.as_object_mut()["platform"] = platform_filter;
         }
         d.as_object_mut()["symlinks"] = std::move(symlinks);
         d.as_object_mut()["case_conflicts"] = std::move(case_conflicts);
@@ -1179,6 +1436,7 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
             } catch (...) {}
         }
         bool has_pagination = req.contains("limit") || req.contains("cursor");
+        std::string libgodot_path;
         JsonValue d = JsonValue::object();
         d.as_object_mut()["name"] = manifest.get_string("name");
         d.as_object_mut()["version"] = manifest.get_string("version");
@@ -1188,6 +1446,7 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
         d.as_object_mut()["host_engine_flavor"] = host_engine_flavor_;
         d.as_object_mut()["ejected_packages"] = std::move(ejected_packages);
         d.as_object_mut()["editor_running"] = (read_live_editor_pid(project_root) > 0);
+        d.as_object_mut()["libgodot_available"] = LibGodotHost::is_available(libgodot_path);
         if (has_pagination) {
             int64_t limit = std::max<int64_t>(0, req.get_int("limit", 50));
             int64_t cursor = std::max<int64_t>(0, req.get_int("cursor", 0));
@@ -1255,7 +1514,47 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
         if (!ir_rel.empty() && ir_rel.back() == '/') ir_rel.pop_back();
         sync_project_godot_plugin(project_root, ir_rel + "/" + pkg + "/plugin.cfg", false);
         write_file_atomic(project_root / "godot.json", dump_json(manifest), rerr);
-        emit_editor_reload_signal(project_root, cmd, compute_manifest_hash(manifest));
+        std::string updated_manifest_hash = compute_manifest_hash(manifest);
+        std::string lock_raw;
+        if (read_file_text(project_root / "godot-lock.json", lock_raw)) {
+            try {
+                JsonValue lock_doc = parse_json(lock_raw);
+                lock_doc.as_object_mut()["manifest_hash"] = updated_manifest_hash;
+                if (lock_doc.contains("root_dependencies") && lock_doc.at_or_null("root_dependencies").is_object()) {
+                    lock_doc.as_object_mut()["root_dependencies"].as_object_mut().erase(pkg);
+                }
+                if (lock_doc.contains("packages") && lock_doc.at_or_null("packages").is_object()) {
+                    lock_doc.as_object_mut()["packages"].as_object_mut().erase(pkg);
+                }
+                write_file_atomic(project_root / "godot-lock.json", dump_json(lock_doc, 2, true), rerr);
+            } catch (...) {}
+        }
+        std::string state_raw;
+        if (read_file_text(project_root / ".godot_pm" / "install-state.json", state_raw)) {
+            try {
+                JsonValue state_doc = parse_json(state_raw);
+                state_doc.as_object_mut()["manifest_hash"] = updated_manifest_hash;
+                if (state_doc.contains("managed_packages") && state_doc.at_or_null("managed_packages").is_array()) {
+                    JsonValue filtered = JsonValue::array();
+                    for (const auto& mp : state_doc.at_or_null("managed_packages").as_array()) {
+                        if (mp.as_string() != pkg) filtered.as_array_mut().push_back(mp);
+                    }
+                    state_doc.as_object_mut()["managed_packages"] = std::move(filtered);
+                }
+                write_file_atomic(project_root / ".godot_pm" / "install-state.json", dump_json(state_doc), rerr);
+            } catch (...) {}
+        }
+        std::string eject_raw;
+        if (read_file_text(project_root / ".godot_pm" / "ejected.json", eject_raw)) {
+            try {
+                JsonValue eject_doc = parse_json(eject_raw);
+                if (eject_doc.is_object() && eject_doc.contains(pkg)) {
+                    eject_doc.as_object_mut().erase(pkg);
+                    write_file_atomic(project_root / ".godot_pm" / "ejected.json", dump_json(eject_doc), rerr);
+                }
+            } catch (...) {}
+        }
+        emit_editor_reload_signal(project_root, cmd, updated_manifest_hash);
         JsonValue d = JsonValue::object();
         d.as_object_mut()["removed"] = pkg;
         return CommandResult::success(cmd, std::move(d));
@@ -1264,14 +1563,77 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
     if (cmd == "add") {
         std::string spec_str = req.get_string("spec", "");
         std::string local_p = req.get_string("local", "");
+        std::string explicit_name = req.get_string("name", "");
         bool is_dev = req.get_bool("dev", false);
+        bool exact = req.get_bool("exact", false);
         if (spec_str.empty()) return CommandResult::fail(cmd, 2, "ERR_INVALID_ARGS", "Usage: add <pkg>[@range] [--dev] [--local <path>]");
-        std::string pkg_id = spec_str;
+
+        auto sanitize_pkg_id = [](const std::string& raw) -> std::string {
+            std::string slug;
+            for (unsigned char ch : raw) {
+                if (std::isalnum(ch)) slug.push_back(static_cast<char>(std::tolower(ch)));
+                else if ((ch == '-' || ch == '_' || ch == ' ') && !slug.empty()) slug.push_back('_');
+            }
+            while (!slug.empty() && (slug.back() == '_' || slug.back() == '-')) slug.pop_back();
+            if (slug.size() > 64) slug.resize(64);
+            return slug;
+        };
+
+        std::string dep_source = "registry";
+        std::string pkg_id;
         std::string ver_range = "^1.0.0";
-        auto at_pos = spec_str.find('@');
-        if (at_pos != std::string::npos) {
-            pkg_id = spec_str.substr(0, at_pos);
-            ver_range = spec_str.substr(at_pos + 1);
+        std::string github_repo;
+        std::string asset_id;
+        std::string resolved_local_path = local_p;
+
+        if (!local_p.empty()) {
+            dep_source = "local";
+            auto at_pos = spec_str.find('@');
+            pkg_id = (at_pos != std::string::npos) ? spec_str.substr(0, at_pos) : spec_str;
+        } else if (spec_str.rfind("local:", 0) == 0) {
+            dep_source = "local";
+            resolved_local_path = spec_str.substr(6);
+            pkg_id = !explicit_name.empty() ? explicit_name : sanitize_pkg_id(fs::path(resolved_local_path).filename().string());
+        } else if (spec_str.rfind("assetlib:", 0) == 0) {
+            dep_source = "assetlib";
+            std::string body = spec_str.substr(9);
+            auto at_pos = body.find('@');
+            if (at_pos != std::string::npos) {
+                asset_id = body.substr(0, at_pos);
+                ver_range = body.substr(at_pos + 1);
+            } else {
+                asset_id = body;
+                ver_range = "1.0.0";
+            }
+            pkg_id = !explicit_name.empty() ? explicit_name : ("asset_" + asset_id);
+        } else if (spec_str.rfind("registry:", 0) == 0) {
+            dep_source = "registry";
+            std::string body = spec_str.substr(9);
+            auto at_pos = body.find('@');
+            if (at_pos != std::string::npos) {
+                pkg_id = body.substr(0, at_pos);
+                ver_range = body.substr(at_pos + 1);
+            } else {
+                pkg_id = body;
+            }
+        } else {
+            auto at_pos = spec_str.find('@');
+            std::string head = (at_pos != std::string::npos) ? spec_str.substr(0, at_pos) : spec_str;
+            if (at_pos != std::string::npos) {
+                ver_range = spec_str.substr(at_pos + 1);
+            }
+            if (head.find('/') != std::string::npos) {
+                dep_source = "github";
+                github_repo = head;
+                std::string repo_leaf = head.substr(head.rfind('/') + 1);
+                pkg_id = !explicit_name.empty() ? explicit_name : sanitize_pkg_id(repo_leaf);
+            } else {
+                dep_source = "registry";
+                pkg_id = !explicit_name.empty() ? explicit_name : head;
+            }
+        }
+        if (exact && !ver_range.empty() && (ver_range[0] == '^' || ver_range[0] == '~')) {
+            ver_range = ver_range.substr(1);
         }
         if (!is_valid_pkg_id(pkg_id)) return CommandResult::fail(cmd, 2, "ERR_INVALID_ARGS", "Invalid package id: " + pkg_id);
         std::string mraw;
@@ -1286,7 +1648,10 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
             d.as_object_mut()["package"] = pkg_id;
             d.as_object_mut()["version_range"] = ver_range;
             d.as_object_mut()["target_field"] = target_field;
-            d.as_object_mut()["source"] = local_p.empty() ? std::string("registry") : std::string("local");
+            d.as_object_mut()["source"] = dep_source;
+            if (!github_repo.empty()) d.as_object_mut()["repo"] = github_repo;
+            if (!asset_id.empty()) d.as_object_mut()["asset_id"] = asset_id;
+            if (!resolved_local_path.empty()) d.as_object_mut()["path"] = resolved_local_path;
             return CommandResult::success(cmd, std::move(d));
         }
         JsonValue manifest = parse_json(mraw);
@@ -1294,10 +1659,20 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
             manifest.as_object_mut()[target_field] = JsonValue::object();
         }
         JsonValue dep = JsonValue::object();
-        if (!local_p.empty()) {
+        if (dep_source == "local") {
             dep.as_object_mut()["source"] = std::string("local");
-            dep.as_object_mut()["path"] = local_p;
+            dep.as_object_mut()["path"] = resolved_local_path;
             dep.as_object_mut()["link"] = req.get_bool("link", false);
+        } else if (dep_source == "github") {
+            dep.as_object_mut()["source"] = std::string("github");
+            dep.as_object_mut()["repo"] = github_repo;
+            dep.as_object_mut()["version"] = ver_range;
+            if (req.contains("subfolder")) dep.as_object_mut()["subfolder"] = req.get_string("subfolder");
+        } else if (dep_source == "assetlib") {
+            dep.as_object_mut()["source"] = std::string("assetlib");
+            dep.as_object_mut()["asset_id"] = asset_id;
+            dep.as_object_mut()["version"] = ver_range;
+            if (req.contains("subfolder")) dep.as_object_mut()["subfolder"] = req.get_string("subfolder");
         } else {
             dep.as_object_mut()["source"] = std::string("registry");
             dep.as_object_mut()["version"] = ver_range;
@@ -1312,7 +1687,7 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
         }
         JsonValue inst_req = req;
         inst_req.as_object_mut()["command"] = std::string("install");
-        auto res = execute_internal(inst_req, nullptr, nullptr);
+        auto res = execute_internal(inst_req, cb, ud);
         if (!res.ok) {
             std::string rb_err;
             write_file_atomic(project_root / "godot.json", mraw, rb_err);
@@ -1542,7 +1917,15 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
             rc.max_retries,
             (project_root / ".godot_pm" / "http_cache").string()
         );
-        auto rres = resolver.resolve(project_root, manifest, existing_lock, !is_update, offline || is_ci);
+        std::set<std::string> update_targets;
+        if (is_update && req.contains("packages") && req.at_or_null("packages").is_array()) {
+            for (const auto& item : req.at_or_null("packages").as_array()) {
+                if (item.is_string() && !item.as_string().empty()) update_targets.insert(item.as_string());
+            }
+        }
+        emit_progress("resolve", 0, 1);
+        auto rres = resolver.resolve(project_root, manifest, existing_lock, !is_update, offline || is_ci, update_targets);
+        emit_progress("resolve", 1, 1);
         if (!rres.ok) {
             return CommandResult::fail(cmd, rres.exit_code, rres.error_code, rres.error_message,
                                        std::move(rres.error_context), std::move(rres.remediation));
@@ -1583,8 +1966,12 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
         std::vector<std::string> all_cas_trees;
         std::set<std::string> target_managed;
         int64_t installed_count = 0, cas_hits = 0, downloaded_count = 0, skipped_ejected = 0;
+        uint64_t total_pkgs = static_cast<uint64_t>(rres.packages.size());
+        uint64_t processed_pkgs = 0;
 
         for (const auto& [pkg_id, rp] : rres.packages) {
+            emit_progress("install", processed_pkgs, total_pkgs);
+            ++processed_pkgs;
             if (is_cancelled()) return CommandResult::fail(cmd, 130, "ERR_CANCELLED", "Cancelled");
             if (production && rp.is_dev) continue;
             target_managed.insert(pkg_id);
@@ -2000,6 +2387,7 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
         }
 
         emit_editor_reload_signal(project_root, cmd, mhash);
+        emit_progress("done", total_pkgs, total_pkgs);
 
         JsonValue d = JsonValue::object();
         d.as_object_mut()["installed"] = installed_count;
@@ -2032,8 +2420,24 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
         std::string entry_script;
         std::string tool_root;
         std::string resolved_version;
+        std::string resource_pack;
         bool requires_editor = false;
         fs::path temp_ephemeral_dir;
+        std::string pkg_spec = req.get_string("package", "");
+        std::string explicit_pkg_name;
+        std::string explicit_pkg_ver;
+        if (!pkg_spec.empty()) {
+            auto pkg_at = pkg_spec.find('@');
+            if (pkg_at != std::string::npos) {
+                explicit_pkg_name = pkg_spec.substr(0, pkg_at);
+                explicit_pkg_ver = pkg_spec.substr(pkg_at + 1);
+            } else {
+                explicit_pkg_name = pkg_spec;
+            }
+            if (tool_ver_req.empty() && !explicit_pkg_ver.empty()) {
+                tool_ver_req = explicit_pkg_ver;
+            }
+        }
 
         if (cmd == "exec") {
             std::error_code ec;
@@ -2122,8 +2526,8 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
                             if (idx_doc.get_string("layout") == "inline" &&
                                 idx_doc.contains("package_details") && idx_doc.at_or_null("package_details").is_object()) {
                                 for (const auto& [pname, pmeta] : idx_doc.at_or_null("package_details").as_object()) {
-                                    bool matches = (pname == tool_name);
-                                    if (!matches && pmeta.contains("versions") && pmeta.at_or_null("versions").is_object()) {
+                                    bool matches = !explicit_pkg_name.empty() ? (pname == explicit_pkg_name) : (pname == tool_name);
+                                    if (!matches && explicit_pkg_name.empty() && pmeta.contains("versions") && pmeta.at_or_null("versions").is_object()) {
                                         for (const auto& [_, vmeta] : pmeta.at_or_null("versions").as_object()) {
                                             if (vmeta.contains("bin") && vmeta.at_or_null("bin").contains(tool_name)) {
                                                 matches = true;
@@ -2136,6 +2540,17 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
                                         matched_pkg_meta = pmeta;
                                         break;
                                     }
+                                }
+                            } else if (idx_doc.get_string("layout") == "sharded") {
+                                std::string shard_pkg = !explicit_pkg_name.empty() ? explicit_pkg_name : tool_name;
+                                std::string base_url = reg_url.substr(0, reg_url.rfind('/') + 1);
+                                std::string tmpl = idx_doc.get_string("packages_path_template", "packages/{name}.json");
+                                auto placeholder = tmpl.find("{name}");
+                                if (placeholder != std::string::npos) tmpl.replace(placeholder, 6, shard_pkg);
+                                auto shard_resp = http_get(base_url + tmpl, hdrs, "", rc.mirrors, rc.request_timeout_sec, "", rc.max_retries, cache_dir_http);
+                                if (shard_resp.error.empty() && shard_resp.status_code == 200) {
+                                    matched_pkg_name = shard_pkg;
+                                    matched_pkg_meta = parse_json(shard_resp.body);
                                 }
                             }
                             if (!matched_pkg_name.empty() && matched_pkg_meta.contains("versions")) {
@@ -2239,11 +2654,17 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
                                                 if (tm.contains("requires_editor")) {
                                                     requires_editor = tm.get_bool("requires_editor", false);
                                                 }
+                                                if (tm.contains("resource_pack")) {
+                                                    resource_pack = tm.get_string("resource_pack");
+                                                }
                                             } catch (...) {}
                                         }
                                     }
                                     if (best_vmeta.contains("requires_editor")) {
                                         requires_editor = best_vmeta.get_bool("requires_editor", requires_editor);
+                                    }
+                                    if (best_vmeta.contains("resource_pack") && resource_pack.empty()) {
+                                        resource_pack = best_vmeta.get_string("resource_pack");
                                     }
                                     if (bin_rel.empty()) {
                                         if (!temp_ephemeral_dir.empty()) safe_remove_path(temp_ephemeral_dir, rerr);
@@ -2292,6 +2713,7 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*
         d.as_object_mut()["entry_script"] = entry_script;
         d.as_object_mut()["version"] = resolved_version;
         d.as_object_mut()["requires_editor"] = requires_editor;
+        if (!resource_pack.empty()) d.as_object_mut()["resource_pack"] = resource_pack;
         d.as_object_mut()["godot_bin"] = godot_bin;
         d.as_object_mut()["args"] = req.contains("args") ? req.at_or_null("args") : JsonValue::array();
         d.as_object_mut()["approved"] = true;

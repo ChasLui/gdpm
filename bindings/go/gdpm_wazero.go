@@ -24,6 +24,42 @@ func (c *Client) ExecCommand(_ context.Context, _ string) (int32, string) {
 	return 4, `{"schema_version":1,"ok":false,"exit_code":4,"error":{"code":"ERR_UNSUPPORTED_OPERATION","message":"gdpm.wasm not embedded in this build"}}`
 }
 
+func (c *Client) Init(ctx context.Context, _ string) (int32, string) {
+	return c.ExecCommand(ctx, "")
+}
+
+func (c *Client) Add(ctx context.Context, _ string, _ string) (int32, string) {
+	return c.ExecCommand(ctx, "")
+}
+
+func (c *Client) Remove(ctx context.Context, _ string, _ string) (int32, string) {
+	return c.ExecCommand(ctx, "")
+}
+
+func (c *Client) Update(ctx context.Context, _ string) (int32, string) {
+	return c.ExecCommand(ctx, "")
+}
+
+func (c *Client) Outdated(ctx context.Context, _ string) (int32, string) {
+	return c.ExecCommand(ctx, "")
+}
+
+func (c *Client) Search(ctx context.Context, _ string, _ string) (int32, string) {
+	return c.ExecCommand(ctx, "")
+}
+
+func (c *Client) Override(ctx context.Context, _ string, _ string, _ string) (int32, string) {
+	return c.ExecCommand(ctx, "")
+}
+
+func (c *Client) Eject(ctx context.Context, _ string, _ string) (int32, string) {
+	return c.ExecCommand(ctx, "")
+}
+
+func (c *Client) ExportPrepare(ctx context.Context, _ string, _ bool) (int32, string) {
+	return c.ExecCommand(ctx, "")
+}
+
 func (c *Client) List(ctx context.Context, _ string) (int32, string) {
 	return c.ExecCommand(ctx, "")
 }
@@ -49,6 +85,30 @@ func (c *Client) Validate(ctx context.Context, _ string, _ string) (int32, strin
 }
 
 func (c *Client) StoreStatus(ctx context.Context, _ string, _ string) (int32, string) {
+	return c.ExecCommand(ctx, "")
+}
+
+func (c *Client) StoreVerify(ctx context.Context, _ string, _ string, _ bool) (int32, string) {
+	return c.ExecCommand(ctx, "")
+}
+
+func (c *Client) StorePrune(ctx context.Context, _ string, _ string, _ bool) (int32, string) {
+	return c.ExecCommand(ctx, "")
+}
+
+func (c *Client) Pack(ctx context.Context, _ string, _ bool) (int32, string) {
+	return c.ExecCommand(ctx, "")
+}
+
+func (c *Client) Schema(ctx context.Context, _ string, _ string) (int32, string) {
+	return c.ExecCommand(ctx, "")
+}
+
+func (c *Client) Dlx(ctx context.Context, _ string, _ string, _ bool) (int32, string) {
+	return c.ExecCommand(ctx, "")
+}
+
+func (c *Client) ExecTool(ctx context.Context, _ string, _ string) (int32, string) {
 	return c.ExecCommand(ctx, "")
 }
 

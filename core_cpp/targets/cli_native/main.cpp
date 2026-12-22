@@ -89,16 +89,31 @@ int main(int argc, char** argv) {
 
     std::string arg_parse_error;
     std::vector<std::string> positionals;
+    gdpm::JsonValue tool_args = gdpm::JsonValue::array();
+    bool after_dashdash = false;
     for (; idx < args.size(); ++idx) {
         const std::string& a = args[idx];
+        if (after_dashdash) {
+            tool_args.as_array_mut().push_back(a);
+            continue;
+        }
+        if (a == "--" && (cmd == "exec" || cmd == "dlx")) {
+            after_dashdash = true;
+            continue;
+        }
         if (a == "--project" && idx + 1 < args.size()) { project = args[++idx]; }
         else if (a == "--store-dir" && idx + 1 < args.size()) { req.as_object_mut()["store_dir"] = args[++idx]; }
+        else if (a == "--cache-dir" && idx + 1 < args.size()) { req.as_object_mut()["cache_dir"] = args[++idx]; }
+        else if (a == "--package" && idx + 1 < args.size()) { req.as_object_mut()["package"] = args[++idx]; }
         else if (a == "--import-method" && idx + 1 < args.size()) { req.as_object_mut()["import_method"] = args[++idx]; }
         else if (a == "--format" && idx + 1 < args.size()) { req.as_object_mut()["format"] = args[++idx]; }
         else if (a == "--target" && idx + 1 < args.size()) { req.as_object_mut()["target"] = args[++idx]; }
         else if (a == "--godot-bin" && idx + 1 < args.size()) { req.as_object_mut()["godot_bin"] = args[++idx]; }
         else if (a == "--out" && idx + 1 < args.size()) { req.as_object_mut()["out"] = args[++idx]; }
         else if (a == "--schema" && idx + 1 < args.size()) { req.as_object_mut()["schema"] = args[++idx]; }
+        else if (a == "--name" && idx + 1 < args.size()) { req.as_object_mut()["name"] = args[++idx]; }
+        else if (a == "--template" && idx + 1 < args.size()) { req.as_object_mut()["template"] = args[++idx]; }
+        else if (a == "--platform" && idx + 1 < args.size()) { req.as_object_mut()["platform"] = args[++idx]; }
         else if (a == "--max-age" && idx + 1 < args.size()) {
             int64_t v = 0;
             if (!parse_nonneg_int(args[++idx], v)) { arg_parse_error = "Invalid integer for --max-age: " + args[idx]; }
@@ -120,6 +135,16 @@ int main(int argc, char** argv) {
         else if (a == "--fields" && idx + 1 < args.size()) { req.as_object_mut()["fields"] = args[++idx]; }
         else if (a == "--dev") { req.as_object_mut()["dev"] = true; }
         else if (a == "--link") { req.as_object_mut()["link"] = true; }
+        else if (a == "--exact") { req.as_object_mut()["exact"] = true; }
+        else if (a == "--write-git-config") { req.as_object_mut()["write_git_config"] = true; }
+        else if (a == "--quarantine") { req.as_object_mut()["quarantine"] = true; }
+        else if (a == "--repair") { req.as_object_mut()["repair"] = true; }
+        else if (a == "--check-only") { req.as_object_mut()["check_only"] = true; }
+        else if (a == "--no-cache") { req.as_object_mut()["no_cache"] = true; }
+        else if (a == "--run") { req.as_object_mut()["execute"] = true; }
+        else if (a == "--verbose") { req.as_object_mut()["verbose"] = true; }
+        else if (a == "--quiet") { req.as_object_mut()["quiet"] = true; }
+        else if (a == "--no-color") { req.as_object_mut()["no_color"] = true; }
         else if (a == "--json") { json_mode = true; }
         else if (a == "--dry-run") { req.as_object_mut()["dry_run"] = true; }
         else if (a == "--offline") { req.as_object_mut()["offline"] = true; }
@@ -150,7 +175,20 @@ int main(int argc, char** argv) {
         return engine.run_mcp_stdio(project, read_only);
     }
 
-    if (cmd == "validate" && !positionals.empty()) req.as_object_mut()["file"] = positionals[0];
+    if (cmd == "validate") {
+        if (positionals.size() == 1) {
+            req.as_object_mut()["file"] = positionals[0];
+        } else if (positionals.size() >= 2) {
+            gdpm::JsonValue files_arr = gdpm::JsonValue::array();
+            for (const auto& fpath : positionals) files_arr.as_array_mut().push_back(fpath);
+            req.as_object_mut()["files"] = std::move(files_arr);
+        }
+    }
+    if (cmd == "update" && !positionals.empty()) {
+        gdpm::JsonValue pkgs_arr = gdpm::JsonValue::array();
+        for (const auto& pkg_name : positionals) pkgs_arr.as_array_mut().push_back(pkg_name);
+        req.as_object_mut()["packages"] = std::move(pkgs_arr);
+    }
     if (cmd == "add" && !positionals.empty()) req.as_object_mut()["spec"] = positionals[0];
     if (cmd == "search" && !positionals.empty()) req.as_object_mut()["query"] = positionals[0];
     if ((cmd == "remove" || cmd == "eject") && !positionals.empty()) req.as_object_mut()["pkg"] = positionals[0];
@@ -158,7 +196,13 @@ int main(int argc, char** argv) {
         if (!positionals.empty()) req.as_object_mut()["pkg"] = positionals[0];
         if (positionals.size() >= 2) req.as_object_mut()["version"] = positionals[1];
     }
-    if ((cmd == "exec" || cmd == "dlx") && !positionals.empty()) req.as_object_mut()["tool"] = positionals[0];
+    if (cmd == "exec" || cmd == "dlx") {
+        if (!positionals.empty()) req.as_object_mut()["tool"] = positionals[0];
+        for (size_t pos_idx = 1; pos_idx < positionals.size(); ++pos_idx) {
+            tool_args.as_array_mut().push_back(positionals[pos_idx]);
+        }
+        req.as_object_mut()["args"] = std::move(tool_args);
+    }
 
     gdpm_ctx_t* ctx = gdpm_ctx_create("{}");
     std::string req_str = gdpm::dump_json_compact(req);

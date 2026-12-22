@@ -106,6 +106,73 @@ impl Client {
         self.exec_command(&payload)
     }
 
+    pub fn init(&self, project: &str) -> Result<(i32, String), String> {
+        self.exec_project_command("init", project)
+    }
+
+    pub fn add(&self, project: &str, spec: &str) -> Result<(i32, String), String> {
+        let payload = format!(
+            "{{\"command\":\"add\",\"project\":\"{}\",\"spec\":\"{}\"}}",
+            escape_json_string(project),
+            escape_json_string(spec)
+        );
+        self.exec_command(&payload)
+    }
+
+    pub fn remove(&self, project: &str, pkg: &str) -> Result<(i32, String), String> {
+        let payload = format!(
+            "{{\"command\":\"remove\",\"project\":\"{}\",\"pkg\":\"{}\"}}",
+            escape_json_string(project),
+            escape_json_string(pkg)
+        );
+        self.exec_command(&payload)
+    }
+
+    pub fn update(&self, project: &str) -> Result<(i32, String), String> {
+        self.exec_project_command("update", project)
+    }
+
+    pub fn outdated(&self, project: &str) -> Result<(i32, String), String> {
+        self.exec_project_command("outdated", project)
+    }
+
+    pub fn search(&self, project: &str, query: &str) -> Result<(i32, String), String> {
+        let payload = format!(
+            "{{\"command\":\"search\",\"project\":\"{}\",\"query\":\"{}\"}}",
+            escape_json_string(project),
+            escape_json_string(query)
+        );
+        self.exec_command(&payload)
+    }
+
+    pub fn override_pkg(&self, project: &str, pkg: &str, version: &str) -> Result<(i32, String), String> {
+        let payload = format!(
+            "{{\"command\":\"override\",\"project\":\"{}\",\"pkg\":\"{}\",\"version\":\"{}\"}}",
+            escape_json_string(project),
+            escape_json_string(pkg),
+            escape_json_string(version)
+        );
+        self.exec_command(&payload)
+    }
+
+    pub fn eject(&self, project: &str, pkg: &str) -> Result<(i32, String), String> {
+        let payload = format!(
+            "{{\"command\":\"eject\",\"project\":\"{}\",\"pkg\":\"{}\"}}",
+            escape_json_string(project),
+            escape_json_string(pkg)
+        );
+        self.exec_command(&payload)
+    }
+
+    pub fn export_prepare(&self, project: &str, dereference: bool) -> Result<(i32, String), String> {
+        let payload = format!(
+            "{{\"command\":\"export_prepare\",\"project\":\"{}\",\"dereference\":{}}}",
+            escape_json_string(project),
+            if dereference { "true" } else { "false" }
+        );
+        self.exec_command(&payload)
+    }
+
     pub fn list(&self, project: &str) -> Result<(i32, String), String> {
         self.exec_project_command("list", project)
     }
@@ -143,6 +210,63 @@ impl Client {
         );
         self.exec_command(&payload)
     }
+
+    pub fn store_verify(&self, project: &str, store_dir: &str, fast: bool) -> Result<(i32, String), String> {
+        let payload = format!(
+            "{{\"command\":\"store_verify\",\"project\":\"{}\",\"store_dir\":\"{}\",\"fast\":{}}}",
+            escape_json_string(project),
+            escape_json_string(store_dir),
+            if fast { "true" } else { "false" }
+        );
+        self.exec_command(&payload)
+    }
+
+    pub fn store_prune(&self, project: &str, store_dir: &str, dry_run: bool) -> Result<(i32, String), String> {
+        let payload = format!(
+            "{{\"command\":\"store_prune\",\"project\":\"{}\",\"store_dir\":\"{}\",\"dry_run\":{}}}",
+            escape_json_string(project),
+            escape_json_string(store_dir),
+            if dry_run { "true" } else { "false" }
+        );
+        self.exec_command(&payload)
+    }
+
+    pub fn pack(&self, project: &str, dry_run: bool) -> Result<(i32, String), String> {
+        let payload = format!(
+            "{{\"command\":\"pack\",\"project\":\"{}\",\"dry_run\":{}}}",
+            escape_json_string(project),
+            if dry_run { "true" } else { "false" }
+        );
+        self.exec_command(&payload)
+    }
+
+    pub fn schema(&self, target: &str, format: &str) -> Result<(i32, String), String> {
+        let payload = format!(
+            "{{\"command\":\"schema\",\"target\":\"{}\",\"format\":\"{}\"}}",
+            escape_json_string(target),
+            escape_json_string(format)
+        );
+        self.exec_command(&payload)
+    }
+
+    pub fn dlx(&self, project: &str, tool: &str, yes: bool) -> Result<(i32, String), String> {
+        let payload = format!(
+            "{{\"command\":\"dlx\",\"project\":\"{}\",\"tool\":\"{}\",\"yes\":{}}}",
+            escape_json_string(project),
+            escape_json_string(tool),
+            if yes { "true" } else { "false" }
+        );
+        self.exec_command(&payload)
+    }
+
+    pub fn exec_tool(&self, project: &str, tool: &str) -> Result<(i32, String), String> {
+        let payload = format!(
+            "{{\"command\":\"exec\",\"project\":\"{}\",\"tool\":\"{}\"}}",
+            escape_json_string(project),
+            escape_json_string(tool)
+        );
+        self.exec_command(&payload)
+    }
 }
 
 impl Drop for Client {
@@ -164,9 +288,15 @@ mod tests {
         assert_eq!(Client::abi_version(), 1);
         assert!(!Client::core_version().is_empty());
         let client = Client::new("{}").expect("create client");
+        let (schema_code, schema_env) = client.schema("godot", "jsonschema").expect("schema command");
+        assert_eq!(schema_code, 0);
+        assert!(schema_env.contains("urn:gdpm:schema:v1:godot"));
         if let Ok(project) = env::var("GDPM_TEST_PROJECT") {
             let (code, envelope) = client.list(&project).expect("list command");
             assert_eq!(code, 0, "unexpected envelope: {}", envelope);
+            let manifest_path = format!("{}/godot.json", project);
+            let (val_code, val_env) = client.validate(&project, &manifest_path).expect("validate command");
+            assert_eq!(val_code, 0, "unexpected validate envelope: {}", val_env);
             if let Ok(expected_hash) = env::var("GDPM_EXPECTED_MANIFEST_HASH") {
                 assert!(
                     envelope.contains(&expected_hash),

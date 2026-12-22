@@ -20,10 +20,17 @@ All `warnings`, `error.message`, and `error.context` strings pass through the bu
 
 ## Agent-First CLI Flags
 
-- `--dry-run --json`: Preview `install`, `add`, `remove`, `eject`, `export-prepare`, and `store prune` without touching disk.
-- `--fields <csv>`: Project top-level or nested dotted keys from `data` (for example `plan_hash,risk_summary.tool_scripts`). Works identically in CLI and C ABI bindings.
+- `--dry-run --json`: Preview `install`, `add`, `remove`, `eject`, `export-prepare`, `pack`, and `store prune` without touching disk.
+- `--fields <csv>`: Project top-level or nested dotted keys from `data` (for example `plan_hash,risk_summary.tool_scripts`). Works identically in CLI, GDScript fallback, and C ABI bindings.
 - `--limit <n>`: Cap `list`/`inspect`, `search`, and `outdated` results (default `50`).
 - `--cursor <n>`: Offset cursor for paginating `list`/`inspect`, `search`, and `outdated` results. Paginated responses include `total_count`, `truncated`, and `next_cursor` (`integer | null`).
+- `--template <game|addon|tool>` & `--write-git-config`: Scaffold project manifests and recommended `.gitignore`/`.gitattributes` rules on `init`.
+- `--exact`: Strip leading `^`/`~` range prefixes when running `add`.
+- `--quarantine` & `--repair`: Isolate or re-download corrupted CAS blobs during `store verify`.
+- `--check-only` & `--platform <macos|windows|linux>`: Filter `.gdextension` audits during `export-prepare`.
+- `--package <spec>`: Resolve a `bin` entry from a specific package in `gdx`/`dlx` (supports `inline` and `sharded` registries).
+- Multi-file `validate`: Pass multiple files (`gdpm validate godot.json godot-lock.json --json`) or `--schema <target>` across all 7 Draft 2020-12 schemas.
+- Selective `update`: Pass package IDs (`gdpm update pkg_one`) to refresh only target packages while keeping others locked.
 - Non-interactive detection: Setting `CI=true` or `GDPM_NON_INTERACTIVE=1` (or piping `stdin`) disables prompts and fails closed with exit `5` when approval is required.
 
 ## Exit Codes
