@@ -7,12 +7,16 @@
 #include "semver.hpp"
 #include "sha256.hpp"
 #include "zip_guard.hpp"
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <mutex>
 #include <set>
 #include <thread>
+#if !defined(_WIN32)
+#include <csignal>
+#endif
 
 namespace gdpm {
 
@@ -30,6 +34,58 @@ std::string iso8601_now() {
     std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
     return buf;
 }
+
+int64_t read_live_editor_pid(const fs::path& project_root) {
+    std::string raw_pid;
+    if (!read_file_text(project_root / ".godot_pm" / "editor.pid", raw_pid)) {
+        return 0;
+    }
+    std::string trimmed_pid = GdpmRcConfig::trim(raw_pid);
+    if (trimmed_pid.empty()) {
+        return 0;
+    }
+    int64_t pid_value = 0;
+    try {
+        size_t parsed_len = 0;
+        long long parsed = std::stoll(trimmed_pid, &parsed_len, 10);
+        if (parsed_len != trimmed_pid.size() || parsed <= 0) {
+            return 0;
+        }
+        pid_value = static_cast<int64_t>(parsed);
+    } catch (...) {
+        return 0;
+    }
+#if !defined(_WIN32)
+    if (::kill(static_cast<pid_t>(pid_value), 0) == 0 || errno == EPERM) {
+        return pid_value;
+    }
+    return 0;
+#else
+    return pid_value;
+#endif
+}
+
+void emit_editor_reload_signal(
+    const fs::path& project_root,
+    const std::string& command,
+    const std::string& manifest_hash
+) {
+    int64_t editor_pid = read_live_editor_pid(project_root);
+    if (editor_pid <= 0) {
+        return;
+    }
+    JsonValue signal = JsonValue::object();
+    auto& fields = signal.as_object_mut();
+    fields["schema_version"] = int64_t(1);
+    fields["command"] = command;
+    fields["manifest_hash"] = manifest_hash;
+    fields["timestamp"] = iso8601_now();
+    fields["editor_pid"] = editor_pid;
+    std::string write_error;
+    write_file_atomic(project_root / ".godot_pm" / "reload_signal.json", dump_json(signal), write_error);
+}
+
+std::string build_manifest_hash_or_empty(const fs::path& project_root);
 
 fs::path resolve_install_root(const fs::path& project_root, const JsonValue& manifest) {
     std::string ir = manifest.get_string("install_root", "res://addons");
@@ -66,6 +122,18 @@ std::string compute_manifest_hash(const JsonValue& manifest) {
     o["dev_dependencies"] = manifest.contains("dev_dependencies") ? manifest.at_or_null("dev_dependencies") : JsonValue::object();
     o["overrides"] = manifest.contains("overrides") ? manifest.at_or_null("overrides") : JsonValue::object();
     return "sha256:" + sha256_string(dump_json_compact(sub));
+}
+
+std::string build_manifest_hash_or_empty(const fs::path& project_root) {
+    std::string raw_manifest;
+    if (!read_file_text(project_root / "godot.json", raw_manifest)) {
+        return "";
+    }
+    try {
+        return compute_manifest_hash(parse_json(raw_manifest));
+    } catch (...) {
+        return "";
+    }
 }
 
 // Atomically add or remove a plugin.cfg res:// path inside project.godot [editor_plugins] enabled=PackedStringArray(...)
@@ -192,6 +260,87 @@ export interface GodotManifest {
   x_metadata?: Record<string, unknown>;
 }
 
+export interface PlanOperation {
+  action: "add" | "keep" | "remove" | "update";
+  pkg_id: string;
+  version?: string;
+  source?: string;
+  installed?: boolean;
+}
+
+export interface RiskSummary {
+  tool_scripts: string[];
+  editor_plugins: string[];
+  gdextensions: string[];
+  executable_paths: string[];
+  requires_editor: boolean;
+}
+
+export interface GdpmPlanData {
+  plan_hash: string;
+  manifest_hash: string;
+  operations: PlanOperation[];
+  risk_summary: RiskSummary;
+}
+
+export interface InspectData {
+  name: string;
+  version: string;
+  manifest_hash: string;
+  lockfile_synced: boolean;
+  host_godot_version: string;
+  host_engine_flavor: string;
+  ejected_packages: string[];
+  editor_running: boolean;
+  packages: Record<string, unknown>;
+  total_count?: number;
+  truncated?: boolean;
+  next_cursor?: number | null;
+}
+
+export interface SearchResultItem {
+  name: string;
+  latest: string;
+  description: string;
+}
+
+export interface SearchData {
+  query: string;
+  results: SearchResultItem[];
+  total_count: number;
+  truncated: boolean;
+  next_cursor: number | null;
+}
+
+export interface OutdatedItem {
+  package: string;
+  current: string;
+  wanted: string;
+}
+
+export interface OutdatedData {
+  outdated: OutdatedItem[];
+  total_count: number;
+  truncated: boolean;
+  next_cursor: number | null;
+}
+
+export interface StoreStatusData {
+  store_root: string;
+  objects: number;
+  total_bytes: number;
+  registered_projects: number;
+}
+
+export interface ErrorCatalogEntry {
+  code: string;
+  exit_code: number;
+  action: string;
+  description: string;
+  command?: string;
+  safe_auto: boolean;
+}
+
 export interface GdpmEnvelope<T = unknown> {
   schema_version: 1;
   command: string;
@@ -224,6 +373,67 @@ class Remediation(TypedDict, total=False):
     command: str
     safe_auto: bool
 
+class PlanOperation(TypedDict, total=False):
+    action: Literal["add", "keep", "remove", "update"]
+    pkg_id: str
+    version: str
+    source: str
+    installed: bool
+
+class RiskSummary(TypedDict):
+    tool_scripts: List[str]
+    editor_plugins: List[str]
+    gdextensions: List[str]
+    executable_paths: List[str]
+    requires_editor: bool
+
+class GdpmPlanData(TypedDict):
+    plan_hash: str
+    manifest_hash: str
+    operations: List[PlanOperation]
+    risk_summary: RiskSummary
+
+class InspectData(TypedDict, total=False):
+    name: str
+    version: str
+    manifest_hash: str
+    lockfile_synced: bool
+    host_godot_version: str
+    host_engine_flavor: str
+    ejected_packages: List[str]
+    editor_running: bool
+    packages: Dict[str, Any]
+    total_count: int
+    truncated: bool
+    next_cursor: Optional[int]
+
+class SearchData(TypedDict):
+    query: str
+    results: List[Dict[str, str]]
+    total_count: int
+    truncated: bool
+    next_cursor: Optional[int]
+
+class OutdatedData(TypedDict):
+    outdated: List[Dict[str, str]]
+    total_count: int
+    truncated: bool
+    next_cursor: Optional[int]
+
+class StoreStatusData(TypedDict):
+    store_root: str
+    objects: int
+    total_bytes: int
+    registered_projects: int
+
+class ErrorCatalogEntry(TypedDict, total=False):
+    code: str
+    exit_code: int
+    action: str
+    description: str
+    command: str
+    safe_auto: bool
+
 class GdpmError(TypedDict):
     code: str
     message: str
@@ -243,7 +453,7 @@ class GdpmEnvelope(TypedDict):
 )";
 }
 
-} // namespace
+}
 
 Engine::Engine(const JsonValue& config) {
     if (config.is_object()) {
@@ -252,7 +462,15 @@ Engine::Engine(const JsonValue& config) {
     }
 }
 
-CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, void* /*ud*/) {
+CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb cb, void* ud) {
+    CommandResult result = execute_internal(req, cb, ud);
+    if (result.ok && req.contains("fields") && !req.get_string("fields").empty() && result.data.is_object()) {
+        result.data = project_json_fields(result.data, req.get_string("fields"));
+    }
+    return result;
+}
+
+CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb /*cb*/, void* /*ud*/) {
     std::string cmd = req.get_string("command", "");
     fs::path project_root = fs::path(req.get_string("project", "."));
     std::string store_override = req.get_string("store_dir", "");
@@ -687,6 +905,20 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
         if (!fs::exists(fs::symlink_status(pkg_dir, ec))) {
             return CommandResult::fail(cmd, 6, "ERR_FS_IO_FAILED", "Package not installed: " + pkg);
         }
+        if (dry_run) {
+            JsonValue ejected = JsonValue::object();
+            std::string eraw;
+            if (read_file_text(project_root / ".godot_pm" / "ejected.json", eraw)) {
+                try { ejected = parse_json(eraw); } catch (...) {}
+            }
+            JsonValue d = JsonValue::object();
+            d.as_object_mut()["dry_run"] = true;
+            d.as_object_mut()["action"] = std::string("eject");
+            d.as_object_mut()["package"] = pkg;
+            d.as_object_mut()["path"] = pkg_dir.string();
+            d.as_object_mut()["already_ejected"] = ejected.contains(pkg);
+            return CommandResult::success(cmd, std::move(d));
+        }
         fs::path tmp_copy = project_root / ".godot_pm" / "tmp" / (pkg + "_eject_copy");
         std::string rerr;
         safe_remove_path(tmp_copy, rerr);
@@ -709,6 +941,7 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
         }
         ejected.as_object_mut()[pkg] = iso8601_now();
         write_file_atomic(project_root / ".godot_pm" / "ejected.json", dump_json(ejected), rerr);
+        emit_editor_reload_signal(project_root, cmd, build_manifest_hash_or_empty(project_root));
 
         JsonValue d = JsonValue::object();
         d.as_object_mut()["ejected"] = pkg;
@@ -733,11 +966,20 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
                 return CommandResult::fail(cmd, 6, "ERR_FS_IO_FAILED", "No export_backup.json found to restore");
             }
             JsonValue bdoc = parse_json(braw);
+            if (dry_run) {
+                JsonValue d = JsonValue::object();
+                d.as_object_mut()["dry_run"] = true;
+                d.as_object_mut()["symlinks"] = JsonValue::array();
+                d.as_object_mut()["case_conflicts"] = JsonValue::array();
+                d.as_object_mut()["missing_gdextension_libs"] = JsonValue::array();
+                d.as_object_mut()["would_restore"] = int64_t(bdoc.as_object().size());
+                d.as_object_mut()["dereferenced"] = false;
+                return CommandResult::success(cmd, std::move(d));
+            }
             int64_t restored = 0;
             for (const auto& [name, entry] : bdoc.as_object()) {
                 fs::path link_path = entry.get_string("link_path");
                 fs::path target_path = entry.get_string("target_path");
-                // Check if dereferenced copy was modified since --dereference
                 if (!force && entry.contains("file_hashes") && entry.at_or_null("file_hashes").is_object()) {
                     for (const auto& [rel, old_sha] : entry.at_or_null("file_hashes").as_object()) {
                         bool ok_r = false;
@@ -754,11 +996,13 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
                 ++restored;
             }
             fs::remove(backup_file, ec);
+            emit_editor_reload_signal(project_root, cmd, build_manifest_hash_or_empty(project_root));
             JsonValue d = JsonValue::object();
             d.as_object_mut()["restored"] = restored;
             return CommandResult::success(cmd, std::move(d));
         }
 
+        bool apply_deref = deref && !dry_run;
         JsonValue symlinks = JsonValue::array();
         JsonValue case_conflicts = JsonValue::array();
         JsonValue missing_libs = JsonValue::array();
@@ -773,7 +1017,7 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
                 }
                 if (fs::is_symlink(st)) {
                     symlinks.as_array_mut().push_back(e.path().string());
-                    if (deref) {
+                    if (apply_deref) {
                         fs::path target = fs::read_symlink(e.path(), ec);
                         fs::path tmp = project_root / ".godot_pm" / "tmp" / (name + "_deref");
                         std::string rerr;
@@ -825,22 +1069,26 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
                 }
             }
         }
-        if (deref && !backup_map.as_object().empty()) {
+        if (apply_deref && !backup_map.as_object().empty()) {
             std::string werr;
             write_file_atomic(backup_file, dump_json(backup_map), werr);
+            emit_editor_reload_signal(project_root, cmd, build_manifest_hash_or_empty(project_root));
         }
         JsonValue d = JsonValue::object();
+        if (dry_run) {
+            d.as_object_mut()["dry_run"] = true;
+        }
         d.as_object_mut()["symlinks"] = std::move(symlinks);
         d.as_object_mut()["case_conflicts"] = std::move(case_conflicts);
         d.as_object_mut()["missing_gdextension_libs"] = std::move(missing_libs);
-        d.as_object_mut()["dereferenced"] = deref;
+        d.as_object_mut()["dereferenced"] = apply_deref;
         return CommandResult::success(cmd, std::move(d));
     }
 
-    // 8b. SEARCH (with --limit & .gdpmrc [mirrors])
     if (cmd == "search") {
         std::string query = to_lower_ascii(req.get_string("query", ""));
-        int64_t limit = req.get_int("limit", 50);
+        int64_t limit = std::max<int64_t>(0, req.get_int("limit", 50));
+        int64_t cursor = std::max<int64_t>(0, req.get_int("cursor", 0));
         std::string alias = req.get_string("registry", "default");
         std::string mraw;
         if (!read_file_text(project_root / "godot.json", mraw)) {
@@ -861,25 +1109,34 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
             return CommandResult::fail(cmd, 4, "ERR_NETWORK_TIMEOUT", "Registry search failed: " + resp.error);
         }
         JsonValue idx = parse_json(resp.body);
-        JsonValue results = JsonValue::array();
+        std::vector<JsonValue> matched;
         for (const auto& [pname, pinfo] : idx.at_or_null("packages").as_object()) {
-            if (static_cast<int64_t>(results.as_array().size()) >= limit) break;
             std::string hay = to_lower_ascii(pname + " " + pinfo.get_string("description"));
             if (query.empty() || hay.find(query) != std::string::npos) {
                 JsonValue item = JsonValue::object();
                 item.as_object_mut()["name"] = pname;
                 item.as_object_mut()["latest"] = pinfo.get_string("latest");
                 item.as_object_mut()["description"] = pinfo.get_string("description");
-                results.as_array_mut().push_back(std::move(item));
+                matched.push_back(std::move(item));
             }
         }
+        int64_t total_count = static_cast<int64_t>(matched.size());
+        int64_t start_index = std::min<int64_t>(cursor, total_count);
+        int64_t end_index = std::min<int64_t>(start_index + limit, total_count);
+        JsonValue results = JsonValue::array();
+        for (int64_t idx_item = start_index; idx_item < end_index; ++idx_item) {
+            results.as_array_mut().push_back(std::move(matched[static_cast<size_t>(idx_item)]));
+        }
+        bool truncated = end_index < total_count;
         JsonValue d = JsonValue::object();
         d.as_object_mut()["query"] = query;
         d.as_object_mut()["results"] = std::move(results);
+        d.as_object_mut()["total_count"] = total_count;
+        d.as_object_mut()["truncated"] = truncated;
+        d.as_object_mut()["next_cursor"] = truncated ? JsonValue(end_index) : JsonValue(nullptr);
         return CommandResult::success(cmd, std::move(d));
     }
 
-    // 9. LIST / INSPECT
     if (cmd == "list" || cmd == "inspect") {
         std::string mraw;
         if (!read_file_text(project_root / "godot.json", mraw)) {
@@ -894,9 +1151,24 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
             try {
                 JsonValue lock = parse_json(lraw);
                 lock_synced = (lock.get_string("manifest_hash") == mhash);
-                if (lock.contains("packages")) lock_pkgs = lock.at_or_null("packages");
+                if (lock.contains("packages") && lock.at_or_null("packages").is_object()) {
+                    lock_pkgs = lock.at_or_null("packages");
+                }
             } catch (...) {}
         }
+        JsonValue ejected_packages = JsonValue::array();
+        std::string eraw;
+        if (read_file_text(project_root / ".godot_pm" / "ejected.json", eraw)) {
+            try {
+                JsonValue ej = parse_json(eraw);
+                if (ej.is_object()) {
+                    for (const auto& [pkg_name, _] : ej.as_object()) {
+                        ejected_packages.as_array_mut().push_back(pkg_name);
+                    }
+                }
+            } catch (...) {}
+        }
+        bool has_pagination = req.contains("limit") || req.contains("cursor");
         JsonValue d = JsonValue::object();
         d.as_object_mut()["name"] = manifest.get_string("name");
         d.as_object_mut()["version"] = manifest.get_string("version");
@@ -904,11 +1176,34 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
         d.as_object_mut()["lockfile_synced"] = lock_synced;
         d.as_object_mut()["host_godot_version"] = host_godot_version_;
         d.as_object_mut()["host_engine_flavor"] = host_engine_flavor_;
-        d.as_object_mut()["packages"] = std::move(lock_pkgs);
+        d.as_object_mut()["ejected_packages"] = std::move(ejected_packages);
+        d.as_object_mut()["editor_running"] = (read_live_editor_pid(project_root) > 0);
+        if (has_pagination) {
+            int64_t limit = std::max<int64_t>(0, req.get_int("limit", 50));
+            int64_t cursor = std::max<int64_t>(0, req.get_int("cursor", 0));
+            const auto& pkg_map = lock_pkgs.as_object();
+            std::vector<std::string> pkg_keys;
+            pkg_keys.reserve(pkg_map.size());
+            for (const auto& [k, _] : pkg_map) pkg_keys.push_back(k);
+            int64_t total_count = static_cast<int64_t>(pkg_keys.size());
+            int64_t start_index = std::min<int64_t>(cursor, total_count);
+            int64_t end_index = std::min<int64_t>(start_index + limit, total_count);
+            JsonValue paged_pkgs = JsonValue::object();
+            for (int64_t idx_item = start_index; idx_item < end_index; ++idx_item) {
+                const std::string& key = pkg_keys[static_cast<size_t>(idx_item)];
+                paged_pkgs.as_object_mut()[key] = pkg_map.at(key);
+            }
+            bool truncated = end_index < total_count;
+            d.as_object_mut()["packages"] = std::move(paged_pkgs);
+            d.as_object_mut()["total_count"] = total_count;
+            d.as_object_mut()["truncated"] = truncated;
+            d.as_object_mut()["next_cursor"] = truncated ? JsonValue(end_index) : JsonValue(nullptr);
+        } else {
+            d.as_object_mut()["packages"] = std::move(lock_pkgs);
+        }
         return CommandResult::success(cmd, std::move(d));
     }
 
-    // 10. REMOVE
     if (cmd == "remove") {
         std::string pkg = req.get_string("pkg", "");
         if (!is_valid_pkg_id(pkg)) return CommandResult::fail(cmd, 2, "ERR_INVALID_ARGS", "Invalid package id");
@@ -920,13 +1215,28 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
             return CommandResult::fail(cmd, 2, "ERR_MANIFEST_INVALID", "godot.json not found");
         }
         JsonValue manifest = parse_json(mraw);
-        if (manifest.contains("dependencies") && manifest.at_or_null("dependencies").is_object()) {
+        bool in_deps = manifest.contains("dependencies") && manifest.at_or_null("dependencies").is_object() &&
+                       manifest.at_or_null("dependencies").contains(pkg);
+        bool in_dev_deps = manifest.contains("dev_dependencies") && manifest.at_or_null("dev_dependencies").is_object() &&
+                           manifest.at_or_null("dev_dependencies").contains(pkg);
+        fs::path pkg_dir = resolve_install_root(project_root, manifest) / pkg;
+        if (dry_run) {
+            std::error_code ec;
+            JsonValue d = JsonValue::object();
+            d.as_object_mut()["dry_run"] = true;
+            d.as_object_mut()["action"] = std::string("remove");
+            d.as_object_mut()["package"] = pkg;
+            d.as_object_mut()["installed"] = fs::exists(fs::symlink_status(pkg_dir, ec));
+            d.as_object_mut()["in_dependencies"] = in_deps;
+            d.as_object_mut()["in_dev_dependencies"] = in_dev_deps;
+            return CommandResult::success(cmd, std::move(d));
+        }
+        if (in_deps) {
             manifest.as_object_mut()["dependencies"].as_object_mut().erase(pkg);
         }
-        if (manifest.contains("dev_dependencies") && manifest.at_or_null("dev_dependencies").is_object()) {
+        if (in_dev_deps) {
             manifest.as_object_mut()["dev_dependencies"].as_object_mut().erase(pkg);
         }
-        fs::path pkg_dir = resolve_install_root(project_root, manifest) / pkg;
         std::string rerr;
         if (!safe_remove_path(pkg_dir, rerr)) {
             return CommandResult::fail(cmd, 6, "ERR_FS_IO_FAILED", rerr);
@@ -935,12 +1245,12 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
         if (!ir_rel.empty() && ir_rel.back() == '/') ir_rel.pop_back();
         sync_project_godot_plugin(project_root, ir_rel + "/" + pkg + "/plugin.cfg", false);
         write_file_atomic(project_root / "godot.json", dump_json(manifest), rerr);
+        emit_editor_reload_signal(project_root, cmd, compute_manifest_hash(manifest));
         JsonValue d = JsonValue::object();
         d.as_object_mut()["removed"] = pkg;
         return CommandResult::success(cmd, std::move(d));
     }
 
-    // 10b. ADD
     if (cmd == "add") {
         std::string spec_str = req.get_string("spec", "");
         std::string local_p = req.get_string("local", "");
@@ -958,8 +1268,18 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
         if (!read_file_text(project_root / "godot.json", mraw)) {
             return CommandResult::fail(cmd, 2, "ERR_MANIFEST_INVALID", "godot.json not found");
         }
-        JsonValue manifest = parse_json(mraw);
         std::string target_field = is_dev ? "dev_dependencies" : "dependencies";
+        if (dry_run) {
+            JsonValue d = JsonValue::object();
+            d.as_object_mut()["dry_run"] = true;
+            d.as_object_mut()["action"] = std::string("add");
+            d.as_object_mut()["package"] = pkg_id;
+            d.as_object_mut()["version_range"] = ver_range;
+            d.as_object_mut()["target_field"] = target_field;
+            d.as_object_mut()["source"] = local_p.empty() ? std::string("registry") : std::string("local");
+            return CommandResult::success(cmd, std::move(d));
+        }
+        JsonValue manifest = parse_json(mraw);
         if (!manifest.contains(target_field) || !manifest.at_or_null(target_field).is_object()) {
             manifest.as_object_mut()[target_field] = JsonValue::object();
         }
@@ -982,7 +1302,7 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
         }
         JsonValue inst_req = req;
         inst_req.as_object_mut()["command"] = std::string("install");
-        auto res = execute(inst_req);
+        auto res = execute_internal(inst_req, nullptr, nullptr);
         if (!res.ok) {
             std::string rb_err;
             write_file_atomic(project_root / "godot.json", mraw, rb_err);
@@ -990,8 +1310,9 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
         return res;
     }
 
-    // 10c. OUTDATED
     if (cmd == "outdated") {
+        int64_t limit = std::max<int64_t>(0, req.get_int("limit", 50));
+        int64_t cursor = std::max<int64_t>(0, req.get_int("cursor", 0));
         std::string mraw;
         if (!read_file_text(project_root / "godot.json", mraw)) {
             return CommandResult::fail(cmd, 2, "ERR_MANIFEST_INVALID", "godot.json not found");
@@ -1008,7 +1329,7 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
         if (!latest_res.ok) {
             return CommandResult::fail(cmd, latest_res.exit_code, latest_res.error_code, latest_res.error_message);
         }
-        JsonValue items = JsonValue::array();
+        std::vector<JsonValue> all_items;
         for (const auto& [pid, rp] : latest_res.packages) {
             if (rp.source != "registry") continue;
             std::string current = lock.at_or_null("packages").at_or_null(pid).get_string("version", "none");
@@ -1017,19 +1338,30 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
                 it.as_object_mut()["package"] = pid;
                 it.as_object_mut()["current"] = current;
                 it.as_object_mut()["wanted"] = rp.version;
-                items.as_array_mut().push_back(std::move(it));
+                all_items.push_back(std::move(it));
             }
         }
+        int64_t total_count = static_cast<int64_t>(all_items.size());
+        int64_t start_index = std::min<int64_t>(cursor, total_count);
+        int64_t end_index = std::min<int64_t>(start_index + limit, total_count);
+        JsonValue items = JsonValue::array();
+        for (int64_t idx_item = start_index; idx_item < end_index; ++idx_item) {
+            items.as_array_mut().push_back(std::move(all_items[static_cast<size_t>(idx_item)]));
+        }
+        bool truncated = end_index < total_count;
         JsonValue d = JsonValue::object();
         d.as_object_mut()["outdated"] = std::move(items);
+        d.as_object_mut()["total_count"] = total_count;
+        d.as_object_mut()["truncated"] = truncated;
+        d.as_object_mut()["next_cursor"] = truncated ? JsonValue(end_index) : JsonValue(nullptr);
         return CommandResult::success(cmd, std::move(d));
     }
 
-    // 11. INSTALL / CI-INSTALL / UPDATE / PLAN
     if (cmd == "install" || cmd == "ci-install" || cmd == "update" || cmd == "plan") {
         bool is_ci = (cmd == "ci-install") || req.get_bool("frozen_lockfile", false);
         bool is_plan = (cmd == "plan") || dry_run;
-        bool is_update = (cmd == "update");
+        std::string plan_mode = req.get_string("mode", "install");
+        bool is_update = (cmd == "update") || (is_plan && plan_mode == "update");
 
         std::string mraw;
         if (!read_file_text(project_root / "godot.json", mraw)) {
@@ -1043,6 +1375,50 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
         auto violations = validate_godot_manifest(manifest);
         if (!violations.empty()) {
             return CommandResult::fail(cmd, 2, "ERR_MANIFEST_INVALID", violations[0].message);
+        }
+
+        if (is_plan && plan_mode == "remove") {
+            std::string remove_pkg = req.get_string("pkg", "");
+            if (!is_valid_pkg_id(remove_pkg)) {
+                return CommandResult::fail(cmd, 2, "ERR_INVALID_ARGS", "Invalid package id for remove plan");
+            }
+            fs::path install_root = resolve_install_root(project_root, manifest);
+            std::string mhash = compute_manifest_hash(manifest);
+            JsonValue ejected = JsonValue::object();
+            std::string eraw;
+            if (read_file_text(project_root / ".godot_pm" / "ejected.json", eraw)) {
+                try { ejected = parse_json(eraw); } catch (...) {}
+            }
+            std::error_code rec;
+            JsonValue plan_ops = JsonValue::array();
+            JsonValue op = JsonValue::object();
+            op.as_object_mut()["action"] = std::string("remove");
+            op.as_object_mut()["pkg_id"] = remove_pkg;
+            op.as_object_mut()["installed"] = fs::exists(fs::symlink_status(install_root / remove_pkg, rec));
+            plan_ops.as_array_mut().push_back(std::move(op));
+            JsonValue risk_summary = JsonValue::object();
+            risk_summary.as_object_mut()["tool_scripts"] = JsonValue::array();
+            risk_summary.as_object_mut()["editor_plugins"] = JsonValue::array();
+            risk_summary.as_object_mut()["gdextensions"] = JsonValue::array();
+            risk_summary.as_object_mut()["executable_paths"] = JsonValue::array();
+            risk_summary.as_object_mut()["requires_editor"] = false;
+            JsonValue plan = JsonValue::object();
+            plan.as_object_mut()["manifest_hash"] = mhash;
+            plan.as_object_mut()["operations"] = plan_ops;
+            plan.as_object_mut()["risk_summary"] = risk_summary;
+            JsonValue hash_input = plan;
+            hash_input.as_object_mut()["plan_mode"] = std::string("remove");
+            hash_input.as_object_mut()["production"] = production;
+            hash_input.as_object_mut()["pkg"] = remove_pkg;
+            hash_input.as_object_mut()["ejected_sha256"] = sha256_string(dump_json_compact(ejected));
+            hash_input.as_object_mut()["host_godot_version"] = host_godot_version_;
+            hash_input.as_object_mut()["host_engine_flavor"] = host_engine_flavor_;
+            plan.as_object_mut()["plan_hash"] = "sha256:" + sha256_string(dump_json_compact(hash_input));
+            return CommandResult::success(cmd, std::move(plan));
+        }
+
+        if (is_plan && plan_mode != "install" && plan_mode != "update") {
+            return CommandResult::fail(cmd, 2, "ERR_INVALID_ARGS", "Invalid plan mode: " + plan_mode);
         }
 
         // Check engine_flavor compatibility
@@ -1520,6 +1896,8 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
             plan.as_object_mut()["operations"] = plan_ops;
             plan.as_object_mut()["risk_summary"] = risk_summary;
             JsonValue hash_input = plan;
+            hash_input.as_object_mut()["plan_mode"] = plan_mode;
+            hash_input.as_object_mut()["production"] = production;
             hash_input.as_object_mut()["ejected_sha256"] = sha256_string(dump_json_compact(ejected));
             hash_input.as_object_mut()["host_godot_version"] = host_godot_version_;
             hash_input.as_object_mut()["host_engine_flavor"] = host_engine_flavor_;
@@ -1586,6 +1964,8 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
             std::string werr;
             write_file_atomic(store_root / "projects" / (proj_hash + ".json"), dump_json(pref), werr);
         }
+
+        emit_editor_reload_signal(project_root, cmd, mhash);
 
         JsonValue d = JsonValue::object();
         d.as_object_mut()["installed"] = installed_count;
@@ -1654,10 +2034,53 @@ CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb /*cb*/, voi
     return CommandResult::fail(cmd, 2, "ERR_INVALID_ARGS", "Unknown command: " + cmd);
 }
 
-// Built-in zero-dependency MCP Server (JSON-RPC 2.0 over stdio)
 int Engine::run_mcp_stdio(const std::string& project_dir, bool read_only) {
     std::string line;
     std::string last_plan_hash;
+    JsonValue last_plan_req = JsonValue::object();
+
+    auto make_schema_obj = [](JsonValue properties, const std::vector<std::string>& required_fields = {}) {
+        JsonValue schema = JsonValue::object();
+        schema.as_object_mut()["type"] = std::string("object");
+        schema.as_object_mut()["properties"] = std::move(properties);
+        if (!required_fields.empty()) {
+            JsonValue required_arr = JsonValue::array();
+            for (const auto& field : required_fields) {
+                required_arr.as_array_mut().push_back(field);
+            }
+            schema.as_object_mut()["required"] = std::move(required_arr);
+        }
+        schema.as_object_mut()["additionalProperties"] = false;
+        return schema;
+    };
+
+    auto make_prop = [](const std::string& type_name, const std::string& description) {
+        JsonValue prop = JsonValue::object();
+        prop.as_object_mut()["type"] = type_name;
+        prop.as_object_mut()["description"] = description;
+        return prop;
+    };
+
+    auto make_enum_prop = [](const std::vector<std::string>& values, const std::string& description) {
+        JsonValue prop = JsonValue::object();
+        prop.as_object_mut()["type"] = std::string("string");
+        JsonValue enum_arr = JsonValue::array();
+        for (const auto& val : values) {
+            enum_arr.as_array_mut().push_back(val);
+        }
+        prop.as_object_mut()["enum"] = std::move(enum_arr);
+        prop.as_object_mut()["description"] = description;
+        return prop;
+    };
+
+    auto make_annotations = [](bool is_read_only, bool is_destructive, bool is_idempotent, bool is_open_world) {
+        JsonValue ann = JsonValue::object();
+        ann.as_object_mut()["readOnlyHint"] = is_read_only;
+        ann.as_object_mut()["destructiveHint"] = is_destructive;
+        ann.as_object_mut()["idempotentHint"] = is_idempotent;
+        ann.as_object_mut()["openWorldHint"] = is_open_world;
+        return ann;
+    };
 
     while (std::getline(std::cin, line)) {
         if (line.empty() || line.size() > 1048576) continue;
@@ -1684,30 +2107,168 @@ int Engine::run_mcp_stdio(const std::string& project_dir, bool read_only) {
             JsonValue caps = JsonValue::object();
             caps.as_object_mut()["tools"] = JsonValue::object();
             caps.as_object_mut()["resources"] = JsonValue::object();
+            caps.as_object_mut()["prompts"] = JsonValue::object();
             res.as_object_mut()["capabilities"] = std::move(caps);
+            res.as_object_mut()["instructions"] = std::string(
+                "Use gdpm_inspect first, then gdpm_plan to review risk_summary and obtain plan_hash before calling gdpm_apply. "
+                "Keep auto_enable false for third-party plugins and inspect gdpm://project/lockfile-summary instead of raw lockfiles."
+            );
             resp.as_object_mut()["result"] = std::move(res);
+        } else if (method == "ping") {
+            resp.as_object_mut()["result"] = JsonValue::object();
         } else if (method == "tools/list") {
             JsonValue tools = JsonValue::array();
-            auto add_tool = [&](const std::string& name, const std::string& desc, bool ro) {
+            auto add_tool = [&](const std::string& name, const std::string& desc, bool ro,
+                                JsonValue input_schema, JsonValue annotations) {
                 if (read_only && !ro) return;
                 JsonValue t = JsonValue::object();
                 t.as_object_mut()["name"] = name;
                 t.as_object_mut()["description"] = desc;
-                t.as_object_mut()["inputSchema"] = JsonValue::object();
+                t.as_object_mut()["inputSchema"] = std::move(input_schema);
+                t.as_object_mut()["annotations"] = std::move(annotations);
                 tools.as_array_mut().push_back(std::move(t));
             };
-            add_tool("gdpm_inspect", "Inspect godot.json, lockfile sync, and host flavor", true);
-            add_tool("gdpm_search", "Search configured Godot package registries", true);
-            add_tool("gdpm_outdated", "Check outdated dependencies", true);
-            add_tool("gdpm_plan", "Generate dry-run dependency plan with plan_hash", true);
-            add_tool("gdpm_store_status", "Inspect CAS store health and deduplication", true);
-            add_tool("gdpm_apply", "Apply a previously planned change using plan_hash", false);
-            add_tool("gdpm_eject", "Eject a hardlinked package to a local writable copy", false);
-            add_tool("gdpm_export_prepare", "Audit and dereference symlinks before export", false);
-            add_tool("gdpm_store_prune", "Prune orphaned CAS objects respecting TTL", false);
-            add_tool("gdpm_gdx_run", "Run an approved gdx ephemeral tool", false);
+
+            JsonValue inspect_props = JsonValue::object();
+            inspect_props.as_object_mut()["limit"] = make_prop("integer", "Maximum number of packages to return.");
+            inspect_props.as_object_mut()["cursor"] = make_prop("integer", "Offset cursor for package pagination.");
+            inspect_props.as_object_mut()["fields"] = make_prop("string", "Comma-separated dotted fields to project.");
+            add_tool("gdpm_inspect", "Inspect godot.json, lockfile sync, ejected packages, editor state, and host flavor", true,
+                     make_schema_obj(std::move(inspect_props)), make_annotations(true, false, true, false));
+
+            JsonValue search_props = JsonValue::object();
+            search_props.as_object_mut()["query"] = make_prop("string", "Case-insensitive keyword filter.");
+            search_props.as_object_mut()["limit"] = make_prop("integer", "Maximum results to return (default 50).");
+            search_props.as_object_mut()["cursor"] = make_prop("integer", "Offset cursor for pagination.");
+            search_props.as_object_mut()["registry"] = make_prop("string", "Registry alias from godot.json.");
+            add_tool("gdpm_search", "Search configured Godot package registries", true,
+                     make_schema_obj(std::move(search_props)), make_annotations(true, false, true, true));
+
+            JsonValue outdated_props = JsonValue::object();
+            outdated_props.as_object_mut()["limit"] = make_prop("integer", "Maximum outdated items to return.");
+            outdated_props.as_object_mut()["cursor"] = make_prop("integer", "Offset cursor for pagination.");
+            outdated_props.as_object_mut()["offline"] = make_prop("boolean", "Use offline lockfile data only.");
+            add_tool("gdpm_outdated", "Check outdated dependencies", true,
+                     make_schema_obj(std::move(outdated_props)), make_annotations(true, false, true, true));
+
+            JsonValue plan_props = JsonValue::object();
+            plan_props.as_object_mut()["mode"] = make_enum_prop({"install", "update", "remove"}, "Planned operation mode.");
+            plan_props.as_object_mut()["pkg"] = make_prop("string", "Target package ID when mode is remove.");
+            plan_props.as_object_mut()["production"] = make_prop("boolean", "Exclude dev_dependencies from the plan.");
+            plan_props.as_object_mut()["offline"] = make_prop("boolean", "Resolve offline from existing lockfile and CAS.");
+            plan_props.as_object_mut()["store_dir"] = make_prop("string", "Optional CAS store directory override.");
+            add_tool("gdpm_plan", "Generate dry-run dependency plan with plan_hash and risk_summary", true,
+                     make_schema_obj(std::move(plan_props)), make_annotations(true, false, true, true));
+
+            JsonValue store_status_props = JsonValue::object();
+            store_status_props.as_object_mut()["store_dir"] = make_prop("string", "Optional CAS store directory override.");
+            add_tool("gdpm_store_status", "Inspect CAS store health and deduplication", true,
+                     make_schema_obj(std::move(store_status_props)), make_annotations(true, false, true, false));
+
+            JsonValue apply_props = JsonValue::object();
+            apply_props.as_object_mut()["plan_hash"] = make_prop("string", "Exact plan_hash returned by the latest gdpm_plan call.");
+            add_tool("gdpm_apply", "Apply a previously planned change using single-use plan_hash", false,
+                     make_schema_obj(std::move(apply_props), {"plan_hash"}), make_annotations(false, false, true, true));
+
+            JsonValue eject_props = JsonValue::object();
+            eject_props.as_object_mut()["pkg"] = make_prop("string", "Installed package ID to eject.");
+            eject_props.as_object_mut()["dry_run"] = make_prop("boolean", "Preview eject without modifying disk.");
+            add_tool("gdpm_eject", "Eject a hardlinked package to a local writable copy", false,
+                     make_schema_obj(std::move(eject_props), {"pkg"}), make_annotations(false, false, true, false));
+
+            JsonValue export_props = JsonValue::object();
+            export_props.as_object_mut()["dereference"] = make_prop("boolean", "Convert symlinked packages to real directories.");
+            export_props.as_object_mut()["restore"] = make_prop("boolean", "Restore symlinks saved by a prior dereference.");
+            export_props.as_object_mut()["force"] = make_prop("boolean", "Discard local edits when restoring symlinks.");
+            export_props.as_object_mut()["dry_run"] = make_prop("boolean", "Audit without changing disk state.");
+            add_tool("gdpm_export_prepare", "Audit and dereference symlinks before export", false,
+                     make_schema_obj(std::move(export_props)), make_annotations(false, false, true, false));
+
+            JsonValue prune_props = JsonValue::object();
+            prune_props.as_object_mut()["dry_run"] = make_prop("boolean", "Preview removals without deleting blobs (default true).");
+            prune_props.as_object_mut()["max_age_days"] = make_prop("integer", "Minimum unreferenced blob age in days.");
+            prune_props.as_object_mut()["force"] = make_prop("boolean", "Ignore max_age_days while keeping active window guard.");
+            prune_props.as_object_mut()["store_dir"] = make_prop("string", "Optional CAS store directory override.");
+            add_tool("gdpm_store_prune", "Prune orphaned CAS objects respecting TTL", false,
+                     make_schema_obj(std::move(prune_props)), make_annotations(false, true, false, false));
+
+            JsonValue gdx_props = JsonValue::object();
+            gdx_props.as_object_mut()["tool"] = make_prop("string", "Tool name or tool@version identifier.");
+            gdx_props.as_object_mut()["yes"] = make_prop("boolean", "Explicitly approve remote execution.");
+            gdx_props.as_object_mut()["no_cache"] = make_prop("boolean", "Use an isolated temporary directory.");
+            gdx_props.as_object_mut()["godot_bin"] = make_prop("string", "Optional Godot executable override.");
+            add_tool("gdpm_gdx_run", "Run an approved gdx ephemeral tool", false,
+                     make_schema_obj(std::move(gdx_props), {"tool"}), make_annotations(false, true, false, true));
+
             JsonValue res = JsonValue::object();
             res.as_object_mut()["tools"] = std::move(tools);
+            resp.as_object_mut()["result"] = std::move(res);
+        } else if (method == "prompts/list") {
+            JsonValue prompts = JsonValue::array();
+            auto add_prompt = [&](const std::string& name, const std::string& desc, JsonValue args_arr) {
+                JsonValue p = JsonValue::object();
+                p.as_object_mut()["name"] = name;
+                p.as_object_mut()["description"] = desc;
+                p.as_object_mut()["arguments"] = std::move(args_arr);
+                prompts.as_array_mut().push_back(std::move(p));
+            };
+            auto make_arg = [](const std::string& name, const std::string& desc, bool required) {
+                JsonValue arg = JsonValue::object();
+                arg.as_object_mut()["name"] = name;
+                arg.as_object_mut()["description"] = desc;
+                arg.as_object_mut()["required"] = required;
+                return arg;
+            };
+            add_prompt("gdpm_safe_upgrade", "Inspect outdated dependencies, plan update, audit risk_summary, and apply via plan_hash.", JsonValue::array());
+            add_prompt("gdpm_security_audit", "Audit project health, CAS permissions, @tool/EditorPlugin/.gdextension risk files, and symlinks.", JsonValue::array());
+            JsonValue conflict_args = JsonValue::array();
+            conflict_args.as_array_mut().push_back(make_arg("package", "Conflicting package ID from ERR_SEMVER_CONFLICT.", true));
+            add_prompt("gdpm_resolve_conflict", "Diagnose dependency conflict chains and propose a minimal root override.", std::move(conflict_args));
+            add_prompt("gdpm_ci_setup", "Verify deterministic lockfile readiness and emit the two-step headless CI workflow.", JsonValue::array());
+            JsonValue res = JsonValue::object();
+            res.as_object_mut()["prompts"] = std::move(prompts);
+            resp.as_object_mut()["result"] = std::move(res);
+        } else if (method == "prompts/get") {
+            std::string prompt_name = params.get_string("name");
+            JsonValue prompt_args = params.contains("arguments") ? params.at_or_null("arguments") : JsonValue::object();
+            std::string prompt_desc;
+            std::string prompt_text;
+            if (prompt_name == "gdpm_safe_upgrade") {
+                prompt_desc = "Safe two-phase dependency upgrade workflow";
+                prompt_text = "Call gdpm_inspect, then gdpm_outdated, then gdpm_plan with mode='update'. "
+                              "Summarize risk_summary (tool_scripts, editor_plugins, gdextensions, executable_paths) before calling gdpm_apply with plan_hash.";
+            } else if (prompt_name == "gdpm_security_audit") {
+                prompt_desc = "Security and export readiness audit workflow";
+                prompt_text = "Read gdpm://project/health, gdpm://project/lockfile-summary, and gdpm://store/status. "
+                              "Run gdpm_plan to surface @tool, EditorPlugin, .gdextension, and executable_paths risks, and confirm auto_enable remains false.";
+            } else if (prompt_name == "gdpm_resolve_conflict") {
+                std::string pkg = prompt_args.get_string("package", "<pkg>");
+                prompt_desc = "SemVer diamond conflict remediation workflow";
+                prompt_text = "Inspect the ERR_SEMVER_CONFLICT chains for '" + pkg + "'. "
+                              "Propose the smallest compatible version pin via gdpm override " + pkg + " <version>, then re-run gdpm_plan.";
+            } else if (prompt_name == "gdpm_ci_setup") {
+                prompt_desc = "Two-step headless CI readiness workflow";
+                prompt_text = "Verify godot-lock.json matches manifest_hash using gdpm_inspect. "
+                              "Configure CI Step 1 as 'gdpm ci-install' and Step 2 as 'godot --headless --import'. Never combine --headless --editor --script.";
+            } else {
+                JsonValue err = JsonValue::object();
+                err.as_object_mut()["code"] = int64_t(-32602);
+                err.as_object_mut()["message"] = "Unknown prompt name: " + prompt_name;
+                resp.as_object_mut()["error"] = std::move(err);
+                std::cout << dump_json_compact(resp) << "\n" << std::flush;
+                continue;
+            }
+            JsonValue messages = JsonValue::array();
+            JsonValue msg = JsonValue::object();
+            msg.as_object_mut()["role"] = std::string("user");
+            JsonValue content = JsonValue::object();
+            content.as_object_mut()["type"] = std::string("text");
+            content.as_object_mut()["text"] = prompt_text;
+            msg.as_object_mut()["content"] = std::move(content);
+            messages.as_array_mut().push_back(std::move(msg));
+            JsonValue res = JsonValue::object();
+            res.as_object_mut()["description"] = prompt_desc;
+            res.as_object_mut()["messages"] = std::move(messages);
             resp.as_object_mut()["result"] = std::move(res);
         } else if (method == "resources/list") {
             JsonValue resources = JsonValue::array();
@@ -1726,6 +2287,7 @@ int Engine::run_mcp_stdio(const std::string& project_dir, bool read_only) {
             std::string text = "{}";
             if (uri == "gdpm://project/manifest") {
                 read_file_text(fs::path(project_dir) / "godot.json", text);
+                text = redact_secrets(text);
             } else if (uri == "gdpm://project/lockfile-summary") {
                 std::string lraw;
                 if (read_file_text(fs::path(project_dir) / "godot-lock.json", lraw)) {
@@ -1757,11 +2319,7 @@ int Engine::run_mcp_stdio(const std::string& project_dir, bool read_only) {
                 q.as_object_mut()["project"] = project_dir;
                 text = dump_json_compact(execute(q).to_envelope(0));
             } else if (uri == "gdpm://errors/catalog") {
-                JsonValue cat = JsonValue::array();
-                for (const char* c : {"ERR_INVALID_ARGS","ERR_MANIFEST_INVALID","ERR_LOCKFILE_UNSUPPORTED","ERR_SEMVER_CONFLICT","ERR_SOURCE_CONFLICT","ERR_GODOT_VERSION_INCOMPATIBLE","ERR_ENGINE_FLAVOR_MISMATCH","ERR_REGISTRY_NOT_FOUND","ERR_AUTH_REQUIRED","ERR_RATE_LIMITED","ERR_UPSTREAM_5XX","ERR_NETWORK_TIMEOUT","ERR_SCHEMA_INVALID","ERR_UNSUPPORTED_OPERATION","ERR_HASH_MISMATCH","ERR_ZIP_SECURITY_VIOLATION","ERR_USER_REJECTED","ERR_STORE_PERMISSION_UNSAFE","ERR_FS_IO_FAILED","ERR_LOCAL_DEP_MISSING","ERR_SELF_UPDATE_IN_EDITOR","ERR_LOCKFILE_DRIFT","ERR_CANCELLED"}) {
-                    cat.as_array_mut().push_back(std::string(c));
-                }
-                text = dump_json_compact(cat);
+                text = dump_json_compact(build_error_catalog_json());
             } else {
                 JsonValue err = JsonValue::object();
                 err.as_object_mut()["code"] = int64_t(-32602);
@@ -1787,50 +2345,80 @@ int Engine::run_mcp_stdio(const std::string& project_dir, bool read_only) {
             CommandResult cr;
             if (tname == "gdpm_inspect") {
                 cmd_req.as_object_mut()["command"] = std::string("inspect");
+                if (args.contains("limit")) cmd_req.as_object_mut()["limit"] = args.get_int("limit", 50);
+                if (args.contains("cursor")) cmd_req.as_object_mut()["cursor"] = args.get_int("cursor", 0);
+                if (args.contains("fields")) cmd_req.as_object_mut()["fields"] = args.get_string("fields");
                 cr = execute(cmd_req);
             } else if (tname == "gdpm_search") {
                 cmd_req.as_object_mut()["command"] = std::string("search");
                 cmd_req.as_object_mut()["query"] = args.get_string("query", "");
                 if (args.contains("limit")) cmd_req.as_object_mut()["limit"] = args.get_int("limit", 50);
+                if (args.contains("cursor")) cmd_req.as_object_mut()["cursor"] = args.get_int("cursor", 0);
+                if (args.contains("registry")) cmd_req.as_object_mut()["registry"] = args.get_string("registry");
                 cr = execute(cmd_req);
             } else if (tname == "gdpm_outdated") {
                 cmd_req.as_object_mut()["command"] = std::string("outdated");
+                if (args.contains("limit")) cmd_req.as_object_mut()["limit"] = args.get_int("limit", 50);
+                if (args.contains("cursor")) cmd_req.as_object_mut()["cursor"] = args.get_int("cursor", 0);
+                if (args.contains("offline")) cmd_req.as_object_mut()["offline"] = args.get_bool("offline", false);
                 cr = execute(cmd_req);
             } else if (tname == "gdpm_plan") {
                 cmd_req.as_object_mut()["command"] = std::string("plan");
+                cmd_req.as_object_mut()["mode"] = args.get_string("mode", "install");
+                if (args.contains("pkg")) cmd_req.as_object_mut()["pkg"] = args.get_string("pkg");
+                if (args.contains("production")) cmd_req.as_object_mut()["production"] = args.get_bool("production", false);
+                if (args.contains("offline")) cmd_req.as_object_mut()["offline"] = args.get_bool("offline", false);
+                if (args.contains("store_dir")) cmd_req.as_object_mut()["store_dir"] = args.get_string("store_dir");
                 cr = execute(cmd_req);
-                if (cr.ok) last_plan_hash = cr.data.get_string("plan_hash");
+                if (cr.ok) {
+                    last_plan_hash = cr.data.get_string("plan_hash");
+                    last_plan_req = cmd_req;
+                }
             } else if (tname == "gdpm_apply") {
                 if (read_only) {
                     cr = CommandResult::fail("apply", 5, "ERR_USER_REJECTED", "MCP server is in --read-only mode");
                 } else {
                     std::string ph = args.get_string("plan_hash");
-                    JsonValue check_plan = JsonValue::object();
-                    check_plan.as_object_mut()["project"] = project_dir;
-                    check_plan.as_object_mut()["command"] = std::string("plan");
-                    auto live_plan = execute(check_plan);
-                    std::string live_ph = live_plan.ok ? live_plan.data.get_string("plan_hash") : "";
-                    if (ph.empty() || ph != last_plan_hash || ph != live_ph) {
-                        cr = CommandResult::fail("apply", 7, "ERR_LOCKFILE_DRIFT", "plan_hash mismatch or state drifted since gdpm_plan; re-run gdpm_plan");
+                    if (ph.empty() || last_plan_hash.empty() || ph != last_plan_hash) {
+                        cr = CommandResult::fail("apply", 7, "ERR_LOCKFILE_DRIFT", "plan_hash mismatch or already consumed; run gdpm_plan first");
                     } else {
-                        cmd_req.as_object_mut()["command"] = std::string("install");
-                        cr = execute(cmd_req);
+                        auto live_plan = execute(last_plan_req);
+                        std::string live_ph = live_plan.ok ? live_plan.data.get_string("plan_hash") : "";
+                        if (live_ph != ph) {
+                            last_plan_hash.clear();
+                            cr = CommandResult::fail("apply", 7, "ERR_LOCKFILE_DRIFT", "State drifted since gdpm_plan; re-run gdpm_plan");
+                        } else {
+                            JsonValue apply_req = last_plan_req;
+                            std::string planned_mode = last_plan_req.get_string("mode", "install");
+                            apply_req.as_object_mut()["command"] = planned_mode;
+                            apply_req.as_object_mut()["dry_run"] = false;
+                            last_plan_hash.clear();
+                            cr = execute(apply_req);
+                        }
                     }
                 }
             } else if (tname == "gdpm_store_status") {
                 cmd_req.as_object_mut()["command"] = std::string("store_status");
+                if (args.contains("store_dir")) cmd_req.as_object_mut()["store_dir"] = args.get_string("store_dir");
                 cr = execute(cmd_req);
             } else if (!read_only && tname == "gdpm_eject") {
                 cmd_req.as_object_mut()["command"] = std::string("eject");
                 cmd_req.as_object_mut()["pkg"] = args.get_string("pkg");
+                cmd_req.as_object_mut()["dry_run"] = args.get_bool("dry_run", false);
                 cr = execute(cmd_req);
             } else if (!read_only && tname == "gdpm_export_prepare") {
                 cmd_req.as_object_mut()["command"] = std::string("export_prepare");
                 cmd_req.as_object_mut()["dereference"] = args.get_bool("dereference", false);
+                cmd_req.as_object_mut()["restore"] = args.get_bool("restore", false);
+                cmd_req.as_object_mut()["force"] = args.get_bool("force", false);
+                cmd_req.as_object_mut()["dry_run"] = args.get_bool("dry_run", false);
                 cr = execute(cmd_req);
             } else if (!read_only && tname == "gdpm_store_prune") {
                 cmd_req.as_object_mut()["command"] = std::string("store_prune");
                 cmd_req.as_object_mut()["dry_run"] = args.get_bool("dry_run", true);
+                if (args.contains("max_age_days")) cmd_req.as_object_mut()["max_age_days"] = args.get_int("max_age_days", 14);
+                cmd_req.as_object_mut()["force"] = args.get_bool("force", false);
+                if (args.contains("store_dir")) cmd_req.as_object_mut()["store_dir"] = args.get_string("store_dir");
                 cr = execute(cmd_req);
             } else if (!read_only && tname == "gdpm_gdx_run") {
                 cmd_req.as_object_mut()["command"] = std::string("dlx");

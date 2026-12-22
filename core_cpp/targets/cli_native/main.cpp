@@ -1,12 +1,8 @@
 #include "../../src/engine.hpp"
 #include "../../include/gdpm_c_api.h"
 #include <iostream>
-#include <set>
 #include <string>
 #include <vector>
-#if !defined(_WIN32)
-#include <unistd.h>
-#endif
 
 static void print_help() {
     std::cout << "gdpm " << gdpm::kGdpmVersion << " (Godot 4.7.2 Native Package Manager)\n"
@@ -29,7 +25,13 @@ static void print_help() {
               << "  validate [file]        Offline Draft 2020-12 JSON Schema validation\n"
               << "  schema                 Export JSON Schema / TS .d.ts / Python .pyi\n"
               << "  mcp                    Start built-in MCP stdio server\n"
-              << "  exec / dlx <tool>      Run ephemeral Godot tool (gdx)\n";
+              << "  exec / dlx <tool>      Run ephemeral Godot tool (gdx)\n\n"
+              << "Agent & Automation Options:\n"
+              << "  --json                 Emit a single JSON envelope to stdout\n"
+              << "  --dry-run              Preview operations and plan_hash without disk writes\n"
+              << "  --fields <csv>         Project dotted data fields (e.g. plan_hash,risk_summary.tool_scripts)\n"
+              << "  --limit <n>            Cap list/search/outdated result count (default 50)\n"
+              << "  --cursor <n>           Offset cursor for paginated list/search/outdated results\n";
 }
 
 int main(int argc, char** argv) {
@@ -71,13 +73,7 @@ int main(int argc, char** argv) {
     }
 
     req.as_object_mut()["command"] = cmd;
-    bool is_tty =
-#if !defined(_WIN32)
-        (::isatty(STDIN_FILENO) != 0);
-#else
-        false;
-#endif
-    req.as_object_mut()["is_tty"] = is_tty;
+    req.as_object_mut()["is_tty"] = gdpm::is_interactive_stdin();
 
     auto parse_nonneg_int = [&](const std::string& val, int64_t& out) -> bool {
         try {
@@ -115,6 +111,11 @@ int main(int argc, char** argv) {
             int64_t v = 0;
             if (!parse_nonneg_int(args[++idx], v)) { arg_parse_error = "Invalid integer for --limit: " + args[idx]; }
             else req.as_object_mut()["limit"] = v;
+        }
+        else if (a == "--cursor" && idx + 1 < args.size()) {
+            int64_t v = 0;
+            if (!parse_nonneg_int(args[++idx], v)) { arg_parse_error = "Invalid integer for --cursor: " + args[idx]; }
+            else req.as_object_mut()["cursor"] = v;
         }
         else if (a == "--fields" && idx + 1 < args.size()) { req.as_object_mut()["fields"] = args[++idx]; }
         else if (a == "--dev") { req.as_object_mut()["dev"] = true; }
@@ -164,23 +165,7 @@ int main(int argc, char** argv) {
     gdpm_result_t res = gdpm_exec_command(ctx, req_str.c_str(), nullptr, nullptr);
 
     if (json_mode) {
-        if (req.contains("fields") && !req.get_string("fields").empty()) {
-            auto env = gdpm::parse_json(res.json_envelope);
-            if (env.get_bool("ok") && env.at_or_null("data").is_object()) {
-                std::set<std::string> keep;
-                std::stringstream ss(req.get_string("fields"));
-                std::string tok;
-                while (std::getline(ss, tok, ',')) if (!tok.empty()) keep.insert(tok);
-                gdpm::JsonValue proj = gdpm::JsonValue::object();
-                for (const auto& [k, v] : env.at_or_null("data").as_object()) {
-                    if (keep.count(k)) proj.as_object_mut()[k] = v;
-                }
-                env.as_object_mut()["data"] = std::move(proj);
-            }
-            std::cout << gdpm::dump_json_compact(env) << "\n";
-        } else {
-            std::cout << res.json_envelope << "\n";
-        }
+        std::cout << res.json_envelope << "\n";
     } else {
         auto env = gdpm::parse_json(res.json_envelope);
         if (env.get_bool("ok")) {

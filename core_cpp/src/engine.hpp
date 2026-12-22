@@ -1,4 +1,5 @@
 #pragma once
+#include "agent_support.hpp"
 #include "json_util.hpp"
 #include "../include/gdpm_c_api.h"
 #include <atomic>
@@ -35,7 +36,12 @@ struct CommandResult {
         r.exit_code = exit_c; r.ok = false; r.command = cmd;
         r.data = nullptr;
         r.error_code = err_c; r.error_message = msg;
-        r.error_context = std::move(ctx); r.remediation = std::move(rem);
+        r.error_context = std::move(ctx);
+        if (rem.is_array() && !rem.as_array().empty()) {
+            r.remediation = std::move(rem);
+        } else {
+            r.remediation = default_remediation_for_code(err_c);
+        }
         return r;
     }
 
@@ -49,7 +55,7 @@ struct CommandResult {
         o["exit_code"] = int64_t(exit_code);
         o["duration_ms"] = duration_ms;
         JsonValue warns = JsonValue::array();
-        for (const auto& w : warnings) warns.as_array_mut().push_back(w);
+        for (const auto& w : warnings) warns.as_array_mut().push_back(redact_secrets(w));
         o["warnings"] = std::move(warns);
         if (ok) {
             o["data"] = data;
@@ -59,8 +65,10 @@ struct CommandResult {
             JsonValue err = JsonValue::object();
             auto& eo = err.as_object_mut();
             eo["code"] = error_code;
-            eo["message"] = error_message;
-            eo["context"] = error_context;
+            eo["message"] = redact_secrets(error_message);
+            JsonValue safe_context = error_context;
+            redact_json_value(safe_context);
+            eo["context"] = std::move(safe_context);
             eo["remediation"] = remediation;
             o["error"] = std::move(err);
         }
@@ -73,6 +81,8 @@ class Engine {
     std::string host_godot_version_ = "4.7.2";
     std::string host_engine_flavor_ = "standard";
 
+    CommandResult execute_internal(const JsonValue& req, gdpm_progress_cb cb, void* ud);
+
 public:
     explicit Engine(const JsonValue& config = JsonValue::object());
     void cancel() { cancelled_.store(true); }
@@ -81,4 +91,4 @@ public:
     int run_mcp_stdio(const std::string& project_dir, bool read_only);
 };
 
-} // namespace gdpm
+}

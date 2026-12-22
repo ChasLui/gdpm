@@ -3,9 +3,6 @@
 #include <iostream>
 #include <string>
 #include <vector>
-#if !defined(_WIN32)
-#include <unistd.h>
-#endif
 
 int main(int argc, char** argv) {
     auto print_help = []() {
@@ -21,12 +18,7 @@ int main(int argc, char** argv) {
     }
     gdpm::JsonValue req = gdpm::JsonValue::object();
     req.as_object_mut()["command"] = std::string("dlx");
-    req.as_object_mut()["is_tty"] =
-#if !defined(_WIN32)
-        (::isatty(STDIN_FILENO) != 0);
-#else
-        false;
-#endif
+    req.as_object_mut()["is_tty"] = gdpm::is_interactive_stdin();
     bool json_mode = false;
     bool after_dashdash = false;
     gdpm::JsonValue tool_args = gdpm::JsonValue::array();
@@ -53,7 +45,7 @@ int main(int argc, char** argv) {
         else if (a == "--project" && i + 1 < argc) req.as_object_mut()["project"] = std::string(argv[++i]);
         else if (a == "--godot-bin" && i + 1 < argc) req.as_object_mut()["godot_bin"] = std::string(argv[++i]);
         else if (!req.contains("tool")) req.as_object_mut()["tool"] = a;
-        else tool_args.as_array_mut().push_back(a);
+        else tool_args.as_array_mut().emplace_back(std::move(a));
     }
     req.as_object_mut()["args"] = std::move(tool_args);
     gdpm_ctx_t* ctx = gdpm_ctx_create("{}");
