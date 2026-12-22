@@ -1,0 +1,9 @@
+[package]
+name = "gdpm"
+version = "0.1.0"
+edition = "2021"
+description = "Safe Rust FFI bindings for libgdpm_core (Godot 4.7.2 Native Package Manager)"
+
+[lib]
+name = "gdpm"
+path = "src/lib.rs"

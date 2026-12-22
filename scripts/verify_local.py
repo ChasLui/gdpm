@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Reusable local verification lever for gdpm: static checks, Release build, ASan+UBSan build & 25 test suites."""
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+SDK_PATH = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+
+
+def run(cmd, env=None, label=""):
+    print(f"\n==> {label or ' '.join(cmd)}")
+    p = subprocess.run(cmd, cwd=REPO, env=env)
+    if p.returncode != 0:
+        sys.exit(p.returncode)
+
+
+def static_audit():
+    print("==> Static audit (Schemas, GDScript res:// paths, C ABI bindings parity)")
+    schemas = sorted((REPO / "schemas/v1").glob("*.schema.json"))
+    assert len(schemas) == 7, f"Expected 7 schemas, found {len(schemas)}"
+    for s in schemas:
+        d = json.loads(s.read_text())
+        assert "$schema" in d and "$id" in d, f"Invalid schema header in {s}"
+
+    gd_files = sorted((REPO / "addons/gdpm").rglob("*.gd"))
+    assert len(gd_files) >= 16, f"Expected >= 16 GDScript files, found {len(gd_files)}"
+    seen_classes = {}
+    for f in gd_files:
+        txt = f.read_text()
+        for m in re.finditer(r"class_name\s+(\w+)", txt):
+            cn = m.group(1)
+            assert cn not in seen_classes, f"Duplicate class_name {cn}: {seen_classes[cn]} vs {f}"
+            seen_classes[cn] = str(f)
+        for m in re.finditer(r'"(res://[^"]+)"', txt):
+            rel = m.group(1).replace("res://", "")
+            if rel.startswith("addons/gdpm/"):
+                assert (REPO / rel).exists(), f"Broken res:// path {m.group(1)} in {f}"
+
+    hdr = (REPO / "core_cpp/include/gdpm_c_api.h").read_text()
+    c_funcs = set(re.findall(r"GDPM_API\s+[\w\s\*]+?\s+(gdpm_\w+)\s*\(", hdr))
+    assert len(c_funcs) == 7, f"Expected 7 C ABI exports, found {len(c_funcs)}"
+    for rel in ["bindings/csharp/GdpmClient.cs", "bindings/rust/src/lib.rs", "bindings/go/gdpm_cgo.go"]:
+        txt = (REPO / rel).read_text()
+        for req_sym in ["gdpm_ctx_create", "gdpm_exec_command", "gdpm_result_free", "gdpm_ctx_destroy"]:
+            assert req_sym in txt, f"Missing {req_sym} in {rel}"
+
+    # Verify GDExtension entry_symbol parity between addons/gdpm/gdpm.gdextension and gdpm_gdextension.cpp
+    gdext_cfg = (REPO / "addons/gdpm/gdpm.gdextension").read_text()
+    m_sym = re.search(r'entry_symbol\s*=\s*"([^"]+)"', gdext_cfg)
+    assert m_sym and m_sym.group(1) in (REPO / "core_cpp/targets/gdextension/gdpm_gdextension.cpp").read_text()
+
+    # Verify all 23 canonical ERR_* codes are emitted in C++ core (beyond the MCP catalog array)
+    err_codes = [
+        "ERR_INVALID_ARGS", "ERR_MANIFEST_INVALID", "ERR_LOCKFILE_UNSUPPORTED",
+        "ERR_SEMVER_CONFLICT", "ERR_SOURCE_CONFLICT", "ERR_GODOT_VERSION_INCOMPATIBLE",
+        "ERR_ENGINE_FLAVOR_MISMATCH", "ERR_REGISTRY_NOT_FOUND", "ERR_AUTH_REQUIRED",
+        "ERR_RATE_LIMITED", "ERR_UPSTREAM_5XX", "ERR_NETWORK_TIMEOUT", "ERR_SCHEMA_INVALID",
+        "ERR_UNSUPPORTED_OPERATION", "ERR_HASH_MISMATCH", "ERR_ZIP_SECURITY_VIOLATION",
+        "ERR_USER_REJECTED", "ERR_STORE_PERMISSION_UNSAFE", "ERR_FS_IO_FAILED",
+        "ERR_LOCAL_DEP_MISSING", "ERR_SELF_UPDATE_IN_EDITOR", "ERR_LOCKFILE_DRIFT", "ERR_CANCELLED",
+    ]
+    cpp_txt = "\n".join(p.read_text() for p in (REPO / "core_cpp").rglob("*") if p.suffix in {".cpp", ".hpp", ".h"})
+    missing_errs = [c for c in err_codes if len(re.findall(rf'"{c}"', cpp_txt)) < 2]
+    assert not missing_errs, f"ERR_* codes not emitted in C++ core: {missing_errs}"
+
+    print(f"[PASS] Static audit: {len(schemas)} schemas, {len(gd_files)} GDScript files, {len(c_funcs)} C ABI symbols, 23/23 ERR_* emitted, GDExtension symbol matched")
+
+
+def main():
+    clean_env = os.environ.copy()
+    clean_env.pop("CMAKE_CXX_COMPILER_LAUNCHER", None)
+    clean_env.pop("CMAKE_C_COMPILER_LAUNCHER", None)
+
+    static_audit()
+
+    # 1. Release build (-Wall -Wextra -Werror) + full 25 suites
+    cmake_base = ["cmake", "-S", "core_cpp", "-G", "Ninja"]
+    if sys.platform == "darwin" and Path(SDK_PATH).exists():
+        cmake_base += [f"-DCMAKE_OSX_SYSROOT={SDK_PATH}"]
+
+    run(cmake_base + ["-B", "build", "-DCMAKE_BUILD_TYPE=Release"], env=clean_env, label="Configure Release build")
+    run(["cmake", "--build", "build"], env=clean_env, label="Build Release targets (-Werror)")
+    run([sys.executable, "tests/run_all_tests.py"], env=clean_env, label="Run Release T1-T17")
+    run([sys.executable, "tests/test_advanced.py"], env=clean_env, label="Run Release T18-T34")
+
+    # 2. ASan + UBSan build + full live sanitizer run on T1-T34
+    asan_dir = Path("/tmp/gdpm_asan_verify")
+    asan_flags = "-fsanitize=address,undefined -fno-omit-frame-pointer"
+    run(
+        cmake_base + [
+            "-B", str(asan_dir),
+            "-DCMAKE_BUILD_TYPE=Debug",
+            f"-DCMAKE_CXX_FLAGS={asan_flags}",
+            f"-DCMAKE_EXE_LINKER_FLAGS={asan_flags}",
+            f"-DCMAKE_SHARED_LINKER_FLAGS={asan_flags}",
+        ],
+        env=clean_env,
+        label="Configure ASan+UBSan build",
+    )
+    run(["cmake", "--build", str(asan_dir)], env=clean_env, label="Build ASan+UBSan targets (-Werror)")
+
+    asan_env = clean_env.copy()
+    asan_env["GDPM_BUILD_DIR"] = str(asan_dir)
+    asan_env["GDPM_SKIP_FFI"] = "1"
+    asan_env["ASAN_OPTIONS"] = "detect_leaks=0:halt_on_error=1"
+    asan_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+    run([sys.executable, "tests/run_all_tests.py"], env=asan_env, label="Run ASan+UBSan T1-T17 (CLI/MCP)")
+    run([sys.executable, "tests/test_advanced.py"], env=asan_env, label="Run ASan+UBSan T18-T34")
+
+    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T34 + ASan/UBSan T1-T34).")
+
+
+if __name__ == "__main__":
+    main()

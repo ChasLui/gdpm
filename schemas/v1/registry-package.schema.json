@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:gdpm:schema:v1:registry-package",
+  "title": "gdpm Static Registry Package Metadata (packages/<name>.json)",
+  "type": "object",
+  "required": ["schema_version", "name", "versions"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+    "homepage": { "type": "string" },
+    "license": { "type": "string" },
+    "bridge": { "type": "object" },
+    "versions": { "type": "object" }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "$schema": "../../schemas/v1/godot.schema.json",
+  "name": "gdpm",
+  "version": "0.1.0",
+  "godot_version": ">=4.7.0 <5.0.0",
+  "engine_flavor": "any",
+  "runtime": "hybrid",
+  "bin": {
+    "gdpm": "cli.gd"
+  },
+  "requires_editor": false,
+  "executable_paths": []
+}

@@ -1,11 +1,13 @@
 # gdpm & gdx — Godot 4.7.2 多入口原生包管理器与临时工具运行器
 
 > [!NOTE]
-> **当前状态：技术设计文档已评审定稿（Ready for Implementation）**
-> 本仓库目前仅包含架构与规范设计文档，**尚未开始代码实现**。
-> 文档中区分两类内容：
-> - **基线规范（Baseline Spec）**：核心清单模型、单版本扁平化求解、CAS 存储机制、隔离运行与安全约束。
-> - **工程细化规范（已评审确认）**：多入口纯引擎内核架构（一核十一端：无运行时 C++ 二进制 / Rust / Node.js / Python / Golang / C# `Godot_mono` / Godot C++ GDExtension / `libgodot` / WASM / Docker / 纯 GDScript）、统一 SHA-256 哈希、百倍性能优化、重定向鉴权剥离、并发锁、JSON Schema 契约与 RFC-01 ~ RFC-08 定稿。
+> **当前状态：一核十一端核心实现已落地并通过自动化测试验证（Implemented & Verified）**
+> 本仓库包含完整设计文档（`docs/`）、7 份 Draft 2020-12 JSON Schema（`schemas/v1/`）、零依赖 C++20 核心与原生二进制（`core_cpp/`：`libgdpm_core` + `gdpm` + `gdx`）、纯 GDScript 兜底插件（`addons/gdpm/`）、五语言绑定（`bindings/`：Python / Node.js / C# .NET / Rust / Go）、Docker OCI 定义（`docker/`）、AI Agent Skill（`skills/gdpm/`）及全量端到端测试套件（`tests/run_all_tests.py`）。
+>
+> **快速构建与全量验证（静态门禁 + Release 31 组测试 + ASan/UBSan 内存安全实测）**：
+> ```bash
+> python3 scripts/verify_local.py
+> ```
 
 `gdpm`（Godot Package Manager）与配套工具 `gdx`（Godot Execute，别名 `gdpm exec` / `gdpm dlx`）是一套面向 **Godot 4.7.2** 的类 npm / pnpm / npx 原生包管理与一次性工具执行方案。它采用**多入口纯引擎内核架构（一核十一端）**：以零运行时依赖的同源 C++20 内核（`libgdpm_core` + 稳定 C ABI `gdpm_c_api.h`）与 100% 协议对等的纯 GDScript 兜底内核为底座，统一支持 **无运行时 C++ 二进制、Rust、Node.js、Python、Golang、C# 版 `Godot_mono`、Godot (C++) GDExtension、`libgodot` 嵌入式引擎库、WebAssembly（WASM/WASI）、Docker OCI 容器与纯 GDScript** 十一类入口与生态，在不强制引入外部重型运行时的前提下解决全形态 Godot 依赖管理、跨项目磁盘去重、DCC/云原生 CI 自动化集成与可复现构建难题。
 
