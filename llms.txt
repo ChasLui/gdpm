@@ -1,0 +1,46 @@
+# gdpm
+
+> Zero-dependency C++20 core (plus Pure GDScript fallback) package manager and ephemeral `gdx` runner for Godot 4.7.2 with 11 entrypoints, 7 Draft 2020-12 JSON Schemas, 23 canonical `ERR_*` codes, and a built-in MCP server.
+
+## Core Entrypoints & Guardrails
+
+- [README.md](./README.md): Project overview, feature summary, and quick start
+- [AGENTS.md](./AGENTS.md): Non-negotiable architectural invariants and verification commands
+- [GEMINI.md](./GEMINI.md): Gemini CLI workspace instructions and invariants
+- [Documentation Hub](./docs/README.md): Role-based reading paths and invariant summary
+- [SSOT Reference Matrix](./docs/reference-matrix.md): Auto-generated tables for schemas, C ABI, error codes, MCP, CLI, and tests
+
+## Technical Specifications
+
+- [AI Agent 友好架构规范（CLI / MCP / Skill / Code Mode）](./docs/agent-integration.md)
+- [系统架构与 Godot 4.7.2 多入口引擎协同设计](./docs/architecture.md)
+- [CLI 规范、CI/CD 流水线与编辑器 UX 设计](./docs/cli-and-ci.md)
+- [临时工具执行器与脚手架机制（`gdx` Runner）](./docs/gdx-runner.md)
+- [JSON Schema 规范与跨运行时校验契约（Draft 2020-12）](./docs/json-schema.md)
+- [清单规范、确定性锁文件与扁平化依赖解析](./docs/manifests-and-resolution.md)
+- [核心模块接口契约与错误码规范（Module Contracts）](./docs/module-contracts.md)
+- [高性能架构与百倍加速工程规范（Performance Engineering）](./docs/performance.md)
+- [多注册表适配器与网络可靠性设计](./docs/registries.md)
+- [安全边界、威胁模型与分阶段实施路线](./docs/security-and-roadmap.md)
+- [存储引擎与混合链接机制（Storage & Linking）](./docs/storage-and-linking.md)
+- [测试策略、跨平台验证与百倍性能基准矩阵（Testing & Verification）](./docs/testing-and-verification.md)
+
+## Architecture Decision Records
+
+- [ADR-0000: Architecture Decision Record Template](./docs/adr/0000-template.md)
+- [ADR-0001: Single C++20 Core, 7-Function C ABI, and Eleven Entrypoints](./docs/adr/0001-single-core-eleven-entrypoints.md)
+- [ADR-0002: Flat Single-Version SemVer and Volume-Sharded SHA-256 CAS](./docs/adr/0002-flat-semver-and-volume-sharded-cas.md)
+- [ADR-0003: Agent-First MCP, Verbatim-Embedded Schemas, and Documentation SSOT](./docs/adr/0003-agent-first-mcp-and-schema-ssot.md)
+
+## Agent Skill & Recipes
+
+- [gdpm Agent Skill](./skills/gdpm/SKILL.md): Progressive workflow and non-negotiable safety rules
+- [CLI JSON Schema & MCP Reference](./skills/gdpm/references/cli-json-schema.md): `--json` envelope, flags, MCP tools, resources, and prompts
+- [Error Remediation Playbook](./skills/gdpm/references/error-remediation.md): All 23 canonical `ERR_*` codes and remediation actions
+- [Code Mode Recipes](./skills/gdpm/references/codemode-recipes.md): Python and Node.js SDK orchestration recipes
+
+## Governance & Automation
+
+- [CONTRIBUTING.md](./CONTRIBUTING.md): Branching, Conventional Commits, hooks, and verification
+- [SECURITY.md](./SECURITY.md): Security policy, scope, and private reporting channel
+- [CHANGELOG.md](./CHANGELOG.md): Release and milestone history

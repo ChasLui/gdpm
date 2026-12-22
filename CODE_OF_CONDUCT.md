@@ -17,23 +17,23 @@ diverse, inclusive, and healthy community.
 Examples of behavior that contributes to a positive environment for our
 community include:
 
-* Demonstrating empathy and kindness toward other people
-* Being respectful of differing opinions, viewpoints, and experiences
-* Giving and receiving constructive feedback gracefully
-* Accepting responsibility and apologizing to those affected by our mistakes,
+- Demonstrating empathy and kindness toward other people
+- Being respectful of differing opinions, viewpoints, and experiences
+- Giving and receiving constructive feedback gracefully
+- Accepting responsibility and apologizing to those affected by our mistakes,
   and learning from the experience
-* Focusing on what is best not just for us as individuals, but for the overall
+- Focusing on what is best not just for us as individuals, but for the overall
   community
 
 Examples of unacceptable behavior include:
 
-* The use of sexualized language or imagery, and sexual attention or advances of
+- The use of sexualized language or imagery, and sexual attention or advances of
   any kind
-* Trolling, insulting or derogatory remarks, and personal or attacking comments
-* Public or private harassment
-* Publishing others' private information, such as a physical or email address,
+- Trolling, insulting or derogatory remarks, and personal or attacking comments
+- Public or private harassment
+- Publishing others' private information, such as a physical or email address,
   without their personal permission
-* Other conduct which could reasonably be reasonably considered inappropriate in
+- Other conduct which could reasonably be considered inappropriate in
   a professional setting
 
 ## Enforcement Responsibilities
@@ -57,4 +57,4 @@ addressed in a timely and confidential manner.
 ## Attribution
 
 This Code of Conduct is adapted from the Contributor Covenant, version 2.1,
-available at https://www.contributor-covenant.org/version/2/1/a.html.
+available at <https://www.contributor-covenant.org/version/2/1/a.html>.

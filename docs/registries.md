@@ -1,10 +1,10 @@
 # 多注册表适配器与网络可靠性设计
 
-> **文档状态**：设计文档阶段（仅定义接口契约、索引 Schema 与网络策略，暂未进入代码实现）。
+> **文档状态**：已落地并经 `T1–T70` 自动化门禁持续验证（权威 Schema 见 `schemas/v1/`）。
 > **目标引擎**：Godot 4.7.2（内置 `HTTPRequest`、`TLSOptions`、`ZIPReader`）
 > **图例约定**：本文明确区分 **`[基线]`**（源自方案参考规格的架构与选型结论）与 **`[已确认规范]`**（补全 RFC-01 索引 Schema 与 RFC-03 认证/重定向/限流/重试规范的评审定稿）。
 
-相关文档：[项目总览](../README.md) · [总体架构](./architecture.md) · [清单规范与依赖解析](./manifests-and-resolution.md) · [JSON Schema 规范](./json-schema.md) · [存储与链接引擎](./storage-and-linking.md) · [`gdx` 临时执行器](./gdx-runner.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [高性能架构](./performance.md) · [核心模块契约](./module-contracts.md) · [安全边界与路线图](./security-and-roadmap.md)
+相关文档：[项目总览](../README.md) · [文档中心](./README.md) · [总体架构](./architecture.md) · [清单规范与依赖解析](./manifests-and-resolution.md) · [JSON Schema 规范](./json-schema.md) · [存储与链接引擎](./storage-and-linking.md) · [`gdx` 临时执行器](./gdx-runner.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [高性能架构](./performance.md) · [核心模块契约](./module-contracts.md) · [安全边界与路线图](./security-and-roadmap.md)
 
 ---
 
@@ -97,6 +97,8 @@
 
 #### 根索引 `index.json` Schema 示例 `[已确认规范]`
 
+<!-- gdpm:schema=registry-index -->
+
 ```json
 {
   "index_version": 1,
@@ -126,6 +128,8 @@
 
 #### 分片包元数据 `packages/<name>.json` Schema 示例（含 Asset Store 桥接）`[已确认规范]`
 
+<!-- gdpm:schema=registry-package -->
+
 ```json
 {
   "schema_version": 1,
@@ -152,6 +156,8 @@
 ```
 
 **新版官方 Asset Store 桥接条目示例**（在官方稳定 JSON API 发布前的标准过渡方案 `[基线]`）：
+
+<!-- gdpm:schema=registry-package -->
 
 ```json
 {
@@ -281,10 +287,12 @@ max_retries=3
 ```
 
 **企业气隙 / 离线内网（Air-Gapped）与镜像透明重写规则**：
+
 - **`[mirrors]` 零侵入重写**：当团队处于受控企业内网或镜像加速环境时，可在 `.gdpmrc` 的 `[mirrors]` 中配置 URL 前缀映射；内核仅在发起实际 HTTPS 请求时替换下载端点，**绝不改写 `godot.json` 与 `godot-lock.json` 中提交的规范上游 URL**，且仍强制执行 100% 一致的 `archive_sha256` 与文件级 `files.*.sha256` 校验（零安全降级）。
 - **完全离线气隙 CI 工作流**：预先将离线构建好的同卷 CAS 存储卷同步至内网只读介质后，CI 执行 `gdpm ci-install --offline --store-dir <preseeded_cas>`，全程零外网请求即可完成 100% 字节级一致的依赖还原与校验。
 
 **凭据安全脱敏规则**：
+
 - 所有日志输出、报错栈与诊断报告在打印前必须脱敏 `Authorization`、`Cookie` 请求头及 URL 查询参数中的敏感字段。
 - `godot-lock.json` 中记录的 `download.url` 严禁包含签名临时令牌或 Basic Auth 凭据。
 

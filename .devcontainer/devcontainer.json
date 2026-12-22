@@ -1,0 +1,11 @@
+{
+  "name": "gdpm Development Environment",
+  "image": "mcr.microsoft.com/devcontainers/cpp:1-debian-12",
+  "remoteUser": "vscode",
+  "containerEnv": {
+    "GDPM_NON_INTERACTIVE": "1"
+  },
+  "features": {},
+  "onCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build libcurl4-openssl-dev zlib1g-dev python3",
+  "postCreateCommand": "python3 scripts/install_git_hooks.py && python3 scripts/verify_local.py --static-only"
+}

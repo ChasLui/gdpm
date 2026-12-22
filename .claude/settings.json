@@ -1,0 +1,33 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python3 scripts/verify_local.py*)",
+      "Bash(python3 scripts/check_*)",
+      "Bash(python3 scripts/generate_docs.py*)",
+      "Bash(python3 scripts/doctor_agents.py*)",
+      "Bash(cmake --build build*)",
+      "Bash(git status*)",
+      "Bash(git diff*)"
+    ],
+    "deny": [
+      "Bash(git push --force*)",
+      "Bash(git push -f*)",
+      "Bash(git reset --hard*)",
+      "Read(.gdpmrc)",
+      "Read(.env)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 scripts/agent_guard_hook.py --harness claude"
+          }
+        ]
+      }
+    ]
+  }
+}

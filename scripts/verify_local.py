@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reusable local verification lever for gdpm: static checks, Release build, ASan+UBSan build & T1-T60 suites."""
+"""Reusable local verification lever for gdpm: static checks, Release build, ASan+UBSan build & T1-T75 suites."""
 import argparse
 import json
 import os
@@ -11,7 +11,10 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 SDK_PATH = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
 sys.path.insert(0, str(REPO / "scripts"))
+import check_agent_environment  # noqa: E402
+import check_docs_engineering  # noqa: E402
 import check_github_hygiene  # noqa: E402
+import generate_docs  # noqa: E402
 
 
 def run(cmd, env=None, label=""):
@@ -151,9 +154,18 @@ def static_audit():
     hygiene_violations = check_github_hygiene.audit_repository(REPO)
     assert not hygiene_violations, "Git/GitHub hygiene violations:\n" + "\n".join(hygiene_violations)
 
+    doc_drift = generate_docs.check_up_to_date(REPO)
+    assert not doc_drift, "Generated documentation drift:\n" + "\n".join(doc_drift)
+
+    doc_violations = check_docs_engineering.audit_repository(REPO, gdpm_bin=None, run_mermaid_cli=False)
+    assert not doc_violations, "Markdown documentation engineering violations:\n" + "\n".join(doc_violations)
+
+    agent_env_violations = check_agent_environment.audit_repository(REPO)
+    assert not agent_env_violations, "Multi-agent environment violations:\n" + "\n".join(agent_env_violations)
+
     print(
         f"[PASS] Static audit: {len(schemas)} schemas, {len(gd_files)} GDScript files, "
-        f"{len(c_funcs)} C ABI symbols, 23/23 ERR_* parity (core/catalog/skill), Agent docs, Git/GitHub hygiene & privacy clean"
+        f"{len(c_funcs)} C ABI symbols, 23/23 ERR_* parity (core/catalog/skill), Agent env (6 harnesses), Docs SSOT, Git/GitHub hygiene & privacy clean"
     )
 
 
@@ -187,9 +199,11 @@ def main():
     run([sys.executable, "tests/test_roadmap_fullstack.py"], env=clean_env, label="Run Release T43-T50")
     run([sys.executable, "tests/test_completeness.py"], env=clean_env, label="Run Release T51-T60")
     run([sys.executable, "tests/test_git_github_engineering.py"], env=clean_env, label="Run Release T61-T65")
+    run([sys.executable, "tests/test_docs_engineering.py"], env=clean_env, label="Run Release T66-T70")
+    run([sys.executable, "tests/test_agent_environment.py"], env=clean_env, label="Run Release T71-T75")
 
     if arguments.skip_asan:
-        print("\nRELEASE VERIFICATION GATES PASSED (Static + Release T1-T65).")
+        print("\nRELEASE VERIFICATION GATES PASSED (Static + Release T1-T75).")
         return
 
     asan_dir = Path("/tmp/gdpm_asan_verify")
@@ -218,8 +232,10 @@ def main():
     run([sys.executable, "tests/test_roadmap_fullstack.py"], env=asan_env, label="Run ASan+UBSan T43-T50")
     run([sys.executable, "tests/test_completeness.py"], env=asan_env, label="Run ASan+UBSan T51-T60")
     run([sys.executable, "tests/test_git_github_engineering.py"], env=asan_env, label="Run ASan+UBSan T61-T65")
+    run([sys.executable, "tests/test_docs_engineering.py"], env=asan_env, label="Run ASan+UBSan T66-T70")
+    run([sys.executable, "tests/test_agent_environment.py"], env=asan_env, label="Run ASan+UBSan T71-T75")
 
-    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T65 + ASan/UBSan T1-T65).")
+    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T75 + ASan/UBSan T1-T75).")
 
 
 if __name__ == "__main__":

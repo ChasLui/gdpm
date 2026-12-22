@@ -12,7 +12,7 @@ Please do **not** report security vulnerabilities through public GitHub issues o
 
 Use GitHub Private Vulnerability Reporting:
 
-- **URL**: https://github.com/ChasLui/gdpm/security/advisories/new
+- **URL**: <https://github.com/ChasLui/gdpm/security/advisories/new>
 
 Include as much detail as possible: affected component/version, reproduction steps or minimal PoC, impact assessment, and any suggested remediation.
 

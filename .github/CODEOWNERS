@@ -3,7 +3,14 @@
 /addons/gdpm/ @ChasLui
 /bindings/ @ChasLui
 /schemas/ @ChasLui
+/docs/ @ChasLui
 /skills/ @ChasLui
+/.agents/ @ChasLui
+/.claude/ @ChasLui
+/.codex/ @ChasLui
+/.gemini/ @ChasLui
+/.omp/ @ChasLui
+/.devcontainer/ @ChasLui
 /docker/ @ChasLui
 /.github/ @ChasLui
 /scripts/ @ChasLui
