@@ -279,8 +279,8 @@ inline bool materialize_blob(
         if (!ok) { err_out = "Hardlink unsupported on this volume"; return false; }
     } else if (method == "copy") {
         ok = do_copy();
-    } else { // auto / virtual_link
-        ok = try_clone() || try_hardlink() || do_copy();
+    } else {
+        ok = executable ? (try_clone() || do_copy()) : (try_clone() || try_hardlink() || do_copy());
     }
 
 #if !defined(_WIN32)
