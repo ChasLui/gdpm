@@ -14,26 +14,26 @@ set(GDPM_CORE_SOURCES
     targets/libgodot_host/libgodot_host.cpp
 )
 
-# Static core library
 add_library(gdpm_core_static STATIC ${GDPM_CORE_SOURCES})
 target_include_directories(gdpm_core_static PUBLIC include src)
-target_link_libraries(gdpm_core_static PUBLIC ZLIB::ZLIB CURL::libcurl)
+target_link_libraries(gdpm_core_static PUBLIC ZLIB::ZLIB CURL::libcurl ${CMAKE_DL_LIBS})
 
-# Shared C ABI library (for Python ctypes/cffi, Node.js, C# P/Invoke, Rust FFI, Go cgo)
 add_library(gdpm_core SHARED ${GDPM_CORE_SOURCES})
 target_include_directories(gdpm_core PUBLIC include src)
-target_link_libraries(gdpm_core PUBLIC ZLIB::ZLIB CURL::libcurl)
+target_link_libraries(gdpm_core PUBLIC ZLIB::ZLIB CURL::libcurl ${CMAKE_DL_LIBS})
 target_compile_definitions(gdpm_core PRIVATE GDPM_BUILDING_DLL)
 set_target_properties(gdpm_core PROPERTIES OUTPUT_NAME "gdpm_core")
 
-# Entrypoint 1: Runtime-free native CLI binaries (gdpm & gdx)
+add_library(gdpm_wasm_obj OBJECT targets/wasm/wasm_entry.cpp)
+target_include_directories(gdpm_wasm_obj PRIVATE include src)
+
 add_executable(gdpm targets/cli_native/main.cpp)
 target_link_libraries(gdpm PRIVATE gdpm_core_static)
 
 add_executable(gdx targets/cli_native/gdx_main.cpp)
 target_link_libraries(gdx PRIVATE gdpm_core_static)
 
-foreach(_target IN ITEMS gdpm_core_static gdpm_core gdpm gdx)
+foreach(_target IN ITEMS gdpm_core_static gdpm_core gdpm_wasm_obj gdpm gdx)
     if(MSVC)
         target_compile_options(${_target} PRIVATE /W4 /WX)
     else()

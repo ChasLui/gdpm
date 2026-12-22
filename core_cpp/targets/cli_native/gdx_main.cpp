@@ -42,6 +42,8 @@ int main(int argc, char** argv) {
         if (a == "--yes" || a == "-y") req.as_object_mut()["yes"] = true;
         else if (a == "--json") json_mode = true;
         else if (a == "--no-cache") req.as_object_mut()["no_cache"] = true;
+        else if (a == "--run") req.as_object_mut()["execute"] = true;
+        else if (a == "--cache-dir" && i + 1 < argc) req.as_object_mut()["cache_dir"] = std::string(argv[++i]);
         else if (a == "--project" && i + 1 < argc) req.as_object_mut()["project"] = std::string(argv[++i]);
         else if (a == "--godot-bin" && i + 1 < argc) req.as_object_mut()["godot_bin"] = std::string(argv[++i]);
         else if (!req.contains("tool")) req.as_object_mut()["tool"] = a;

@@ -1,6 +1,8 @@
 class_name GdpmManifest
 extends RefCounted
 
+const ResultScript := preload("res://addons/gdpm/core/gdpm_result.gd")
+
 const ALLOWED_TOP_KEYS := [
 	"$schema", "name", "version", "godot_version", "engine_flavor", "runtime",
 	"install_root", "cache_dir", "store_dir", "import_method", "registries",
@@ -8,19 +10,19 @@ const ALLOWED_TOP_KEYS := [
 	"executable_paths", "resource_pack", "x_metadata"
 ]
 
-static func load_from_file(abs_path: String) -> GdpmResult:
+static func load_from_file(abs_path: String) -> RefCounted:
 	if not FileAccess.file_exists(abs_path):
-		return GdpmResult.fail("ERR_MANIFEST_INVALID", 2, "godot.json not found: " + abs_path)
+		return ResultScript.fail("ERR_MANIFEST_INVALID", 2, "godot.json not found: " + abs_path)
 	var text := FileAccess.get_file_as_string(abs_path)
 	var parsed = JSON.parse_string(text)
 	if typeof(parsed) != TYPE_DICTIONARY:
-		return GdpmResult.fail("ERR_MANIFEST_INVALID", 2, "Invalid JSON object in " + abs_path)
+		return ResultScript.fail("ERR_MANIFEST_INVALID", 2, "Invalid JSON object in " + abs_path)
 	var validation := validate_dict(parsed)
 	if not validation.ok:
 		return validation
-	return GdpmResult.success(parsed)
+	return ResultScript.success(parsed)
 
-static func validate_dict(doc: Dictionary) -> GdpmResult:
+static func validate_dict(doc: Dictionary) -> RefCounted:
 	var violations: Array = []
 	for k in doc.keys():
 		if not (k in ALLOWED_TOP_KEYS):
@@ -30,8 +32,8 @@ static func validate_dict(doc: Dictionary) -> GdpmResult:
 	if not doc.has("version") or typeof(doc["version"]) != TYPE_STRING:
 		violations.append({"pointer": "/version", "keyword": "required", "message": "Missing required property 'version'"})
 	if not violations.is_empty():
-		return GdpmResult.fail("ERR_MANIFEST_INVALID", 2, "Schema validation failed", {"violations": violations})
-	return GdpmResult.success(doc)
+		return ResultScript.fail("ERR_MANIFEST_INVALID", 2, "Schema validation failed", {"violations": violations})
+	return ResultScript.success(doc)
 
 # Strictly excludes $schema; includes engine_flavor & install_root to match C++20 core byte-for-byte
 static func compute_manifest_hash(doc: Dictionary) -> String:

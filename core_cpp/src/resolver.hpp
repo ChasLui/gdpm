@@ -25,6 +25,7 @@ struct ResolvedPackage {
     // registry / github fields
     std::string registry_alias;
     std::string registry_url;
+    std::string store_url;
     std::string github_repo;
     std::string github_tag;
     std::string asset_id;
@@ -59,6 +60,8 @@ class FlatResolver {
     std::map<std::string, std::string> registry_tokens_;
     std::map<std::string, std::string> registry_ca_bundles_;
     long timeout_sec_ = 30;
+    int max_retries_ = 3;
+    std::string http_cache_dir_;
     std::map<std::string, JsonValue> index_cache_;
     std::map<std::string, JsonValue> pkg_meta_cache_;
 
@@ -93,7 +96,7 @@ class FlatResolver {
         if (auto it = index_cache_.find(reg_url); it != index_cache_.end()) {
             idx_json = it->second;
         } else {
-            auto resp = http_get(reg_url, hdrs, "", mirrors_, timeout_sec_, ca);
+            auto resp = http_get(reg_url, hdrs, "", mirrors_, timeout_sec_, ca, max_retries_, http_cache_dir_);
             if (resp.status_code == 401 || resp.status_code == 403) {
                 err_code = "ERR_AUTH_REQUIRED";
                 err_msg = "Authentication required for registry: " + reg_url;
@@ -139,7 +142,7 @@ class FlatResolver {
         std::string tmpl = idx_json.get_string("packages_path_template", "packages/{name}.json");
         auto ph = tmpl.find("{name}");
         if (ph != std::string::npos) tmpl.replace(ph, 6, pkg_id);
-        auto presp = http_get(base + tmpl, hdrs, "", mirrors_, timeout_sec_, ca);
+        auto presp = http_get(base + tmpl, hdrs, "", mirrors_, timeout_sec_, ca, max_retries_, http_cache_dir_);
         if (presp.status_code == 401 || presp.status_code == 403) {
             err_code = "ERR_AUTH_REQUIRED";
             err_msg = "Authentication required for package: " + pkg_id;
@@ -171,14 +174,18 @@ public:
                  std::string github_token = "",
                  std::map<std::string, std::string> registry_tokens = {},
                  long timeout_sec = 30,
-                 std::map<std::string, std::string> registry_ca_bundles = {})
+                 std::map<std::string, std::string> registry_ca_bundles = {},
+                 int max_retries = 3,
+                 std::string http_cache_dir = "")
         : host_godot_version_(std::move(host_ver)),
           host_engine_flavor_(std::move(host_flavor)),
           mirrors_(std::move(mirrors)),
           github_token_(std::move(github_token)),
           registry_tokens_(std::move(registry_tokens)),
           registry_ca_bundles_(std::move(registry_ca_bundles)),
-          timeout_sec_(timeout_sec) {}
+          timeout_sec_(timeout_sec),
+          max_retries_(max_retries),
+          http_cache_dir_(std::move(http_cache_dir)) {}
 
     ResolveOutput resolve(
         const fs::path& project_root,
@@ -296,10 +303,111 @@ public:
                 }
 
                 if (src == "asset_store") {
-                    out.ok = false; out.exit_code = 4;
-                    out.error_code = "ERR_UNSUPPORTED_OPERATION";
-                    out.error_message = "New Godot Asset Store Beta API is experimental; use a static registry bridge or source='github'";
-                    return;
+                    std::string store_url = spec.get_string("store_url");
+                    std::string bridge_alias = spec.get_string("registry", "default");
+                    if (offline && existing_lock.is_object() && existing_lock.at_or_null("packages").contains(pkg_id)) {
+                        const auto& lp = existing_lock.at_or_null("packages").at_or_null(pkg_id);
+                        ResolvedPackage rp;
+                        rp.pkg_id = pkg_id;
+                        rp.source = "asset_store";
+                        rp.store_url = store_url;
+                        rp.version = lp.get_string("version");
+                        rp.registry_alias = lp.at_or_null("resolved_from").get_string("bridge_registry", bridge_alias);
+                        rp.registry_url = lp.at_or_null("resolved_from").get_string("bridge_registry_url");
+                        rp.download_url = lp.at_or_null("download").get_string("url");
+                        rp.archive_sha256 = lp.at_or_null("download").get_string("archive_sha256");
+                        rp.strip_single_root = true;
+                        rp.subfolder = spec.get_string("subfolder", "");
+                        rp.auto_enable = spec.get_bool("auto_enable", lp.get_bool("auto_enable", false));
+                        rp.is_dev = !is_prod_reachable[pkg_id];
+                        out.packages[pkg_id] = std::move(rp);
+                        source_origin[pkg_id] = "asset_store:" + store_url;
+                        continue;
+                    }
+                    if (!registries.contains(bridge_alias)) {
+                        out.ok = false; out.exit_code = 4;
+                        out.error_code = "ERR_UNSUPPORTED_OPERATION";
+                        out.error_message = "New Godot Asset Store Beta API is experimental; configure a static bridge registry or use source='github'";
+                        return;
+                    }
+                    std::string bridge_url = registries.get_string(bridge_alias);
+                    JsonValue pkg_meta;
+                    std::string ecode;
+                    std::string emsg;
+                    if (!fetch_pkg_meta(bridge_alias, bridge_url, pkg_id, pkg_meta, ecode, emsg)) {
+                        out.ok = false; out.exit_code = 4;
+                        out.error_code = (ecode == "ERR_REGISTRY_NOT_FOUND") ? "ERR_UNSUPPORTED_OPERATION" : ecode;
+                        out.error_message = (ecode == "ERR_REGISTRY_NOT_FOUND")
+                            ? ("Asset Store package '" + pkg_id + "' has no static bridge entry in registry '" + bridge_alias + "'")
+                            : emsg;
+                        return;
+                    }
+                    std::string meta_store_url = pkg_meta.get_string("store_url");
+                    if (!meta_store_url.empty() && !store_url.empty() && meta_store_url != store_url) {
+                        out.ok = false; out.exit_code = 3;
+                        out.error_code = "ERR_SOURCE_CONFLICT";
+                        out.error_message = "Asset Store bridge store_url mismatch for '" + pkg_id + "'";
+                        return;
+                    }
+                    std::string rstr = spec.get_string("version");
+                    auto rng = SemVerRange::parse(rstr);
+                    if (!rng) {
+                        out.ok = false; out.exit_code = 2;
+                        out.error_code = "ERR_MANIFEST_INVALID";
+                        out.error_message = "Invalid SemVer range for '" + pkg_id + "': " + rstr;
+                        return;
+                    }
+                    std::string best_ver;
+                    SemVer best_sv;
+                    JsonValue best_vmeta;
+                    bool found = false;
+                    for (const auto& [vstr, vmeta] : pkg_meta.at_or_null("versions").as_object()) {
+                        if (vmeta.get_bool("yanked", false)) continue;
+                        auto sv = SemVer::parse(vstr);
+                        if (!sv || !rng->matches(*sv)) continue;
+                        std::string gv_str = vmeta.get_string("godot_version", ">=4.7.0 <5.0.0");
+                        auto gvr = SemVerRange::parse(gv_str);
+                        if (gvr && !gvr->matches(host_sv)) continue;
+                        std::string vf = vmeta.get_string("engine_flavor", "any");
+                        if (vf != "any" && vf != host_engine_flavor_) continue;
+                        if (!found || *sv > best_sv) {
+                            found = true; best_sv = *sv; best_ver = vstr; best_vmeta = vmeta;
+                        }
+                    }
+                    if (!found) {
+                        out.ok = false; out.exit_code = 3;
+                        out.error_code = "ERR_SEMVER_CONFLICT";
+                        out.error_message = "No compatible bridged Asset Store version for '" + pkg_id + "' matching '" + rstr + "'";
+                        return;
+                    }
+                    ResolvedPackage rp;
+                    rp.pkg_id = pkg_id;
+                    rp.source = "asset_store";
+                    rp.store_url = store_url;
+                    rp.version = best_ver;
+                    rp.registry_alias = bridge_alias;
+                    rp.registry_url = bridge_url;
+                    rp.download_url = best_vmeta.get_string("download_url");
+                    rp.archive_sha256 = best_vmeta.get_string("archive_sha256");
+                    rp.strip_single_root = best_vmeta.get_bool("strip_single_root", true);
+                    rp.subfolder = spec.get_string("subfolder", best_vmeta.get_string("subfolder", ""));
+                    rp.auto_enable = spec.get_bool("auto_enable", false);
+                    rp.godot_version = best_vmeta.get_string("godot_version", ">=4.7.0 <5.0.0");
+                    rp.dependencies = best_vmeta.contains("dependencies") ? best_vmeta.at_or_null("dependencies") : JsonValue::object();
+                    rp.is_dev = !is_prod_reachable[pkg_id];
+                    out.packages[pkg_id] = rp;
+                    source_origin[pkg_id] = "asset_store:" + store_url;
+                    if (rp.dependencies.is_object()) {
+                        for (const auto& [tdep, trange_val] : rp.dependencies.as_object()) {
+                            auto trng = SemVerRange::parse(trange_val.as_string());
+                            if (!trng) continue;
+                            constraints[tdep].push_back({pkg_id + "@" + best_ver, trange_val.as_string(), *trng});
+                            if (is_prod_reachable[pkg_id]) is_prod_reachable[tdep] = true;
+                            else if (!is_prod_reachable.count(tdep)) is_prod_reachable[tdep] = false;
+                            queue.push_back(tdep);
+                        }
+                    }
+                    continue;
                 }
 
                 if (src == "assetlib") {
@@ -329,7 +437,7 @@ public:
                     }
                     std::string api_base = registries.contains("assetlib") ? registries.get_string("assetlib") : "https://godotengine.org/asset-library/api";
                     if (!api_base.empty() && api_base.back() == '/') api_base.pop_back();
-                    auto resp = http_get(api_base + "/asset/" + aid, {{"Accept", "application/json"}}, "", mirrors_, timeout_sec_);
+                    auto resp = http_get(api_base + "/asset/" + aid, {{"Accept", "application/json"}}, "", mirrors_, timeout_sec_, "", max_retries_, http_cache_dir_);
                     if (!resp.error.empty() || resp.status_code != 200) {
                         out.ok = false; out.exit_code = 4;
                         out.error_code = (resp.status_code == 404 ? "ERR_REGISTRY_NOT_FOUND" : "ERR_NETWORK_TIMEOUT");
@@ -383,7 +491,7 @@ public:
                     std::string api_url = "https://api.github.com/repos/" + repo + "/releases?per_page=100";
                     std::map<std::string, std::string> gh_hdrs = {{"Accept", "application/vnd.github+json"}};
                     if (!github_token_.empty()) gh_hdrs["Authorization"] = "Bearer " + github_token_;
-                    auto resp = http_get(api_url, gh_hdrs, "", mirrors_, timeout_sec_);
+                    auto resp = http_get(api_url, gh_hdrs, "", mirrors_, timeout_sec_, "", max_retries_, http_cache_dir_);
                     if (!resp.error.empty() || resp.status_code != 200) {
                         std::string gh_ec = "ERR_NETWORK_TIMEOUT";
                         if (resp.status_code == 401 || resp.status_code == 403) gh_ec = "ERR_AUTH_REQUIRED";

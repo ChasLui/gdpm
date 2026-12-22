@@ -17,4 +17,5 @@ node_modules/
 bindings/csharp/bin/
 bindings/csharp/obj/
 bindings/rust/target/
+bindings/rust/Cargo.lock
 .DS_Store
