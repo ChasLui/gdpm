@@ -9,8 +9,11 @@
 - `bindings/`: Language SDKs over C ABI or CLI (`python/`, `nodejs/`, `csharp/`, `rust/`, `go/`).
 - `schemas/v1/`: 7 Draft 2020-12 JSON Schemas (`additionalProperties: false` on envelopes and plans).
 - `skills/gdpm/`: Progressive Agent Skill (`SKILL.md` + `references/`).
-- `tests/`: End-to-end, security, cross-runtime, and Agent engineering suites (`T1–T60`).
-- `scripts/verify_local.py`: Unified static audit, Release build, and ASan+UBSan verification gate.
+- `tests/`: End-to-end, security, cross-runtime, Agent, and Git/GitHub engineering suites (`T1–T65`).
+- `.githooks/`: Versioned Git hooks (`pre-commit`, `commit-msg`, `pre-push`) installed via `python3 scripts/install_git_hooks.py`.
+- `.github/`: Governance templates, `CODEOWNERS`, Dependabot, labeler, declarative `repo-settings.json`, and SHA-pinned Node-24 workflows (`ci.yml`, `pr-governance.yml`, `security.yml`, `release.yml`).
+- `scripts/check_github_hygiene.py`: Static Git/GitHub supply-chain & hygiene linter (enforced by `verify_local.py` and CI).
+- `scripts/verify_local.py`: Unified static audit, Release build, and ASan+UBSan verification gate (`--static-only`, `--skip-asan`).
 
 ## Non-Negotiable Invariants
 
@@ -21,6 +24,7 @@
 - **Zero extra runtime dependencies** in `core_cpp/` and strict `-Wall -Wextra -Werror` compilation.
 - **No secrets or personal paths** in tracked files (use env vars or ignored `.gdpmrc`).
 - **Performance budgets** enforced by `T20`: BM-01 hot-install `<= 50 ms`, BM-02 CAS tree clone `<= 80 ms`.
+- **SHA-pinned Node-24 GitHub Actions**: Every `uses:` in `.github/workflows/*.yml` must pin a verified 40-char commit SHA with version comment, minimal `permissions:`, explicit `timeout-minutes:`, and zero `pull_request_target` or untrusted `${{ ... }}` interpolation in `run:`.
 
 ## Verification Command
 
@@ -30,7 +34,7 @@ Run before opening or updating any PR:
 python3 scripts/verify_local.py
 ```
 
-This executes static parity & privacy checks, Release build + `T1–T60`, and ASan+UBSan build + `T1–T60`.
+This executes static parity, Git/GitHub hygiene & privacy checks, Release build + `T1–T65`, and ASan+UBSan build + `T1–T65`.
 
 ## Change Checklist
 

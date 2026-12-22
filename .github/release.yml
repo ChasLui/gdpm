@@ -1,0 +1,49 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+    authors:
+      - dependabot
+  categories:
+    - title: Breaking Changes
+      labels:
+        - breaking
+    - title: Features & Enhancements
+      labels:
+        - enhancement
+    - title: Bug Fixes
+      labels:
+        - bug
+    - title: Security
+      labels:
+        - security
+    - title: Performance
+      labels:
+        - performance
+    - title: AI Agent & MCP
+      labels:
+        - agent-mcp
+    - title: C++ Core & Native CLI
+      labels:
+        - core-cpp
+    - title: Pure GDScript Fallback
+      labels:
+        - gdscript
+    - title: Language Bindings
+      labels:
+        - bindings
+    - title: Docker & Containers
+      labels:
+        - docker
+    - title: CI & GitHub Engineering
+      labels:
+        - ci-github
+    - title: Documentation
+      labels:
+        - documentation
+    - title: Dependencies
+      labels:
+        - dependencies
+    - title: Other Changes
+      labels:
+        - "*"

@@ -6,15 +6,41 @@
 *.godot text eol=lf
 *.cfg text eol=lf
 *.json text eol=lf
-*.md text eol=lf
-*.cpp text eol=lf
-*.hpp text eol=lf
-*.h text eol=lf
-*.cs text eol=lf
-*.rs text eol=lf
-*.go text eol=lf
-*.py text eol=lf
+*.md text eol=lf diff=markdown
+*.cpp text eol=lf diff=cpp
+*.hpp text eol=lf diff=cpp
+*.h text eol=lf diff=cpp
+*.cs text eol=lf diff=csharp
+*.rs text eol=lf diff=rust
+*.go text eol=lf diff=golang
+*.py text eol=lf diff=python
 *.js text eol=lf
+*.mjs text eol=lf
 *.ts text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.cmake text eol=lf
+CMakeLists.txt text eol=lf
 *.bat text eol=crlf
 *.cmd text eol=crlf
+
+godot-lock.json linguist-generated=true
+core_cpp/src/embedded_schemas.hpp linguist-generated=true
+
+*.zip binary
+*.png binary
+*.wasm binary
+*.pck binary
+*.tar.gz binary
+
+.github export-ignore
+.githooks export-ignore
+.gitattributes export-ignore
+.gitignore export-ignore
+.gitmessage export-ignore
+.editorconfig export-ignore
+.git-blame-ignore-revs export-ignore
+tests export-ignore
+scripts export-ignore

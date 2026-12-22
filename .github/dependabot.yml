@@ -1,0 +1,45 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: UTC
+    commit-message:
+      prefix: ci
+    labels:
+      - dependencies
+      - ci-github
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: docker
+    directory: /docker
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: UTC
+    ignore:
+      - dependency-name: ghcr.io/chaslui/gdpm
+    commit-message:
+      prefix: build
+    labels:
+      - dependencies
+      - docker
+    open-pull-requests-limit: 3
+
+  - package-ecosystem: pip
+    directory: /bindings/python
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: UTC
+    commit-message:
+      prefix: build
+    labels:
+      - dependencies
+      - bindings
+    open-pull-requests-limit: 3

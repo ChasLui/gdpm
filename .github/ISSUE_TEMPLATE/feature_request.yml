@@ -1,0 +1,24 @@
+name: Feature Request
+description: Propose a new capability, binding enhancement, or workflow improvement
+title: "feat(<scope>): "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or pain point does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the desired CLI, MCP, schema, SDK, or editor behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: invariants
+    attributes:
+      label: Impact on repository invariants
+      description: Note any expected changes to schemas, C ABI, ERR_* codes, MCP surface, or runtime dependencies.

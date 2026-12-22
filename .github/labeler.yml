@@ -1,0 +1,58 @@
+core-cpp:
+  - changed-files:
+      - any-glob-to-any-file:
+          - core_cpp/**
+
+gdscript:
+  - changed-files:
+      - any-glob-to-any-file:
+          - addons/gdpm/**
+
+bindings:
+  - changed-files:
+      - any-glob-to-any-file:
+          - bindings/**
+
+schemas:
+  - changed-files:
+      - any-glob-to-any-file:
+          - schemas/**
+
+agent-mcp:
+  - changed-files:
+      - any-glob-to-any-file:
+          - skills/**
+          - AGENTS.md
+          - CLAUDE.md
+          - core_cpp/src/agent_support.hpp
+
+docker:
+  - changed-files:
+      - any-glob-to-any-file:
+          - docker/**
+
+ci-github:
+  - changed-files:
+      - any-glob-to-any-file:
+          - .github/**
+          - .githooks/**
+          - scripts/**
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - docs/**
+          - "*.md"
+
+tests:
+  - changed-files:
+      - any-glob-to-any-file:
+          - tests/**
+
+security:
+  - changed-files:
+      - any-glob-to-any-file:
+          - SECURITY.md
+          - core_cpp/src/zip_guard.hpp
+          - core_cpp/src/agent_support.hpp
+          - .github/workflows/security.yml

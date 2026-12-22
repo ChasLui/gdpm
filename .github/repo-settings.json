@@ -1,0 +1,97 @@
+{
+  "repo": "ChasLui/gdpm",
+  "settings": {
+    "description": "Zero-dependency C++20 native package manager (gdpm) and ephemeral tool runner (gdx) for Godot 4.7.2 — CAS deduplication, MCP server, GDScript fallback, and 5-language SDKs.",
+    "has_issues": true,
+    "has_wiki": false,
+    "delete_branch_on_merge": true,
+    "allow_update_branch": true,
+    "allow_auto_merge": true,
+    "allow_squash_merge": true,
+    "allow_merge_commit": true,
+    "allow_rebase_merge": true
+  },
+  "topics": [
+    "godot",
+    "godot4",
+    "package-manager",
+    "cpp20",
+    "gdscript",
+    "gdextension",
+    "mcp",
+    "cli",
+    "webassembly",
+    "developer-tools"
+  ],
+  "security": {
+    "vulnerability_alerts": true,
+    "automated_security_fixes": true,
+    "private_vulnerability_reporting": true,
+    "secret_scanning_validity_checks": false
+  },
+  "labels": [
+    { "name": "core-cpp", "color": "1d76db", "description": "C++20 core, C ABI, native CLI, GDExtension, libgodot, or WASM" },
+    { "name": "gdscript", "color": "478cbf", "description": "Pure GDScript fallback plugin and editor UI" },
+    { "name": "bindings", "color": "5319e7", "description": "Python, Node.js, C#, Rust, or Go SDK bindings" },
+    { "name": "schemas", "color": "0e8a16", "description": "Draft 2020-12 JSON Schemas and validators" },
+    { "name": "agent-mcp", "color": "006b75", "description": "AI Agent engineering, MCP server, and skills" },
+    { "name": "docker", "color": "0db7ed", "description": "Dockerfiles and OCI container images" },
+    { "name": "ci-github", "color": "c5def5", "description": "Git hooks, GitHub workflows, governance, and automation scripts" },
+    { "name": "documentation", "color": "0075ca", "description": "Improvements or additions to documentation" },
+    { "name": "tests", "color": "bfd4f2", "description": "Test suites and verification harness" },
+    { "name": "security", "color": "b60205", "description": "Security boundaries, guards, scanning, and supply-chain hardening" },
+    { "name": "performance", "color": "fbca04", "description": "Performance improvements and BM-01/BM-02 budgets" },
+    { "name": "breaking", "color": "d93f0b", "description": "Breaking API, CLI, schema, or protocol change" },
+    { "name": "dependencies", "color": "0366d6", "description": "Pull requests that update a dependency file" },
+    { "name": "ignore-for-release", "color": "e4e669", "description": "Exclude from generated release notes" },
+    { "name": "enhancement", "color": "a2eeef", "description": "New feature or request" },
+    { "name": "bug", "color": "d73a4a", "description": "Something isn't working" },
+    { "name": "size/XS", "color": "3cbf00", "description": "Extra small PR (<= 50 changed lines)" },
+    { "name": "size/S", "color": "5d9801", "description": "Small PR (51-200 changed lines)" },
+    { "name": "size/M", "color": "d4c5f9", "description": "Medium PR (201-500 changed lines)" },
+    { "name": "size/L", "color": "fbca04", "description": "Large PR (501-1000 changed lines)" },
+    { "name": "size/XL", "color": "d93f0b", "description": "Extra large PR (> 1000 changed lines)" }
+  ],
+  "ruleset": {
+    "name": "gdpm-main-protection",
+    "target": "branch",
+    "enforcement": "active",
+    "conditions": {
+      "ref_name": {
+        "include": ["~DEFAULT_BRANCH"],
+        "exclude": []
+      }
+    },
+    "bypass_actors": [
+      {
+        "actor_id": 5,
+        "actor_type": "RepositoryRole",
+        "bypass_mode": "always"
+      }
+    ],
+    "rules": [
+      { "type": "deletion" },
+      { "type": "non_fast_forward" },
+      {
+        "type": "pull_request",
+        "parameters": {
+          "required_approving_review_count": 0,
+          "dismiss_stale_reviews_on_push": false,
+          "require_code_owner_review": false,
+          "require_last_push_approval": false,
+          "required_review_thread_resolution": false
+        }
+      },
+      {
+        "type": "required_status_checks",
+        "parameters": {
+          "strict_required_status_checks_policy": false,
+          "required_status_checks": [
+            { "context": "build-and-test (ubuntu-latest)" },
+            { "context": "build-and-test (macos-latest)" }
+          ]
+        }
+      }
+    ]
+  }
+}
