@@ -1,10 +1,10 @@
 # 清单规范、确定性锁文件与扁平化依赖解析
 
-> **文档状态**：设计文档阶段（仅定义规范与架构契约，暂未进入代码实现）。
+> **文档状态**：已落地并经 `T1–T70` 自动化门禁持续验证（权威 Schema 见 `schemas/v1/`）。
 > **目标引擎**：Godot 4.7.2（一核十一端：C++20 原生内核 + 纯 GDScript 兜底）
 > **图例约定**：本文明确区分 **`[基线]`**（源自方案参考规格的核心约定）与 **`[已确认规范]`**（补全 RFC-01 Schema 与求解器细化并完成评审定稿的工程规范）。
 
-相关文档：[项目总览](../README.md) · [总体架构](./architecture.md) · [JSON Schema 规范](./json-schema.md) · [存储与链接引擎](./storage-and-linking.md) · [多注册表适配器](./registries.md) · [`gdx` 临时执行器](./gdx-runner.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [安全边界与路线图](./security-and-roadmap.md)
+相关文档：[项目总览](../README.md) · [文档中心](./README.md) · [总体架构](./architecture.md) · [JSON Schema 规范](./json-schema.md) · [存储与链接引擎](./storage-and-linking.md) · [多注册表适配器](./registries.md) · [`gdx` 临时执行器](./gdx-runner.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [安全边界与路线图](./security-and-roadmap.md)
 
 ---
 
@@ -16,6 +16,8 @@
 - **插件 / 工具包根目录**：与 Godot 原生 `plugin.cfg` 共存，补充依赖版本约束、可执行工具入口（`bin`）与原生二进制权限白名单（`executable_paths`）。
 
 ### 1.1 业务项目 `godot.json` 完整示例
+
+<!-- gdpm:schema=godot -->
 
 ```json
 {
@@ -58,6 +60,8 @@
 ### 1.2 插件与 CLI 工具包 `godot.json` 扩展示例
 
 面向插件作者与一次性开发工具（供 `gdx` / `gdpm exec` / `gdpm dlx` 调用）的包清单，在基础字段之上增加 `bin`、`requires_editor` 与 `executable_paths` `[基线]`：
+
+<!-- gdpm:schema=godot -->
 
 ```json
 {
@@ -135,10 +139,13 @@
 `godot-lock.json` 记录每次依赖求解后的确定性快照 `[基线]`，确保不同操作系统、不同分支与 CI 流水线安装出**逐字节一致**的依赖内容。
 
 > **规范边界说明**：
+>
 > - **`[基线]`**：锁文件必须包含精确 SemVer 版本、最终下载归档 URL、归档 SHA-256 摘要、子目录剥离配置、传递依赖关系，以及面向 CAS 校验的文件级完整性摘要索引。
 > - **`[已确认规范]`**：下文给出的 `lockfile_version: 1` 完整 JSON 结构、字段命名、`manifest_hash` 漂移检测与 `files`（SHA-256）映射格式已通过 RFC-01 评审定稿。
 
 ### 2.1 `godot-lock.json`（`lockfile_version: 1`）完整示例 `[已确认规范]`
+
+<!-- gdpm:schema=lock -->
 
 ```json
 {
@@ -166,17 +173,17 @@
       "files": {
         "ai_core.gd": {
           "executable": false,
-          "sha256": "<64_char_sha256_hex_of_ai_core_gd>",
+          "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
           "size": 4820
         },
         "ai_core.gd.uid": {
           "executable": false,
-          "sha256": "<64_char_sha256_hex_of_ai_core_gd_uid>",
+          "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
           "size": 31
         },
         "plugin.cfg": {
           "executable": false,
-          "sha256": "<64_char_sha256_hex_of_plugin_cfg>",
+          "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
           "size": 215
         }
       },
@@ -207,7 +214,7 @@
       "files": {
         "plugin.cfg": {
           "executable": false,
-          "sha256": "<64_char_sha256_hex_of_plugin_cfg>",
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
           "size": 268
         }
       },
@@ -246,7 +253,7 @@
       "files": {
         "math_ext.gd": {
           "executable": false,
-          "sha256": "<64_char_sha256_hex_of_math_ext_gd>",
+          "sha256": "5555555555555555555555555555555555555555555555555555555555555555",
           "size": 1920
         }
       },
@@ -438,6 +445,9 @@ Class "..." hides a global script class
 
 - **简写形式（版本覆盖）**：`"shared_math": "2.1.0"` 或 `"shared_math": "^2.1.0"`，强制将整棵树中对 `shared_math` 的约束替换为该版本/区间。
 - **完整对象形式（来源替换，如切换为团队修复后的 Fork）** `[已确认规范]`：
+
+  <!-- gdpm:schema=none -->
+
   ```json
   {
     "overrides": {
@@ -450,6 +460,7 @@ Class "..." hides a global script class
     }
   }
   ```
+
 - **透明警告**：当 `overrides` 选定的版本超出了某个子包声明的原始版本范围时，求解器允许通过并在终端与编辑器面板输出显式 `WARN`，同时在 `godot-lock.json` 对应节点写入 `"overridden": true` 便于后续审计。
 
 ### 4.5 依赖解析与冲突检测流水线图

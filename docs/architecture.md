@@ -1,11 +1,12 @@
 # 系统架构与 Godot 4.7.2 多入口引擎协同设计
 
-> 返回总览：[README.md](../README.md) | 关联文档：[清单与依赖解析](./manifests-and-resolution.md) · [存储与链接引擎](./storage-and-linking.md) · [多注册表适配器](./registries.md) · [`gdx` 运行器](./gdx-runner.md) · [CLI 与 CI/CD](./cli-and-ci.md) · [安全与路线图](./security-and-roadmap.md) · [高性能架构](./performance.md) · [核心模块接口契约](./module-contracts.md) · [测试与验收矩阵](./testing-and-verification.md)
+> 返回总览：[README.md](../README.md) · [文档中心](./README.md) | 关联文档：[清单与依赖解析](./manifests-and-resolution.md) · [存储与链接引擎](./storage-and-linking.md) · [多注册表适配器](./registries.md) · [`gdx` 运行器](./gdx-runner.md) · [CLI 与 CI/CD](./cli-and-ci.md) · [安全与路线图](./security-and-roadmap.md) · [高性能架构](./performance.md) · [核心模块接口契约](./module-contracts.md) · [测试与验收矩阵](./testing-and-verification.md)
 
 本文定义 `gdpm` 与 `gdx` 的**多入口纯引擎内核架构（一核十一端）**、十一类运行与语言生态（无运行时 C++ 二进制、Rust、Node.js、Python、Golang、C# `Godot_mono`、Godot C++ GDExtension、`libgodot` 嵌入式引擎库、WASM、Docker OCI 容器、纯 GDScript）的协同边界、目录与产物布局、四步安装/卸载/热重载生命周期，以及针对 **Godot 4.7.2** 运行时特性的工程不变式与已知 Issue 规避矩阵。
 
 > [!NOTE]
 > **规范归属说明（已评审定稿）**：
+>
 > - **基线规范（Baseline Spec）**：声明式清单、单版本扁平化求解、按卷分库 CAS、四步热重载与安全红线。
 > - **多入口演进定稿（RFC-07）**：由单一 GDScript 双入口升级为“同源 C++20 零运行时核心（`libgdpm_core` + 稳定 C ABI `gdpm_c_api.h`）+ 100% 协议对等纯 GDScript 兜底内核”的一核十一端架构。核心本身不依赖任何外部重型运行时，同时通过薄绑定与 OCI 镜像无缝融入 Rust / Node.js / Python / Golang / C# / `libgodot` / WASM / Docker 全栈工具链。
 
@@ -173,6 +174,7 @@ flowchart TD
 ```
 
 > 关键隔离规则：
+>
 > - 项目内 `.godot_pm/` 与全局 `gdx` 缓存目录初始化时**必须写入空 `.gdignore` 文件**，防止编辑器误扫缓存脚本引发重复导入或 `class_name` 冲突。
 > - 主项目自身的 `.uid` 与 `.import` 文件保留在 Git 中，受管第三方 `addons/<pkg>/` 整体忽略（详见 [清单规范与依赖解析](./manifests-and-resolution.md) 与 [CLI 与 CI/CD 规范](./cli-and-ci.md)）。
 
@@ -259,10 +261,12 @@ var context: Dictionary = {}       # 结构化诊断附加上下文（供 --json
 ### 4.1 生命周期详细步骤（基线规范）
 
 #### 步骤 0（前置快速短路）：状态戳与 CAS 零下载检查
+
 - **热安装 O(1) 短路**：执行 `install` 时优先核对 `.godot_pm/install-state.json`；若锁文件 `manifest_hash` 未变且 `res://addons/<pkg>/` 的文件数、`size` 与 `mtime_sec` 全部匹配，直接跳过该包（零网络、零解压、零扫描）。
 - **CAS 全命中零下载**：若目标包未命中本地状态但 `godot-lock.json` 中全部 `files.*.sha256` 均已存在于同卷 CAS 且大小一致，跳过 HTTPS 下载与 ZIP 解压，直接进入 Staging 批量物化。
 
 #### 步骤 1：沙箱下载、缓存隔离、多核并行解压与 CAS 入库
+
 1. **隔离本地缓存目录**：若项目本地使用 `.godot_pm/`，初始化时立即自动创建空文件 `.godot_pm/.gdignore`，确保 Godot 编辑器扫描器跳过该目录。
 2. **创建临时下载沙箱（生命周期托管）**：
    - macOS / Linux / Windows 桌面端：调用 `DirAccess.create_temp("gdpm_", true)`（受益于 Godot 4.7.2 对 **GH-121315** 的修复；**必须显式传 `keep = true`** 或由事务上下文持续持有 `DirAccess` 引用，防止默认 `keep = false` 在函数返回后引用计数归零导致临时目录被提前销毁），事务结束时由 `gdpm` 按 `is_link()` 守卫统一清理。
@@ -276,11 +280,13 @@ var context: Dictionary = {}       # 结构化诊断附加上下文（供 --json
 5. **并行 SHA-256 入库、确定性 UID 合成与 Staging 批量预物化**：工作线程使用引擎原生 C++ `HashingContext.HASH_SHA256` 并行计算 SHA-256 并原子写入同卷 CAS（收尾阶段单次批量设只读权限，零逐文件进程派生）；随后在同卷暂存目录 `.godot_pm/staging/<pkg>_<nonce>/` 按 `import_method`（APFS 优先 `cp -c -R` 树克隆，Windows 优先单次 PowerShell 批量 `New-Item -ItemType HardLink`）并行完成多包预物化，并对上游缺失 `.gd.uid`/`.shader.uid` 的脚本确定性合成 `.uid` 伴生文件（详见 [清单与依赖解析](./manifests-and-resolution.md) §3.2）。
 
 > **项目级并发锁、启动崩溃自愈与编辑器协同（`project.lock`）**：
+>
 > - **OS 内核句柄锁**：任何外部进程（CLI / `gdpm mcp` / CI）在修改 `res://addons/` 与 `godot-lock.json` 前必须先获取 `.godot_pm/project.lock`（底层优先采用 POSIX `flock()` / Windows `LockFileEx()`，进程异常终止由内核自动释放，彻底杜绝僵尸锁）。
 > - **断电 / `SIGKILL` 启动自愈协议（Startup Crash Recovery）**：成功获取 `project.lock` 后、执行任何新写操作前，内核先巡检 `.godot_pm/backup/<pkg>_*` 与 `.godot_pm/staging/<pkg>_*`：① 若存在 `backup/<pkg>_*` 且对应 `res://addons/<pkg>` 缺失（上次 Swap 在移走旧版后、切入新版前被强杀或断电），立即将 backup 原子 `rename` 迁回 `res://addons/<pkg>` 完成确定性回滚；② 若 `res://addons/<pkg>` 已完整存在，则遵循 `DirAccess.is_link()` 守卫安全清理残留的 `staging/*` 与 `backup/*`。
 > - **编辑器热重载信号**：若检测到 `.godot_pm/editor.pid` 对应存活的 Godot 编辑器进程，外部写操作完成后原子写入 `.godot_pm/reload_signal.json`，由编辑器内 `EditorPlugin` 轮询/监听并在安全时机停用旧插件、执行 `fs.scan()` 完成热同步。
 
 #### 步骤 2：自举防自毁守卫、安全卸载旧版与 Staging + Swap 原子替换
+
 1. **严格的编辑器环境判定**：仅在 `Engine.is_editor_hint()` 为 `true` 时访问 `EditorInterface`。**严禁使用 `Engine.has_singleton("EditorInterface")`** 作为判定依据（实测表明该方法在非编辑器导出环境中仍可能返回 `true`）。
 2. **禁止编辑器内热升级 `gdpm` 自身**：若目标包为 `gdpm` 自身且 `Engine.is_editor_hint() == true`，拒绝热覆盖正在运行的内核脚本，提示用户退出编辑器或使用无头 CLI / 引导脚本完成升级。
 3. **先停用旧插件**：若目标插件已安装且 `EditorInterface.is_plugin_enabled(plugin_name)` 为 `true`，先记录原启用状态并调用 `EditorInterface.set_plugin_enabled(plugin_name, false)`，完整卸载其场景节点、工具栏与 `Autoload` 单例。
@@ -292,12 +298,14 @@ var context: Dictionary = {}       # 结构化诊断附加上下文（供 --json
    - 切换成功后安全清理 `.godot_pm/backup/<pkg>_<nonce>/`（内部逐层仍检 `is_link()`）；若中途发生任何磁盘/权限异常，立即将 backup 原子迁回 `res://addons/<pkg>` 完成事务回滚。
 
 #### 步骤 3：本地联调链接与虚拟层建立
+
 - 对于 `source: "local"` 且 `link: true` 的依赖，或采用 `import_method: "virtual_link"`（先在 `.godot_pm/store/<pkg>@<ver>/` 物化硬链接副本，再向 `res://addons/<pkg>` 映射目录指针）的场景：
   - **Windows**：优先执行 `cmd /c mklink /J "<link_path>" "<target_path>"` 创建 NTFS 目录联接（支持本地跨盘、**无需管理员权限或开发者模式**，`DirAccess.is_link()` 原生可识别）。若目标位于 SMB 网络共享路径，则尝试 `DirAccess.create_link()`（提示需开发者模式/提权）或降级为目录同步拷贝。
   - **macOS / Linux**：调用 `DirAccess.create_link(abs_source, abs_target)`（或 `ln -s`）创建绝对路径目录符号链接。
 - 若清单声明了 `executable_paths` 白名单，经用户确认后仅对白名单内的 GDExtension 辅助二进制补全 POSIX 可执行权限（不执行任何任意 `postinstall` 脚本）。
 
 #### 步骤 4：文件系统重扫、`class_name` 缓存同步与 `project.godot` 持久化
+
 1. **编辑器热重载时序（规避 `godot-ai` #83）**：
    - 文件落盘或链接建立后，**严禁立即调用 `set_plugin_enabled(..., true)`**，否则新引入的 `class_name` 尚未写入 `.godot/global_script_class_cache.cfg`，插件将静默加载失败（无弹窗无崩溃，但 `_enable_plugin()` 不执行）。
    - 同时，若前一次扫描未完成时再次调用 `EditorFileSystem.scan()`，引擎会静默忽略本次调用。

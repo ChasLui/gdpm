@@ -1,0 +1,19 @@
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
+
+[sandbox_workspace_write]
+network_access = false
+
+[mcp_servers.gdpm]
+command = "python3"
+args = ["scripts/gdpm_mcp_launcher.py", "--project", ".", "--read-only"]
+startup_timeout_sec = 10
+tool_timeout_sec = 60
+
+[profiles.audit]
+sandbox_mode = "read-only"
+approval_policy = "never"
+
+[profiles.ci]
+sandbox_mode = "workspace-write"
+approval_policy = "never"

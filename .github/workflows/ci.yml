@@ -25,6 +25,10 @@ jobs:
         run: python3 scripts/verify_local.py --static-only
       - name: Run GitHub hygiene audit
         run: python3 scripts/check_github_hygiene.py
+      - name: Run Markdown documentation engineering audit
+        run: python3 scripts/check_docs_engineering.py && python3 scripts/generate_docs.py --check
+      - name: Run multi-agent environment audit
+        run: python3 scripts/check_agent_environment.py && python3 scripts/doctor_agents.py --portable --json > /dev/null
 
   build-and-test:
     name: build-and-test (${{ matrix.os }})
@@ -42,7 +46,7 @@ jobs:
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build libcurl4-openssl-dev zlib1g-dev
-      - name: Run Full Verification Gate (Static + Release T1-T65 + ASan/UBSan T1-T65)
+      - name: Run Full Verification Gate (Static + Release T1-T75 + ASan/UBSan T1-T75)
         run: |
           set -o pipefail
           python3 scripts/verify_local.py 2>&1 | tee verify_output.log

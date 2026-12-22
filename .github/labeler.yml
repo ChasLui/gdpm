@@ -24,6 +24,18 @@ agent-mcp:
           - skills/**
           - AGENTS.md
           - CLAUDE.md
+          - GEMINI.md
+          - .mcp.json
+          - .agents/**
+          - .claude/**
+          - .codex/**
+          - .gemini/**
+          - .omp/**
+          - .devcontainer/**
+          - scripts/agent_guard_hook.py
+          - scripts/gdpm_mcp_launcher.py
+          - scripts/check_agent_environment.py
+          - scripts/doctor_agents.py
           - core_cpp/src/agent_support.hpp
 
 docker:
@@ -43,6 +55,8 @@ documentation:
       - any-glob-to-any-file:
           - docs/**
           - "*.md"
+          - llms.txt
+          - .markdownlint-cli2.jsonc
 
 tests:
   - changed-files:

@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+BEGIN_MARKER_TEMPLATE = "<!-- BEGIN:GDPM_GENERATED:{name} -->"
+END_MARKER_TEMPLATE = "<!-- END:GDPM_GENERATED:{name} -->"
+
+
+def parse_error_catalog(repo_root: Path) -> list[dict[str, object]]:
+    header_text = (repo_root / "core_cpp" / "src" / "agent_support.hpp").read_text(encoding="utf-8")
+    catalog_match = re.search(
+        r"kCatalog\s*=\s*\{\{(.*?)\}\};",
+        header_text,
+        re.DOTALL,
+    )
+    if not catalog_match:
+        raise RuntimeError("Could not locate canonical_error_catalog() kCatalog in agent_support.hpp")
+    entry_pattern = re.compile(
+        r'\{"(ERR_[A-Z0-9_]+)",\s*(\d+),\s*"([^"]+)",\s*"([^"]+)",\s*"([^"]*)",\s*(true|false)\}'
+    )
+    entries: list[dict[str, object]] = []
+    for match in entry_pattern.finditer(catalog_match.group(1)):
+        entries.append(
+            {
+                "code": match.group(1),
+                "exit_code": int(match.group(2)),
+                "action": match.group(3),
+                "description": match.group(4),
+                "command": match.group(5),
+                "safe_auto": match.group(6) == "true",
+            }
+        )
+    return entries
+
+
+def parse_c_abi_exports(repo_root: Path) -> list[dict[str, str]]:
+    header_text = (repo_root / "core_cpp" / "include" / "gdpm_c_api.h").read_text(encoding="utf-8")
+    export_pattern = re.compile(r"GDPM_API\s+([\w\s\*]+?)\s+(gdpm_\w+)\s*\(([^)]*)\);")
+    exports: list[dict[str, str]] = []
+    for match in export_pattern.finditer(header_text):
+        return_type = " ".join(match.group(1).split())
+        function_name = match.group(2).strip()
+        parameters = " ".join(match.group(3).split())
+        exports.append(
+            {
+                "name": function_name,
+                "signature": f"{return_type} {function_name}({parameters})",
+            }
+        )
+    return exports
+
+
+def parse_mcp_surface(repo_root: Path) -> dict[str, list[str]]:
+    engine_text = (repo_root / "core_cpp" / "src" / "engine.cpp").read_text(encoding="utf-8")
+    tools = list(dict.fromkeys(re.findall(r'add_tool\("([^"]+)"', engine_text)))
+    resources = list(dict.fromkeys(re.findall(r'"(gdpm://[^"]+)"', engine_text)))
+    prompts = list(dict.fromkeys(re.findall(r'add_prompt\("([^"]+)"', engine_text)))
+    return {
+        "tools": tools,
+        "resources": resources,
+        "prompts": prompts,
+    }
+
+
+def parse_cli_commands(repo_root: Path) -> list[dict[str, str]]:
+    main_text = (repo_root / "core_cpp" / "targets" / "cli_native" / "main.cpp").read_text(encoding="utf-8")
+    help_match = re.search(r"Commands:\\n\"(.*?)Agent & Automation Options:", main_text, re.DOTALL)
+    if not help_match:
+        return []
+    commands: list[dict[str, str]] = []
+    line_pattern = re.compile(r'<<\s*"\s{2}([^"]+)\\n"')
+    for match in line_pattern.finditer(help_match.group(1)):
+        raw_entry = match.group(1).strip()
+        split_match = re.match(r"^(\S+(?:\s+(?:<[^>]+>|/|\S+))*?)\s{2,}(.+)$", raw_entry)
+        if split_match:
+            usage = split_match.group(1).strip()
+            summary = split_match.group(2).strip()
+            primary = usage.split()[0].rstrip(",")
+            commands.append({"primary": primary, "usage": usage, "summary": summary})
+    return commands
+
+
+def parse_schemas(repo_root: Path) -> list[dict[str, object]]:
+    schemas_dir = repo_root / "schemas" / "v1"
+    items: list[dict[str, object]] = []
+    for schema_path in sorted(schemas_dir.glob("*.schema.json")):
+        data = json.loads(schema_path.read_text(encoding="utf-8"))
+        items.append(
+            {
+                "filename": schema_path.name,
+                "target": schema_path.name.removesuffix(".schema.json"),
+                "id": data.get("$id", ""),
+                "title": data.get("title", ""),
+                "required": data.get("required", []),
+                "additional_properties": data.get("additionalProperties", True),
+            }
+        )
+    return items
+
+
+def extract_doc_metadata(doc_path: Path) -> dict[str, object]:
+    text = doc_path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    title = doc_path.stem
+    for line in lines:
+        if line.startswith("# "):
+            title = line[2:].strip()
+            break
+    mermaid_count = len(re.findall(r"^\s*```mermaid\s*$", text, re.MULTILINE))
+    schema_tags = re.findall(r"<!--\s*gdpm:schema=([a-z0-9-]+)\s*-->", text)
+    return {
+        "filename": doc_path.name,
+        "title": title,
+        "mermaid_count": mermaid_count,
+        "schema_json_count": len(schema_tags),
+    }
+
+
+def extract_test_suites(repo_root: Path) -> list[dict[str, object]]:
+    tests_dir = repo_root / "tests"
+    suites: list[dict[str, object]] = []
+    for test_path in sorted(tests_dir.glob("*.py")):
+        text = test_path.read_text(encoding="utf-8")
+        case_ids = sorted(
+            {int(num) for num in re.findall(r"\[PASS\]\s+T(\d+)", text)},
+        )
+        suites.append(
+            {
+                "filename": test_path.name,
+                "count": len(case_ids),
+                "range": f"T{case_ids[0]}–T{case_ids[-1]}" if case_ids else "-",
+            }
+        )
+    return suites
+
+
+def build_invariant_summary_block(repo_root: Path) -> str:
+    error_catalog = parse_error_catalog(repo_root)
+    c_exports = parse_c_abi_exports(repo_root)
+    mcp_surface = parse_mcp_surface(repo_root)
+    schemas = parse_schemas(repo_root)
+    cli_commands = parse_cli_commands(repo_root)
+    test_suites = extract_test_suites(repo_root)
+    total_tests = sum(int(item["count"]) for item in test_suites)
+    return "\n".join(
+        [
+            "| Invariant | Source of Truth | Count |",
+            "| --- | --- | :---: |",
+            f"| Draft 2020-12 JSON Schemas | `schemas/v1/*.schema.json` | `{len(schemas)}` |",
+            f"| C ABI Exports | `core_cpp/include/gdpm_c_api.h` | `{len(c_exports)}` |",
+            f"| Canonical `ERR_*` Codes | `core_cpp/src/agent_support.hpp` | `{len(error_catalog)}` |",
+            f"| MCP Tools | `core_cpp/src/engine.cpp` | `{len(mcp_surface['tools'])}` |",
+            f"| MCP Resources | `core_cpp/src/engine.cpp` | `{len(mcp_surface['resources'])}` |",
+            f"| MCP Prompts | `core_cpp/src/engine.cpp` | `{len(mcp_surface['prompts'])}` |",
+            f"| CLI Commands | `core_cpp/targets/cli_native/main.cpp` | `{len(cli_commands)}` |",
+            f"| Verification Cases (`T1–T{total_tests}`) | `tests/*.py` | `{total_tests}` |",
+        ]
+    )
+
+
+def build_doc_catalog_block(repo_root: Path) -> str:
+    docs_dir = repo_root / "docs"
+    rows = [
+        "| Document | Title | Mermaid Diagrams | Tagged JSON Examples |",
+        "| --- | --- | :---: | :---: |",
+    ]
+    for doc_path in sorted(docs_dir.glob("*.md")):
+        if doc_path.name in {"README.md", "reference-matrix.md"}:
+            continue
+        meta = extract_doc_metadata(doc_path)
+        title = str(meta["title"]).replace("|", "\\|")
+        rows.append(
+            f"| [{meta['filename']}](./{meta['filename']}) | {title} | `{meta['mermaid_count']}` | `{meta['schema_json_count']}` |"
+        )
+    rows.append(
+        "| [reference-matrix.md](./reference-matrix.md) | SSOT Auto-Generated Reference Matrix | `0` | `0` |"
+    )
+    return "\n".join(rows)
+
+
+def build_adr_index_block(repo_root: Path) -> str:
+    adr_dir = repo_root / "docs" / "adr"
+    rows = [
+        "| ADR | Title | Status |",
+        "| --- | --- | --- |",
+    ]
+    if adr_dir.is_dir():
+        for adr_path in sorted(adr_dir.glob("*.md")):
+            text = adr_path.read_text(encoding="utf-8")
+            title = adr_path.stem
+            status = "Unknown"
+            for line in text.splitlines():
+                if line.startswith("# "):
+                    title = line[2:].strip()
+                elif line.startswith("- **Status**:"):
+                    status = line.split(":", 1)[1].strip()
+            rows.append(f"| [{adr_path.name}](./adr/{adr_path.name}) | {title} | {status.replace('|', '\\|')} |")
+    return "\n".join(rows)
+
+
+def replace_marker_block(document_text: str, marker_name: str, replacement_body: str) -> str:
+    begin_marker = BEGIN_MARKER_TEMPLATE.format(name=marker_name)
+    end_marker = END_MARKER_TEMPLATE.format(name=marker_name)
+    pattern = re.compile(
+        re.escape(begin_marker) + r".*?" + re.escape(end_marker),
+        re.DOTALL,
+    )
+    if not pattern.search(document_text):
+        raise RuntimeError(f"Missing marker pair {begin_marker} / {end_marker}")
+    replacement = f"{begin_marker}\n{replacement_body}\n{end_marker}"
+    return pattern.sub(lambda _match: replacement, document_text, count=1)
+
+
+def render_reference_matrix(repo_root: Path) -> str:
+    error_catalog = parse_error_catalog(repo_root)
+    c_exports = parse_c_abi_exports(repo_root)
+    mcp_surface = parse_mcp_surface(repo_root)
+    cli_commands = parse_cli_commands(repo_root)
+    schemas = parse_schemas(repo_root)
+    test_suites = extract_test_suites(repo_root)
+
+    lines: list[str] = [
+        "# SSOT Auto-Generated Reference Matrix",
+        "",
+        "<!-- Generated by scripts/generate_docs.py --write; do not edit manually. -->",
+        "",
+        "> Return to [Repository Overview](../README.md) · [Documentation Hub](./README.md). This matrix is deterministically extracted from repository source files by `scripts/generate_docs.py` and verified against drift in CI.",
+        "",
+        "## 1. JSON Schemas (`schemas/v1/`)",
+        "",
+        "| Filename | Schema `$id` | `additionalProperties` | Required Fields |",
+        "| --- | --- | :---: | --- |",
+    ]
+    for schema in schemas:
+        req_str = ", ".join(f"`{field}`" for field in schema["required"])
+        lines.append(
+            f"| `{schema['filename']}` | `{schema['id']}` | `{str(schema['additional_properties']).lower()}` | {req_str} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 2. C ABI Exports (`core_cpp/include/gdpm_c_api.h`)",
+            "",
+            "| Function | Signature |",
+            "| --- | --- |",
+        ]
+    )
+    for export in c_exports:
+        lines.append(f"| `{export['name']}` | `{export['signature']}` |")
+
+    lines.extend(
+        [
+            "",
+            "## 3. Canonical Error Codes (`core_cpp/src/agent_support.hpp`)",
+            "",
+            "| Code | Exit | Action | `safe_auto` | Recommended Command |",
+            "| --- | :---: | --- | :---: | --- |",
+        ]
+    )
+    for entry in error_catalog:
+        cmd_value = f"`{entry['command']}`" if entry["command"] else "-"
+        lines.append(
+            f"| `{entry['code']}` | `{entry['exit_code']}` | `{entry['action']}` | `{str(entry['safe_auto']).lower()}` | {cmd_value} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 4. Built-in MCP Server Surface (`core_cpp/src/engine.cpp`)",
+            "",
+            "### 4.1 Tools",
+            "",
+        ]
+    )
+    for tool_name in mcp_surface["tools"]:
+        lines.append(f"- `{tool_name}`")
+
+    lines.extend(["", "### 4.2 Resources", ""])
+    for resource_uri in mcp_surface["resources"]:
+        lines.append(f"- `{resource_uri}`")
+
+    lines.extend(["", "### 4.3 Prompts", ""])
+    for prompt_name in mcp_surface["prompts"]:
+        lines.append(f"- `{prompt_name}`")
+
+    lines.extend(
+        [
+            "",
+            "## 5. Native CLI Commands (`core_cpp/targets/cli_native/main.cpp`)",
+            "",
+            "| Command | Usage | Summary |",
+            "| --- | --- | --- |",
+        ]
+    )
+    for cmd in cli_commands:
+        escaped_usage = cmd["usage"].replace("|", "\\|")
+        escaped_summary = cmd["summary"].replace("|", "\\|")
+        lines.append(f"| `{cmd['primary']}` | `{escaped_usage}` | {escaped_summary} |")
+
+    lines.extend(
+        [
+            "",
+            "## 6. Verification Test Suites (`tests/`)",
+            "",
+            "| Suite File | Case Count | Range |",
+            "| --- | :---: | :---: |",
+        ]
+    )
+    for suite in test_suites:
+        lines.append(f"| `{suite['filename']}` | `{suite['count']}` | `{suite['range']}` |")
+
+    lines.extend(
+        [
+            "",
+            "## 7. Multi-Agent Harness & Environment Matrix",
+            "",
+            "| Harness | Config Paths | MCP Default | Safety / Sandbox Layer |",
+            "| --- | --- | :---: | --- |",
+            "| Antigravity (`agy`) | `.agents/skills.json`, `.agents/plugins.json`, `.agents/hooks.json`, `.agents/rules/`, `.agents/plugins/gdpm-dev/` | `--read-only` | `scripts/agent_guard_hook.py --harness agy` |",
+            "| Claude Code (`claude`) | `CLAUDE.md`, `.mcp.json`, `.claude/settings.json`, `.claude/rules/`, `.claude/agents/`, `.claude/commands/` | `--read-only` | `permissions` + `scripts/agent_guard_hook.py --harness claude` |",
+            "| OpenAI Codex (`codex`) | `.codex/config.toml` | `--read-only` | `sandbox_mode = \"workspace-write\"`, `network_access = false` |",
+            "| Gemini CLI (`gemini`) | `GEMINI.md`, `.gemini/settings.json`, `.gemini/commands/*.toml` | `--read-only` | `trust: false` MCP + project context |",
+            "| Oh My Pi (`omp`) | `.omp/config.yml`, `.omp/mcp.json`, `.omp/rules/`, `.omp/agents/` | `--read-only` | `task.isolation: worktree` + scoped agent tools |",
+            "| Dev Container | `.devcontainer/devcontainer.json` | - | Non-root `vscode` + `GDPM_NON_INTERACTIVE=1` |",
+        ]
+    )
+
+    return "\n".join(lines) + "\n"
+
+
+def render_llms_txt(repo_root: Path) -> str:
+    docs_dir = repo_root / "docs"
+    lines: list[str] = [
+        "# gdpm",
+        "",
+        "> Zero-dependency C++20 core (plus Pure GDScript fallback) package manager and ephemeral `gdx` runner for Godot 4.7.2 with 11 entrypoints, 7 Draft 2020-12 JSON Schemas, 23 canonical `ERR_*` codes, and a built-in MCP server.",
+        "",
+        "## Core Entrypoints & Guardrails",
+        "",
+        "- [README.md](./README.md): Project overview, feature summary, and quick start",
+        "- [AGENTS.md](./AGENTS.md): Non-negotiable architectural invariants and verification commands",
+        "- [GEMINI.md](./GEMINI.md): Gemini CLI workspace instructions and invariants",
+        "- [Documentation Hub](./docs/README.md): Role-based reading paths and invariant summary",
+        "- [SSOT Reference Matrix](./docs/reference-matrix.md): Auto-generated tables for schemas, C ABI, error codes, MCP, CLI, and tests",
+        "",
+        "## Technical Specifications",
+        "",
+    ]
+    for doc_path in sorted(docs_dir.glob("*.md")):
+        if doc_path.name in {"README.md", "reference-matrix.md"}:
+            continue
+        meta = extract_doc_metadata(doc_path)
+        lines.append(f"- [{meta['title']}](./docs/{doc_path.name})")
+
+    lines.extend(["", "## Architecture Decision Records", ""])
+    adr_dir = docs_dir / "adr"
+    if adr_dir.is_dir():
+        for adr_path in sorted(adr_dir.glob("*.md")):
+            meta = extract_doc_metadata(adr_path)
+            lines.append(f"- [{meta['title']}](./docs/adr/{adr_path.name})")
+
+    lines.extend(
+        [
+            "",
+            "## Agent Skill & Recipes",
+            "",
+            "- [gdpm Agent Skill](./skills/gdpm/SKILL.md): Progressive workflow and non-negotiable safety rules",
+            "- [CLI JSON Schema & MCP Reference](./skills/gdpm/references/cli-json-schema.md): `--json` envelope, flags, MCP tools, resources, and prompts",
+            "- [Error Remediation Playbook](./skills/gdpm/references/error-remediation.md): All 23 canonical `ERR_*` codes and remediation actions",
+            "- [Code Mode Recipes](./skills/gdpm/references/codemode-recipes.md): Python and Node.js SDK orchestration recipes",
+            "",
+            "## Governance & Automation",
+            "",
+            "- [CONTRIBUTING.md](./CONTRIBUTING.md): Branching, Conventional Commits, hooks, and verification",
+            "- [SECURITY.md](./SECURITY.md): Security policy, scope, and private reporting channel",
+            "- [CHANGELOG.md](./CHANGELOG.md): Release and milestone history",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def build_expected_outputs(repo_root: Path) -> dict[Path, str]:
+    outputs: dict[Path, str] = {}
+    outputs[repo_root / "docs" / "reference-matrix.md"] = render_reference_matrix(repo_root)
+    outputs[repo_root / "llms.txt"] = render_llms_txt(repo_root)
+
+    hub_path = repo_root / "docs" / "README.md"
+    if hub_path.is_file():
+        hub_text = hub_path.read_text(encoding="utf-8")
+        hub_text = replace_marker_block(hub_text, "INVARIANT_SUMMARY", build_invariant_summary_block(repo_root))
+        hub_text = replace_marker_block(hub_text, "DOC_CATALOG", build_doc_catalog_block(repo_root))
+        hub_text = replace_marker_block(hub_text, "ADR_INDEX", build_adr_index_block(repo_root))
+        outputs[hub_path] = hub_text
+    return outputs
+
+
+def sync_generated_docs(repo_root: Path) -> list[Path]:
+    written: list[Path] = []
+    for target_path, content in build_expected_outputs(repo_root).items():
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        existing = target_path.read_text(encoding="utf-8") if target_path.is_file() else None
+        if existing != content:
+            target_path.write_text(content, encoding="utf-8", newline="\n")
+            written.append(target_path)
+    return written
+
+
+def check_up_to_date(repo_root: Path) -> list[str]:
+    drifted: list[str] = []
+    for target_path, expected in build_expected_outputs(repo_root).items():
+        rel_name = str(target_path.relative_to(repo_root))
+        if not target_path.is_file():
+            drifted.append(f"{rel_name}: missing generated documentation file")
+            continue
+        actual = target_path.read_text(encoding="utf-8")
+        if actual != expected:
+            drifted.append(
+                f"{rel_name}: out of sync with SSOT (run 'python3 scripts/generate_docs.py --write')"
+            )
+    return drifted
+
+
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Generate and check SSOT-derived Markdown documentation.")
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1], help="Repository root.")
+    mode_group = parser.add_mutually_exclusive_group(required=True)
+    mode_group.add_argument("--write", action="store_true", help="Write/update generated documentation files.")
+    mode_group.add_argument("--check", action="store_true", help="Check generated documentation files match SSOT.")
+    return parser.parse_args()
+
+
+def main() -> int:
+    arguments = parse_arguments()
+    repo_root = arguments.repo.resolve()
+    if arguments.write:
+        written = sync_generated_docs(repo_root)
+        print(f"[PASS] generate_docs --write updated {len(written)} file(s)")
+        return 0
+    drifted = check_up_to_date(repo_root)
+    if drifted:
+        for item in drifted:
+            print(f"[generate-docs] ERROR: {item}", file=sys.stderr)
+        return 1
+    print("[PASS] generate_docs --check: all generated documentation is up to date")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

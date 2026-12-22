@@ -1,6 +1,6 @@
 # AI Agent 友好架构规范（CLI / MCP / Skill / Code Mode）
 
-> 本文档属于 **`gdpm` & `gdx`（Godot 4.7.2 多入口包管理方案）** 架构设计文档集。返回总览：[README.md](../README.md)。
+> 本文档属于 **`gdpm` & `gdx`（Godot 4.7.2 多入口包管理方案）** 架构设计文档集。返回总览：[README.md](../README.md) · [文档中心](./README.md)。
 > 相关文档：[总体架构](./architecture.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [核心模块接口契约](./module-contracts.md) · [安全边界与实施路线](./security-and-roadmap.md) · [高性能架构](./performance.md) · [测试与验收矩阵](./testing-and-verification.md)
 
 本文定义 `gdpm` & `gdx` 面向 **AI 编程助手与自动化 Agent**（如 Gemini、Claude Code、Cursor、Codex、CI Agent 与自定义编排器）的四层友好接入规范：**Agent-First CLI**、**内建 MCP Server**、**标准 Agent Skill（`SKILL.md`）** 以及 **Code Mode 编程式编排**。所有 Agent 入口均复用 `libgdpm_core` 与同一套安全红线，绝不引入绕过安全校验的后门。
@@ -44,20 +44,27 @@ flowchart TD
 传统面向人类的 CLI 存在交互式阻塞、ANSI 转义噪音、无界输出撑爆上下文、报错无结构化修复指引等痛点。`gdpm` CLI 在 [CLI 规范](./cli-and-ci.md) 基础上强制增加以下 Agent 友好契约：
 
 1. **零挂起非交互检测**：
-   * 当检测到非 TTY `stdin`、`CI=true` 或 `GDPM_NON_INTERACTIVE=1` 时，自动禁用交互式提示、进度动画与 ANSI 颜色。
-   * 遇到需要人类确认的高危动作（未缓存远程 `gdx`、`executable_paths` 提权）时，立即以退出码 `5` 返回结构化 JSON 错误，**绝不阻塞等待输入**。
+   - 当检测到非 TTY `stdin`、`CI=true` 或 `GDPM_NON_INTERACTIVE=1` 时，自动禁用交互式提示、进度动画与 ANSI 颜色。
+   - 遇到需要人类确认的高危动作（未缓存远程 `gdx`、`executable_paths` 提权）时，立即以退出码 `5` 返回结构化 JSON 错误，**绝不阻塞等待输入**。
 2. **上下文窗口保护（`--fields` 与 `--limit`）**：
-   * `list`、`outdated`、`search`、`store status` 在 `--json` 模式下支持 `--limit <n>`（默认上限 `50`）、`--cursor <token>` 分页与 `--fields <csv>` 字段投影，防止大型项目或公共索引一次吐出数百 KB 撑爆 Agent 上下文。
+   - `list`、`outdated`、`search`、`store status` 在 `--json` 模式下支持 `--limit <n>`（默认上限 `50`）、`--cursor <token>` 分页与 `--fields <csv>` 字段投影，防止大型项目或公共索引一次吐出数百 KB 撑爆 Agent 上下文。
 3. **全写命令支持 `--dry-run --json` 预演**：
-   * `install`、`add`、`remove`、`update`、`eject`、`export-prepare`、`store prune` 均支持 `--dry-run --json`，返回结构化 `PlanDiff`（新增/升级/删除包列表、风险文件高亮 `@tool`/`EditorPlugin`/`.gdextension`、`plan_hash`），供 Agent 先审阅再落盘。
+   - `install`、`add`、`remove`、`update`、`eject`、`export-prepare`、`store prune` 均支持 `--dry-run --json`，返回结构化 `PlanDiff`（新增/升级/删除包列表、风险文件高亮 `@tool`/`EditorPlugin`/`.gdextension`、`plan_hash`），供 Agent 先审阅再落盘。
 4. **结构化自修复建议（`remediation`）**：
-   * `--json` 失败信封的 `error` 对象附带机器可读的 `remediation` 数组，明确指出可执行的修复命令与是否允许自动执行：
+   - `--json` 失败信封的 `error` 对象附带机器可读的 `remediation` 数组，明确指出可执行的修复命令与是否允许自动执行：
+
+     <!-- gdpm:schema=cli-envelope -->
+
      ```json
      {
        "schema_version": 1,
        "command": "add",
+       "gdpm_version": "0.1.0",
        "ok": false,
        "exit_code": 3,
+       "duration_ms": 12,
+       "data": null,
+       "warnings": [],
        "error": {
          "code": "ERR_SEMVER_CONFLICT",
          "message": "Cannot converge shared_math: ^1.4.0 vs ^2.1.0",
@@ -100,14 +107,42 @@ gdpm mcp --project /path/to/godot-project --read-only
 | `gdpm_store_prune` | `destructiveHint: true` | 支持 `dry_run: true` 预览后按 TTL 与 10 分钟活跃保护窗口回收孤立 CAS 与 `trees/` |
 | `gdpm_gdx_run` | `destructiveHint: true` | 运行本地或已批准的 `gdx` 工具；未缓存远程包或 `requires_editor: true` 必须经人类确认/显式策略放行，默认拒绝静默执行 |
 
+`gdpm_plan` 与 `gdpm --dry-run --json` 返回的规划对象符合 `schemas/v1/mcp-plan.schema.json`：
+
+<!-- gdpm:schema=mcp-plan -->
+
+```json
+{
+  "plan_hash": "sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
+  "manifest_hash": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+  "operations": [
+    {
+      "action": "upgrade",
+      "pkg_id": "dialogue_manager",
+      "from_version": "3.4.0",
+      "to_version": "3.4.2",
+      "auto_enable": false
+    }
+  ],
+  "risk_summary": {
+    "tool_scripts": [],
+    "editor_plugins": ["dialogue_manager/plugin.cfg"],
+    "gdextensions": [],
+    "executable_paths": [],
+    "requires_editor": false
+  }
+}
+```
+
 ### 3.2 MCP Resources（按需只读 URI）
 
 提供轻量只读资源 URI，避免 Agent 反复执行命令或整文件读取数千行锁文件：
-* `gdpm://project/manifest` — 规范化后的 `godot.json`
-* `gdpm://project/lockfile-summary` — 仅含包名、版本、来源与依赖边（**自动省略冗长 `files` 哈希表**，Token 节省 95%+）
-* `gdpm://project/health` — 锁漂移、缺失包、`ejected` 状态与引擎版本兼容性诊断
-* `gdpm://store/status` — 同卷 CAS 状态与链接能力探测结果
-* `gdpm://errors/catalog` — 23 个全局稳定错误码与修复映射表
+
+- `gdpm://project/manifest` — 规范化后的 `godot.json`
+- `gdpm://project/lockfile-summary` — 仅含包名、版本、来源与依赖边（**自动省略冗长 `files` 哈希表**，Token 节省 95%+）
+- `gdpm://project/health` — 锁漂移、缺失包、`ejected` 状态与引擎版本兼容性诊断
+- `gdpm://store/status` — 同卷 CAS 状态与链接能力探测结果
+- `gdpm://errors/catalog` — 23 个全局稳定错误码与修复映射表
 
 ---
 
@@ -125,6 +160,7 @@ skills/gdpm/
 ```
 
 `SKILL.md` 核心指令约束（规范要点）：
+
 1. **先探测、再规划、后落盘**：优先 `gdpm_inspect` / `gdpm list --json`，任何依赖变更前先跑 `gdpm_plan` / `--dry-run --json` 检查风险文件。
 2. **默认不自动启用**：新增第三方插件后绝不私自将 `auto_enable` 设为 `true`，必须向用户汇总检出的 `@tool` / `EditorPlugin` / `.gdextension` / `executable_paths` 清单。
 3. **严格遵守 Godot 4.7.2 红线**：CI 必须拆两步（`ci-install` + `godot --headless --import`，禁合并 `--headless --editor --script`）；禁止在编辑器内热升级 `gdpm` 自身；透传 `gdx` 参数遵循 `--` 边界。
@@ -136,11 +172,12 @@ skills/gdpm/
 在批量依赖治理（例如“扫描 12 个依赖中所有仅补丁升级且不含新增 `@tool` 脚本的包并批量更新”）中，传统 Tool Calling 需要十余次 LLM 往返且中间结果会污染上下文。借助一核十一端架构的 **Python (`gdpm`) / Node.js-TS (`@gdpm/core`) / Rust (`gdpm-rs`) / Golang (`gdpm-go`) / WASM / Docker** 绑定与容器分发，`gdpm` 原生支持 **Code Mode**：
 
 1. **自描述类型契约（零幻觉代码生成）**：
-   * 提供 `gdpm schema --format <jsonschema|ts|pyi>` 命令，直接输出当前版本权威的 JSON Schema、TypeScript `.d.ts` 或 Python `.pyi` 类型存根，供 Agent 在编写编排脚本前一键注入精确类型定义。
+   - 提供 `gdpm schema --format <jsonschema|ts|pyi>` 命令，直接输出当前版本权威的 JSON Schema、TypeScript `.d.ts` 或 Python `.pyi` 类型存根，供 Agent 在编写编排脚本前一键注入精确类型定义。
 2. **单脚本复合事务与本地过滤**：
-   * Agent 在 1 段短脚本内直接调用强类型 SDK 完成“查询 → 过滤 → 规划 → 审计风险 → 按 `plan_hash` 应用 → 校验”，只向 LLM 返回精简的 JSON 汇总结果：
+   - Agent 在 1 段短脚本内直接调用强类型 SDK 完成“查询 → 过滤 → 规划 → 审计风险 → 按 `plan_hash` 应用 → 校验”，只向 LLM 返回精简的 JSON 汇总结果：
+
      ```python
-     # Code Mode 概念示例（规范说明，非实际源码）
+     # Code Mode 调用示例（完整可运行配方见 skills/gdpm/references/codemode-recipes.md）
      import gdpm
      ctx = gdpm.Context(project=".")
      candidates = [p.name for p in ctx.outdated().data if p.is_patch_only]
@@ -150,8 +187,9 @@ skills/gdpm/
          res = ctx.apply(ctx.plan_update(safe).plan_hash)
          print(res.summary_json())  # 仅向 Agent 返回几十字节摘要
      ```
+
 3. **沙箱化 Code Mode 与容器化隔离（WASM / WASI & Docker）**：
-   * 在云端或不可信代码执行沙箱中，Agent 可通过 WASI Preview 2 加载 `gdpm.wasm`（或直接拉起 `ghcr.io/<org>/gdpm:slim` 非 root 只读容器执行 `gdpm mcp --read-only`）运行 Code Mode 与只读审计逻辑：宿主仅授予目标项目目录的受控挂载句柄，**认证凭据（`GITHUB_TOKEN`/`.gdpmrc`）由宿主代理层按白名单域名注入**，沙箱内脚本完全无法读取宿主凭据或越出项目目录。
+   - 在云端或不可信代码执行沙箱中，Agent 可通过 WASI Preview 2 加载 `gdpm.wasm`（或直接拉起 `ghcr.io/<org>/gdpm:slim` 非 root 只读容器执行 `gdpm mcp --read-only`）运行 Code Mode 与只读审计逻辑：宿主仅授予目标项目目录的受控挂载句柄，**认证凭据（`GITHUB_TOKEN`/`.gdpmrc`）由宿主代理层按白名单域名注入**，沙箱内脚本完全无法读取宿主凭据或越出项目目录。
 
 ---
 
@@ -165,3 +203,25 @@ skills/gdpm/
 | **凭据泄露进 LLM 上下文** | `libgdpm_core` 在所有 `--json`、MCP 响应、错误栈与日志出口统一强制脱敏 `Authorization`、`Cookie`、Token 查询参数与 `.gdpmrc` 路径内容 |
 | **Agent 静默执行不可信远程 `gdx`** | 非 TTY / MCP 模式下未缓存远程 `gdx` 与 `requires_editor: true` 默认拦截（退出码 `5`），仅允许命中本地已锁定工具或显式人工批准 |
 | **Agent 破坏性删除本地魔改或误删源码** | 强制遵循 `ejected.json` 保护与 `DirAccess.is_link()` 防删库守卫（#185）；`gdpm_store_prune` 与 `remove` 在 MCP 标注 `destructiveHint: true` |
+
+---
+
+## 7. 多 Harness 仓库级 Agent 环境工程（6 大平台统一接入）
+
+仓库为 6 类 AI Agent 与开发容器提供开箱即用、零重复逻辑、默认最小权限（`--read-only`）的共享配置，并由 `scripts/` 下 4 个零依赖脚本统一驱动与校验：
+
+| Harness | 仓库配置入口 | 关键能力 |
+| --- | --- | --- |
+| **Antigravity (`agy`)** | `.agents/skills.json`, `.agents/plugins.json`, `.agents/hooks.json`, `.agents/rules/`, `.agents/plugins/gdpm-dev/` | 自动发现 `skills/gdpm/`、插件化 MCP 与 `PreToolUse` 安全守卫钩子 |
+| **Claude Code (`claude`)** | `CLAUDE.md`, `.mcp.json`, `.claude/settings.json`, `.claude/rules/`, `.claude/agents/`, `.claude/commands/` | 路径作用域规则、最小权限白/黑名单、专用只读审查 Subagents 与快捷命令 |
+| **OpenAI Codex (`codex`)** | `.codex/config.toml` | `workspace-write` 沙箱（禁网）、`on-request` 审批、`audit`/`ci` Profiles |
+| **Gemini CLI (`gemini`)** | `GEMINI.md`, `.gemini/settings.json`, `.gemini/commands/*.toml` | 统一指令入口、非信任默认 MCP 与自定义 TOML 命令 |
+| **Oh My Pi (`omp`)** | `.omp/config.yml`, `.omp/mcp.json`, `.omp/rules/`, `.omp/agents/` | Worktree 任务隔离、常驻护栏规则与角色化 Subagents |
+| **Dev Container** | `.devcontainer/devcontainer.json` | 非 root `vscode` 用户、预装 Ninja/libcurl/zlib、自动安装 Git 钩子与静态门禁 |
+
+共享支撑脚本：
+
+- `scripts/gdpm_mcp_launcher.py`：跨 6 大平台统一的 stdio MCP 启动器（默认 `--read-only`，自动定位 `build/gdpm` 或 `GDPM_BIN`）。
+- `scripts/agent_guard_hook.py`：统一 `PreToolUse` 安全守卫（支持 `--harness agy|claude`，拦截强推、直推 `main`、`reset --hard`、裸 `rm -rf addons/` 与命令行明文凭据）。
+- `scripts/doctor_agents.py`：环境就绪体检工具（`--portable --json` 脱敏输出工具链、二进制、Git 钩子与 6 套配置状态）。
+- `scripts/check_agent_environment.py`：零依赖静态契约审计器（已接入 `scripts/verify_local.py`、`ci.yml` 与 `T71–T75`）。

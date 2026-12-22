@@ -8,14 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+
 - Versioned Git engineering setup: `.editorconfig`, `.gitattributes` (diff drivers, generated/binary/export-ignore rules), `.gitignore` hardening, `.gitmessage`, `.git-blame-ignore-revs`, `.githooks/{pre-commit,commit-msg,pre-push}`, and `scripts/install_git_hooks.py`.
 - GitHub governance & community files: `LICENSE` (MIT), `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, structured YAML Issue Forms, `.github/dependabot.yml`, `.github/labeler.yml`, `.github/release.yml`, and `.github/repo-settings.json`.
 - Hardened Node-24 SHA-pinned GitHub Actions workflows: `ci.yml` (static audit, Ubuntu/macOS matrix, Docker smoke tests), `pr-governance.yml` (Conventional Commits title check, path/size labeling), `security.yml` (workflow supply-chain audit, CodeQL C++/Python, Dependency Review), and `release.yml` (cross-platform artifacts, GHCR OCI image, build provenance attestations, SHA256 checksums).
 - `scripts/check_github_hygiene.py`, `scripts/sync_github_settings.py`, and automated Git/GitHub engineering test suite (`T61–T65`).
+- Markdown Documentation Engineering upgrade: `.markdownlint-cli2.jsonc`, Documentation Hub (`docs/README.md`), ADRs (`docs/adr/0000–0003`), auto-generated SSOT matrix (`docs/reference-matrix.md`), `llms.txt`, `scripts/generate_docs.py`, `scripts/check_docs_engineering.py`, live schema validation for all 7/7 JSON Schemas across docs, and test suite `T66–T70`.
+- Multi-Agent Environment Engineering upgrade: unified harness configs for Antigravity (`.agents/`), Claude Code (`.claude/` + `.mcp.json`), OpenAI Codex (`.codex/config.toml`), Gemini CLI (`.gemini/` + `GEMINI.md`), Oh My Pi (`.omp/`), and Dev Container (`.devcontainer/devcontainer.json`), shared `scripts/gdpm_mcp_launcher.py`, `scripts/agent_guard_hook.py`, `scripts/doctor_agents.py`, `scripts/check_agent_environment.py`, and test suite `T71–T75`.
 
 ## [0.1.0] - 2026-12-22
 
 ### Added
+
 - **PR #4 (Completeness Upgrade, `T51–T60`)**: Verbatim-embedded 7 JSON Schemas with offline RFC 6901 validators, multi-file `validate`, object-form `overrides`, selective `update`, multi-source `add`, `remove` lockfile/state sync, `init --template`/`--write-git-config`, `pack --dry-run`/`executable_paths`/`plugin.cfg` check, `store verify --quarantine/--repair`, `dlx_cache` pruning, `export-prepare --check-only --platform`, live progress callbacks, Windows portability guards, expanded WASM/GDExtension/`libgodot` bridges, full Pure GDScript CLI + 4-tab `GdpmPanel` UI + 23/23 GDScript remediations, and 5-language SDK helper parity.
 - **PR #3 (Three-Phase Roadmap Full-Stack Landing, `T43–T50`)**: RFC-03 HTTP retry/ETag cache, Linux `FICLONE`, Asset Store Beta static bridge, 3-tier `gdx` with live Godot execution, Pure GDScript Godot 4.7.2 headless support, Rust/Go/C# SDK parity, `libgodot` symbol probing, WASM compilation target, and CI Node 24 migration.
 - **PR #2 (Agent Engineering Upgrade, `T35–T42`)**: Canonical 23 `ERR_*` codes & remediations in `agent_support.hpp`, secret redaction, dotted `--fields` projection, non-interactive detection, full MCP server protocol (10 tools / 5 read-only, 5 resources, 4 prompts, single-use TOCTOU `plan_hash`), Code Mode SDK parity, `AGENTS.md`/`CLAUDE.md`, and `skills/gdpm/`.

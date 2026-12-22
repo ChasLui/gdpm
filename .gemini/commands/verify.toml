@@ -1,0 +1,9 @@
+description = "Run the full gdpm verification gate and summarize T1-T75 and T20 benchmark results."
+
+prompt = """
+Run `python3 scripts/verify_local.py` in the repository root and report:
+1. Static audit result (schemas, C ABI, ERR_* parity, docs SSOT, Git/GitHub hygiene, multi-agent environment).
+2. Release T1-T75 and ASan/UBSan T1-T75 test outcomes.
+3. T20 performance budgets (BM-01 <= 50 ms, BM-02 <= 80 ms).
+Additional context: {{args}}
+"""

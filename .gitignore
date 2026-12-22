@@ -36,3 +36,11 @@ bindings/csharp/obj/
 bindings/rust/target/
 bindings/rust/Cargo.lock
 .DS_Store
+
+# Local agent configuration overrides
+.claude/settings.local.json
+.gemini/settings.local.json
+.codex/*.local.toml
+.omp/*.local.yml
+.agents/*.local.json
+CLAUDE.local.md

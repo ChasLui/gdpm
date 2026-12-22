@@ -6,16 +6,24 @@
 
 > [!NOTE]
 > **当前状态：一核十一端核心实现已落地并通过自动化测试验证（Implemented & Verified）**
-> 本仓库包含完整设计文档（`docs/`）、7 份 Draft 2020-12 JSON Schema（`schemas/v1/`）、零依赖 C++20 核心与原生二进制（`core_cpp/`：`libgdpm_core` + `gdpm` + `gdx`）、纯 GDScript 兜底插件（`addons/gdpm/`）、五语言绑定（`bindings/`：Python / Node.js / C# .NET / Rust / Go）、Docker OCI 定义（`docker/`）、AI Agent Skill（`skills/gdpm/`）及全量端到端测试套件（`tests/`，`T1–T65`）。
+> 本仓库包含完整设计文档（`docs/`）、文档中心与 ADR（`docs/README.md`、`docs/adr/`）、SSOT 自动生成参考矩阵（`docs/reference-matrix.md`）、`llms.txt`、7 份 Draft 2020-12 JSON Schema（`schemas/v1/`）、零依赖 C++20 核心与原生二进制（`core_cpp/`：`libgdpm_core` + `gdpm` + `gdx`）、纯 GDScript 兜底插件（`addons/gdpm/`）、五语言绑定（`bindings/`：Python / Node.js / C# .NET / Rust / Go）、Docker OCI 定义（`docker/`）、AI Agent Skill（`skills/gdpm/`）、6 大 Agent Harness 环境配置（`.agents/`、`.claude/`、`.codex/`、`.gemini/`、`.omp/`、`.devcontainer/`）及全量端到端测试套件（`tests/`，`T1–T75`）。
 >
 > **一键初始化本地 Git 钩子与工程配置**：
+>
 > ```bash
 > python3 scripts/install_git_hooks.py
 > ```
 >
-> **快速构建与全量验证（静态与 Git/GitHub 门禁 + Release 65 组测试 + ASan/UBSan 内存安全实测）**：
+> **快速构建与全量验证（静态/文档/Agent/Git-GitHub 门禁 + Release 75 组测试 + ASan/UBSan 内存安全实测）**：
+>
 > ```bash
 > python3 scripts/verify_local.py
+> ```
+>
+> **检查多 Agent 开发环境就绪度（支持 `--portable --json`）**：
+>
+> ```bash
+> python3 scripts/doctor_agents.py --portable --json
 > ```
 
 `gdpm`（Godot Package Manager）与配套工具 `gdx`（Godot Execute，别名 `gdpm exec` / `gdpm dlx`）是一套面向 **Godot 4.7.2** 的类 npm / pnpm / npx 原生包管理与一次性工具执行方案。它采用**多入口纯引擎内核架构（一核十一端）**：以零运行时依赖的同源 C++20 内核（`libgdpm_core` + 稳定 C ABI `gdpm_c_api.h`）与 100% 协议对等的纯 GDScript 兜底内核为底座，统一支持 **无运行时 C++ 二进制、Rust、Node.js、Python、Golang、C# 版 `Godot_mono`、Godot (C++) GDExtension、`libgodot` 嵌入式引擎库、WebAssembly（WASM/WASI）、Docker OCI 容器与纯 GDScript** 十一类入口与生态，在不强制引入外部重型运行时的前提下解决全形态 Godot 依赖管理、跨项目磁盘去重、DCC/云原生 CI 自动化集成与可复现构建难题。
@@ -70,9 +78,11 @@
 
 ---
 
-## 快速预览（规划中的使用方式）
+## 快速上手与典型用法
 
 ### 1. 项目清单 `godot.json` 示例
+
+<!-- gdpm:schema=godot -->
 
 ```json
 {
@@ -147,10 +157,12 @@ godot --headless --path /path/to/project --script /path/to/cache/bin/migrator_cl
 
 ## 文档索引
 
-本仓库的设计文档按职责划分为 12 份核心规范，覆盖从多入口内核架构、JSON Schema 契约、百倍性能优化、十一端接口契约、AI Agent 集成到安全与测试验证的全部设计细节：
+本仓库的文档体系由 [文档中心（`docs/README.md`）](./docs/README.md) 统一导航，包含 12 份核心规范、机器生成的 [SSOT 参考矩阵](./docs/reference-matrix.md)、架构决策记录（`docs/adr/`）以及面向 LLM 的 [`llms.txt`](./llms.txt)（由 `scripts/generate_docs.py` 生成并经 `scripts/check_docs_engineering.py` 校验）：
 
 | 文档 | 核心内容 |
 | --- | --- |
+| [文档中心（`docs/README.md`）](./docs/README.md) | 按角色划分的阅读路径、文档工程流水线图、实时不变式摘要与 ADR 索引 |
+| [SSOT 自动生成参考矩阵](./docs/reference-matrix.md) | 由源码与 Schema 自动生成的 7 Schema / 7 C ABI / 23 错误码 / 10+5+4 MCP / CLI / 测试套件对照表 |
 | [系统架构与引擎协同](./docs/architecture.md) | 多入口纯引擎内核架构（一核十一端：C++ 无运行时二进制 / Rust / Node.js / Python / Golang / `Godot_mono` C# / Godot C++ GDExtension / `libgodot` / WASM / Docker / 纯 GDScript）、目录布局、四步流水线与 Godot 4.7.2 不变式 |
 | [清单规范与依赖解析](./docs/manifests-and-resolution.md) | `godot.json`（含 `$schema`/`engine_flavor`/`runtime`/`dev_dependencies`/`exclude`）与 `godot-lock.json`（v1）规范、C#/GDExtension/WASM/UID 协同、单版本扁平化 SemVer 与来源冲突求解 |
 | [JSON Schema 规范与校验契约](./docs/json-schema.md) | 7 份权威 JSON Schema（Draft 2020-12）、`$schema` 与 `manifest_hash` 隔离规则、C++20/GDScript 离线双端校验、RFC 6901 诊断以及 `gdpm validate` / `gdpm schema` 集成 |

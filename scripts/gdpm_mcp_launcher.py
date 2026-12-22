@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def find_gdpm_binary(repo_root: Path = REPO_ROOT) -> Path | None:
+    binary_name = "gdpm.exe" if os.name == "nt" else "gdpm"
+    env_bin = os.environ.get("GDPM_BIN", "").strip()
+    if env_bin:
+        candidate = Path(env_bin).expanduser().resolve()
+        if candidate.is_file():
+            return candidate
+    env_build_dir = os.environ.get("GDPM_BUILD_DIR", "").strip()
+    if env_build_dir:
+        candidate = Path(env_build_dir).expanduser().resolve() / binary_name
+        if candidate.is_file():
+            return candidate
+    default_candidate = repo_root.resolve() / "build" / binary_name
+    if default_candidate.is_file():
+        return default_candidate
+    which_hit = shutil.which("gdpm")
+    if which_hit:
+        return Path(which_hit).resolve()
+    return None
+
+
+def resolve_read_only(read_only_flag: bool, read_write_flag: bool) -> bool:
+    if read_write_flag:
+        return False
+    if read_only_flag:
+        return True
+    env_mode = os.environ.get("GDPM_MCP_MODE", "").strip().lower()
+    if env_mode in ("readwrite", "rw", "write"):
+        return False
+    return True
+
+
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Portable stdio MCP launcher for gdpm.")
+    parser.add_argument("--project", default=".", help="Godot project root directory.")
+    parser.add_argument("--read-only", action="store_true", help="Expose only read-only MCP tools (default).")
+    parser.add_argument("--read-write", action="store_true", help="Expose full MCP toolset including write tools.")
+    parser.add_argument("--check", action="store_true", help="Check binary availability and emit JSON status.")
+    return parser.parse_args()
+
+
+def main() -> int:
+    arguments = parse_arguments()
+    project_path = Path(arguments.project).expanduser().resolve()
+    read_only = resolve_read_only(arguments.read_only, arguments.read_write)
+    mode_label = "read-only" if read_only else "read-write"
+    binary_path = find_gdpm_binary(REPO_ROOT)
+
+    if binary_path is None:
+        message = (
+            "gdpm binary not found. Build it via 'python3 scripts/verify_local.py' "
+            "or 'cmake --build build', or set GDPM_BIN."
+        )
+        if arguments.check:
+            print(json.dumps({"ok": False, "binary": None, "mode": mode_label, "project": str(project_path), "error": message}))
+        else:
+            print(f"[gdpm-mcp-launcher] ERROR: {message}", file=sys.stderr)
+        return 1
+
+    if arguments.check:
+        version_proc = subprocess.run([str(binary_path), "--version"], capture_output=True, text=True)
+        payload = {
+            "ok": version_proc.returncode == 0,
+            "binary": str(binary_path),
+            "version": version_proc.stdout.strip() or version_proc.stderr.strip(),
+            "mode": mode_label,
+            "project": str(project_path),
+        }
+        print(json.dumps(payload))
+        return 0 if version_proc.returncode == 0 else 1
+
+    command = [str(binary_path), "mcp", "--project", str(project_path)]
+    if read_only:
+        command.append("--read-only")
+
+    if os.name == "nt":
+        proc = subprocess.run(command)
+        return proc.returncode
+    os.execv(str(binary_path), command)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

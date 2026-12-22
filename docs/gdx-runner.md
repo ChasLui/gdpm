@@ -2,12 +2,9 @@
 
 > 本文档定义对标 npm `npx` / pnpm `dlx` 的 Godot 4.7.2 零污染临时命令运行器 **`gdx`**（别名 `gdpm exec` / `gdpm dlx`），涵盖三层解析链、三种隔离运行模式、工具包编写契约、参数透传、编辑器管道通信与安全确认流程。
 >
-> **文档导航**：[总览](../README.md) · [总体架构](./architecture.md) · [清单与依赖解析](./manifests-and-resolution.md) · [存储与链接引擎](./storage-and-linking.md) · [多注册表适配器](./registries.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [高性能架构](./performance.md) · [核心模块契约](./module-contracts.md) · [AI Agent 规范](./agent-integration.md) · [安全边界与路线图](./security-and-roadmap.md)
-
-> [!NOTE]
-> **规范基准与工程补全说明**
-> - **基准规范（Baseline）**：源自 `gdpm & gdx` 核心技术方案的既定设计（三层解析链、三种零污染模式、Godot 4.7.2 特定 Issue 规避策略与安全确认要求）。
-> - **工程补全规范（`[已确认规范]`）**：对 `exec` 与 `dlx` 语义细化、工具包标准退出码、缓存 TTL 淘汰以及编辑器取消/超时机制的评审定稿规范。
+> **文档导航**：[总览](../README.md) · [文档中心](./README.md) · [总体架构](./architecture.md) · [清单与依赖解析](./manifests-and-resolution.md) · [存储与链接引擎](./storage-and-linking.md) · [多注册表适配器](./registries.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [高性能架构](./performance.md) · [核心模块契约](./module-contracts.md) · [AI Agent 规范](./agent-integration.md) · [安全边界与路线图](./security-and-roadmap.md)
+>
+> **规范基准与工程补全说明**：**基准规范（Baseline）**源自核心技术方案的既定设计（三层解析链、三种零污染模式、Godot 4.7.2 Issue 规避与安全确认）；**工程补全规范（`[已确认规范]`）**覆盖 `exec`/`dlx` 语义细化、标准退出码、缓存 TTL 淘汰以及编辑器取消/超时机制。
 
 ---
 
@@ -31,6 +28,7 @@
 | `gdpm dlx <tool>[@ver] [opts] -- <tool-args>` | **临时拉取执行**（跳过本地依赖声明，直接走全局临时缓存或远程按需拉取运行，对标 `pnpm dlx`） | 基准别名；适合脚手架初始化（尚无 `godot.json`）或临时指定新版本试跑 |
 
 > 底层无头调用等效形式（无需安装 Shell Shim 即可在任意环境或 CI 运行）：
+>
 > ```bash
 > godot --headless --script res://addons/gdpm/cli.gd -- exec <tool> -- <tool-args>
 > godot --headless --script res://addons/gdpm/cli.gd -- dlx <tool>@<ver> -- <tool-args>
@@ -130,6 +128,7 @@ Godot 引擎没有类似 Node.js 的多路径 `NODE_PATH` 模块沙箱：若把�
 Godot 4.7.2 的 `--script`（`-s`）参数原生允许加载位于宿主项目 `res://` 之外的绝对路径脚本（在类 Unix 环境下同样支持 `#!/usr/bin/env -S godot -s` Shebang 方式）。但社区反馈表明，在无头模式运行项目外脚本时，若入口脚本**静态引用**了同工具包内尚未注册进宿主项目 `.godot/global_script_class_cache.cfg` 的 `class_name`，或依赖隐式相对路径解析，极易触发类加载失败（**Godot Issue #80319**）。
 
 因此，模式一强制要求：
+
 1. 工具入口脚本**必须继承 `SceneTree`**（不得继承 `MainLoop`，因为 `MainLoop` 缺乏标准退出码控制接口）。
 2. 同包内的辅助模块严禁依赖全局 `class_name` 自动发现，而是在 `_init()` 或 `_initialize()` 中通过入口脚本自身绝对目录动态 `load()`：
    - 基准路径计算：`var tool_root := (get_script() as Script).resource_path.get_base_dir()`
@@ -140,6 +139,7 @@ Godot 4.7.2 的 `--script`（`-s`）参数原生允许加载位于宿主项目 `
 ### 3.2 模式二深度约束：安全挂载与目录枚举限制（Issue #96298）
 
 当临时工具携带预构建 `.pck` 或 `.zip` 资源包时，引导入口脚本须在 `_init()` 最早期执行：
+
 - `ProjectSettings.load_resource_pack(pack_abs_path, false)`
 - 第二参数 `replace_files` 固定为 `false`，保证工具资源永远无法覆盖宿主工程中的同名 `res://` 文件；同时建议工具内部资源统一置于带命名空间前缀的虚拟路径（如 `res://__gdx_tools/<pkg>/...`）。
 - 由于 **Godot Issue #96298** 存在动态挂载资源包后的虚拟目录枚举限制，工具若需扫描宿主项目中的源场景或脚本文件，应通过 `ProjectSettings.globalize_path("res://")` 获取宿主物理根目录，使用 `DirAccess.open(abs_host_root)` 与 `FileAccess` 操作物理文件，避免混合枚举虚拟挂载路径。
@@ -147,6 +147,7 @@ Godot 4.7.2 的 `--script`（`-s`）参数原生允许加载位于宿主项目 `
 ### 3.3 模式三深度约束：短生命周期与内存泄漏缓解（Issue #123343）
 
 **Godot Issue #123343** 记录了同时传入 `--headless --editor --script` 组合标志时，引擎在退出阶段存在内存泄漏的问题。因此：
+
 - `gdx` **绝不**默认开启 `--editor` 标志；仅当 `godot.json` 显式包含 `"requires_editor": true` 时才启用模式三。
 - 禁止使用模式三承载常驻守护进程（Daemon）或文件监听（Watch）循环；工具必须在单次批处理完成后立即释放编辑器引用并调用 `quit(code)`，将影响收敛为短生命周期单次进程。
 
@@ -157,6 +158,8 @@ Godot 4.7.2 的 `--script`（`-s`）参数原生允许加载位于宿主项目 `
 ### 4.1 工具包 `godot.json` 清单规范
 
 面向 `gdx` 分发的独立 CLI 工具包或附带命令的插件，在其根目录 `godot.json` 中声明以下字段：
+
+<!-- gdpm:schema=godot -->
 
 ```json
 {
@@ -226,16 +229,20 @@ Godot 引擎自身会解析命令行中的内置保留标志（例如 `--headles
 
 1. **宿主调用侧与薄壳语法约定**：
    - 在 `gdx` 薄壳命令中，**位于 `<tool>[@ver]` 之前的标志归 `gdx` 自身解析**（如 `--yes`、`--no-cache`），**位于 `<tool>[@ver]` 之后的参数默认全部透传给目标工具**，薄壳与内核在构造底层 Godot 命令时自动补齐 `--` 分隔符（同时也兼容显式写 `--`）：
+
      ```bash
      # 薄壳标准写法（推荐）
      gdx --yes scene-migrator@1.3.0 --dry-run
      # 显式 -- 写法（等效兼容）
      gdx --yes scene-migrator@1.3.0 -- --dry-run
      ```
+
    - `gdx` 生成的底层无头调用命令：
+
      ```bash
      godot --headless --path /path/to/project --script /path/to/cache/bin/migrator_cli.gd -- --dry-run
      ```
+
 2. **工具消费侧**：工具入口脚本**一律调用 `OS.get_cmdline_user_args()`** 获取 `--` 之后的完整参数数组，确保包括 `--verbose`、`--path` 在内的任意标志无损透传。
 
 ### 5.2 EditorPlugin 集成与非阻塞实时管道通信

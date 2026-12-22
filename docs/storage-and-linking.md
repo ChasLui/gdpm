@@ -2,13 +2,9 @@
 
 > 本文档定义 `gdpm` 在 Godot 4.7.2 下的文件级内容寻址存储（CAS）、按磁盘卷自动分库、多平台混合链接物化引擎、四大强制安全守卫以及存储运维与垃圾回收（GC）设计。
 >
-> **文档导航**：[总览](../README.md) · [总体架构](./architecture.md) · [清单与依赖解析](./manifests-and-resolution.md) · [JSON Schema 规范](./json-schema.md) · [多注册表适配器](./registries.md) · [临时工具执行器 `gdx`](./gdx-runner.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [高性能架构](./performance.md) · [核心模块契约](./module-contracts.md) · [安全边界与路线图](./security-and-roadmap.md)
-
-> [!NOTE]
-> **规范基准与工程补全说明**
-> 本文档严格区分两类内容：
-> - **基准规范（Baseline）**：源自 `gdpm & gdx` 核心技术方案的既定架构约束与接口契约。
-> - **工程细化规范（`[已确认 / RFC-04]`）**：针对 CAS 目录分片格式、跨进程锁、跨卷能力探测协议、C++ Syscall 与批处理物化、以及 Reflink 场景下 `store prune` 可达性 GC 算法的评审定稿规范。
+> **文档导航**：[总览](../README.md) · [文档中心](./README.md) · [总体架构](./architecture.md) · [清单与依赖解析](./manifests-and-resolution.md) · [JSON Schema 规范](./json-schema.md) · [多注册表适配器](./registries.md) · [临时工具执行器 `gdx`](./gdx-runner.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [高性能架构](./performance.md) · [核心模块契约](./module-contracts.md) · [安全边界与路线图](./security-and-roadmap.md)
+>
+> **规范基准与工程补全说明**：本文档区分 **基准规范（Baseline）**（源自核心技术方案的既定架构约束）与 **工程细化规范（`[已确认 / RFC-04]`）**（针对 CAS 分片、跨进程锁、能力探测、Syscall/批处理与 GC 算法的定稿规范）。
 
 ---
 
@@ -51,6 +47,7 @@
 ```
 
 > **原子入库、多核并行与跨进程并发协议（`[已确认 / RFC-04]`）**：
+>
 > 1. **CAS 全命中零下载 + 并行入库**：若锁文件中全量 `files.*.sha256` 均已命中同卷 `files/` 且大小一致，直接跳过下载与解压；新入库对象由 C++ 原生线程池（硬件 SHA-256 + `libdeflate` + 预分配）或 GDScript `WorkerThreadPool` 并行计算 SHA-256 写入 `tmp/` 并原子 `rename` 入 `files/`，收尾阶段**单次批量设置只读权限**（零逐文件 `chmod`/`attrib` 进程派生）。
 > 2. **按项目分片写与二进制零拷贝加速**：常规安装仅原子覆写 `<store>/projects/<proj_hash>.json`（`.tmp` → `rename`），无需反序列化或重写全局大索引；高频读取的只读对象元数据同步维护二进制镜像——纯 GDScript 侧使用 `index.bin`（`store_var(..., false)`，**强制 `allow_objects = false`**），C++ 核心侧使用不可变 `index.mmap`（仅允许写临时文件后原子 `rename` 替换，**绝不原地截断已映射 inode 防 `SIGBUS`**），加载 `< 0.1 ms`，版本或校验失配时自动从权威 JSON 重建。
 > 3. **跨进程锁、崩溃残留清理与后台延迟清理**：`store prune` 与全局索引重建须先获取 `<store>/.lock` 排他锁（支持陈旧锁超时/死亡 PID 回收），并同步清理 `<store>/tmp/` 下超过 10 分钟活跃保护窗口的崩溃残留临时文件；Staging 原子切换完成后，编辑器内对 `.godot_pm/backup/` 的递归清理可交由后台线程异步执行（严格遵守 `is_link()` 守卫），CLI 退出前必须回收清理线程。
@@ -211,9 +208,11 @@ flowchart LR
 - **硬链接只读落盘与 Windows 卸载特殊处理**：在 POSIX 上由于权限归属 inode，将 CAS 实体置为只读即可自动让所有硬链接只读，且 POSIX 删除文件仅依赖父目录写权限，无需改动只读位；在 Windows NTFS 上硬链接共享文件属性，同样继承 `+R`，但 **`DirAccess.remove_absolute()` 无法直接删除只读文件**。因此 Windows 卸载/覆盖只读硬链接时，必须先清除只读位 → 删除项目侧硬链接 → **立即对 CAS 侧对应实体补回 `+R`**，防止共享同一 NTFS inode 的其他项目意外失去只读保护。
 - **合法本地魔改入口 `gdpm eject <pkg>`**：
   - 当开发者确需对某个第三方受管包进行本地源码调试或打临时补丁时，执行：
+
     ```bash
     godot --headless --script res://addons/gdpm/cli.gd -- eject <pkg>
     ```
+
   - **执行流程（`[已确认 / RFC-04]`）**：
     1. 将 `res://addons/<pkg>/` 完整物理复制至临时目录并移除只读属性（若包本身为 `virtual_link` 或目录联接，先读取实体内容再复制）。
     2. 遵循 4.1 节的 `DirAccess.is_link()` 守卫安全移除原链接/硬链接目录。
@@ -266,6 +265,8 @@ godot --headless --script res://addons/gdpm/cli.gd -- export-prepare
 
 - **全局对象索引 `<store>/index.json`**（辅以 `index.bin` / `index.mmap` 二进制加速镜像）：
 
+<!-- gdpm:schema=none -->
+
 ```json
 {
   "schema_version": 1,
@@ -282,15 +283,22 @@ godot --headless --script res://addons/gdpm/cli.gd -- export-prepare
 
 - **单项目分片引用登记表 `<store>/projects/<proj_root_sha256>.json`**（常规安装仅原子覆写此小文件）：
 
+<!-- gdpm:schema=cas-project-refs -->
+
 ```json
 {
   "schema_version": 1,
   "project_root": "/Users/dev/games/my-godot-game",
   "lockfile": "/Users/dev/games/my-godot-game/godot-lock.json",
-  "lockfile_sha256": "<sha256_hex>",
+  "lockfile_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "last_seen_at": "2026-10-15T12:30:00Z",
-  "referenced_hashes": ["<sha256_hex_1>", "<sha256_hex_2>"],
-  "referenced_trees": ["<tree_sha256_1>"]
+  "referenced_hashes": [
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  ],
+  "referenced_trees": [
+    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  ]
 }
 ```
 

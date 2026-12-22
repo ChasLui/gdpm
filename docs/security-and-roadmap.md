@@ -1,6 +1,6 @@
 # 安全边界、威胁模型与分阶段实施路线
 
-> 本文档属于 **`gdpm` & `gdx`（Godot 4.7.2 包管理方案）** 架构设计文档集。返回总览：[README.md](../README.md)。
+> 本文档属于 **`gdpm` & `gdx`（Godot 4.7.2 包管理方案）** 架构设计文档集。返回总览：[README.md](../README.md) · [文档中心](./README.md)。
 > 相关文档：[总体架构](./architecture.md) · [清单与依赖解析](./manifests-and-resolution.md) · [JSON Schema 规范](./json-schema.md) · [CAS 存储与链接引擎](./storage-and-linking.md) · [多注册表适配器](./registries.md) · [临时工具运行器 `gdx`](./gdx-runner.md) · [CLI 规范与 CI/CD](./cli-and-ci.md) · [高性能架构](./performance.md) · [核心模块接口契约](./module-contracts.md) · [AI Agent 规范](./agent-integration.md) · [测试与验收矩阵](./testing-and-verification.md)
 >
 > **规范约定说明**：安全边界与三阶段主线规划属于 **`[基线规范]`**；文末的 RFC 决策登记表已汇总并定稿 8 项工程空白、多入口与 AI Agent 集成决策（RFC-01 ~ RFC-08），全部标记为 **`[已确认]`**，可作为编码实现的正式契约。
@@ -27,52 +27,52 @@
 ### 2.1 边界 1：默认不自动启用与安装前文件树审阅
 
 1. **强制默认 `auto_enable: false`**：
-   * 在 `godot.json` 的依赖项配置中，`auto_enable` 默认值必须为 `false`。
-   * 新增或升级任何第三方包后，内核仅负责安全物化文件与触发 `EditorFileSystem.scan()`，**绝不自动将其写入 `project.godot` 的 `[editor_plugins]` 启用列表**。
-   * 仅当开发者明确在清单中将可信内部包设为 `"auto_enable": true` 或在安装后主动手动启用时，才允许激活插件脚本。
+   - 在 `godot.json` 的依赖项配置中，`auto_enable` 默认值必须为 `false`。
+   - 新增或升级任何第三方包后，内核仅负责安全物化文件与触发 `EditorFileSystem.scan()`，**绝不自动将其写入 `project.godot` 的 `[editor_plugins]` 启用列表**。
+   - 仅当开发者明确在清单中将可信内部包设为 `"auto_enable": true` 或在安装后主动手动启用时，才允许激活插件脚本。
 2. **安装前文件树审阅与静态风险提示**：
-   * 在编辑器端（详见 [CLI 与编辑器 UX §5.2](./cli-and-ci.md#52-安装前文件树审阅对话框pre-install-file-tree-review-dialog)），参考 Godot 4.7 Asset Store 的交互设计，安装或升级前强制展示即将写入/覆盖的文件树并支持取消勾选条目。
-   * 审阅视图须自动高亮包含 `@tool`、`EditorPlugin`、`plugin.cfg` 与 `.gdextension` 的文件，确保开发者在代码获得编辑器执行权限之前具备完整的审阅知情权。
-   * 在终端交互模式下，`gdpm add` / `gdpm update` 同样打印变更摘要与风险文件清单；在 CI 无头模式下，安全审查前置到提交 `godot-lock.json` 的 Code Review 环节，`ci-install` 严格按锁文件校验执行。
+   - 在编辑器端（详见 [CLI 与编辑器 UX §5.2](./cli-and-ci.md#52-安装前文件树审阅对话框pre-install-file-tree-review-dialog)），参考 Godot 4.7 Asset Store 的交互设计，安装或升级前强制展示即将写入/覆盖的文件树并支持取消勾选条目。
+   - 审阅视图须自动高亮包含 `@tool`、`EditorPlugin`、`plugin.cfg` 与 `.gdextension` 的文件，确保开发者在代码获得编辑器执行权限之前具备完整的审阅知情权。
+   - 在终端交互模式下，`gdpm add` / `gdpm update` 同样打印变更摘要与风险文件清单；在 CI 无头模式下，安全审查前置到提交 `godot-lock.json` 的 Code Review 环节，`ci-install` 严格按锁文件校验执行。
 
 ### 2.2 边界 2：远程 `gdx` 交互式确认与 `requires_editor` 高危警示
 
 1. **未缓存远程包强制交互确认**：
-   * 当开发者执行 `gdx <pkg>[@ver]`（或 `gdpm exec` / `gdpm dlx`）且本地项目与全局临时缓存均未命中、需要从远端注册表拉取执行时，必须暂停并弹出确认提示（对标 `npx` 的 `Ok to proceed? (y)` 机制）。
-   * 仅当用户显式传入 `--yes` / `-y` 标志（专供受控 CI/CD 流水线使用）时，才允许跳过交互确认。
+   - 当开发者执行 `gdx <pkg>[@ver]`（或 `gdpm exec` / `gdpm dlx`）且本地项目与全局临时缓存均未命中、需要从远端注册表拉取执行时，必须暂停并弹出确认提示（对标 `npx` 的 `Ok to proceed? (y)` 机制）。
+   - 仅当用户显式传入 `--yes` / `-y` 标志（专供受控 CI/CD 流水线使用）时，才允许跳过交互确认。
 2. **`requires_editor` 权限显式暴露**：
-   * 确认信息必须清晰展示：包名与精确版本、来源仓库或索引 URL、归档 SHA-256 校验结果、目标入口脚本路径以及 `"requires_editor"` 布尔状态。
-   * 若工具清单声明 `"requires_editor": true`，CLI 与编辑器弹窗均须以高危警告样式标出——该工具将以短生命周期 `--headless --editor` 模式启动并拥有完整的 `EditorInterface` 能力，提示开发者仅在完全信任来源时放行。
+   - 确认信息必须清晰展示：包名与精确版本、来源仓库或索引 URL、归档 SHA-256 校验结果、目标入口脚本路径以及 `"requires_editor"` 布尔状态。
+   - 若工具清单声明 `"requires_editor": true`，CLI 与编辑器弹窗均须以高危警告样式标出——该工具将以短生命周期 `--headless --editor` 模式启动并拥有完整的 `EditorInterface` 能力，提示开发者仅在完全信任来源时放行。
 
 ### 2.3 边界 3：供应链完整性、路径防穿越、CAS 信任域隔离与 `is_link()` 删除守卫
 
 1. **双层 SHA-256 加密哈希校验（防 Tag 篡改、归档漂移与缓存投毒）**：
-   * **归档级 SHA-256**：下载任何 ZIP 归档后，在解压之前必须比对 `godot-lock.json` 中记录的 `archive_sha256`；对 Release Asset 等不可变归档，不匹配立即删除暂存文件并以退出码 `5` 中止；对 GitHub Tag Archive，若归档哈希因上游重压缩漂移，须结合 `commit_sha` 与全量文件级 SHA-256 校验区分“重压缩漂移（WARN）”与“内容篡改（退出码 `5`）”。
-   * **文件级 SHA-256（CAS 完整性）**：直接复用 Godot 4.7.2 原生 C++ `HashingContext.HASH_SHA256`（mbedTLS），所有写入和读取自全局/分卷内容寻址存储（CAS）的文件均以其内容 SHA-256 哈希索引；`ci-install` 与 `store verify` 对关键路径执行摘要核验，防止共享存储被本地外部程序静默损坏。
+   - **归档级 SHA-256**：下载任何 ZIP 归档后，在解压之前必须比对 `godot-lock.json` 中记录的 `archive_sha256`；对 Release Asset 等不可变归档，不匹配立即删除暂存文件并以退出码 `5` 中止；对 GitHub Tag Archive，若归档哈希因上游重压缩漂移，须结合 `commit_sha` 与全量文件级 SHA-256 校验区分“重压缩漂移（WARN）”与“内容篡改（退出码 `5`）”。
+   - **文件级 SHA-256（CAS 完整性）**：直接复用 Godot 4.7.2 原生 C++ `HashingContext.HASH_SHA256`（mbedTLS），所有写入和读取自全局/分卷内容寻址存储（CAS）的文件均以其内容 SHA-256 哈希索引；`ci-install` 与 `store verify` 对关键路径执行摘要核验，防止共享存储被本地外部程序静默损坏。
 2. **ZIP 解压路径规范化、防穿越与资源耗尽防护（Zip Slip & Zip Bomb）**：
-   * 使用 `ZIPReader` 读取条目时，落盘前必须对每个条目执行严格边界检查：
-     * 严禁包含 `..` 路径段（包括 Windows 反斜杠 `..\` 或混合分隔符）、绝对路径前缀（`/`、`\`、盘符如 `C:`）以及空字节/控制字符；
-     * 拦截归档内仅大小写不同的重复路径（防 macOS/Windows 静默覆盖）及 Windows 保留设备名（`CON`/`PRN`/`AUX`/`NUL` 等），校验路径长度防 Windows `MAX_PATH` 溢出；
-     * 强制执行单文件解压上限、总解压体积上限与最大条目数上限，防止 `ZIPReader.read_file()` 全量读入内存触发 Zip Bomb OOM；
-     * 拼接 `subfolder` 剥离规则后的最终目标绝对路径，必须通过前缀边界断言严格落在 `res://addons/<pkg>/` 或沙箱暂存目录之内。
+   - 使用 `ZIPReader` 读取条目时，落盘前必须对每个条目执行严格边界检查：
+     - 严禁包含 `..` 路径段（包括 Windows 反斜杠 `..\` 或混合分隔符）、绝对路径前缀（`/`、`\`、盘符如 `C:`）以及空字节/控制字符；
+     - 拦截归档内仅大小写不同的重复路径（防 macOS/Windows 静默覆盖）及 Windows 保留设备名（`CON`/`PRN`/`AUX`/`NUL` 等），校验路径长度防 Windows `MAX_PATH` 溢出；
+     - 强制执行单文件解压上限、总解压体积上限与最大条目数上限，防止 `ZIPReader.read_file()` 全量读入内存触发 Zip Bomb OOM；
+     - 拼接 `subfolder` 剥离规则后的最终目标绝对路径，必须通过前缀边界断言严格落在 `res://addons/<pkg>/` 或沙箱暂存目录之内。
 3. **凭据重定向保护、CAS 信任域隔离与硬链接只读保护**：
-   * 私有源下载必须设置 `HTTPRequest.max_redirects = 0` 手动跟随重定向，跨 Host 跳转（如 GitHub 重定向至对象存储 CDN/S3）时强制剥离 `Authorization` 与 `Cookie` 头，防止 Token 泄露。
-   * 全局与按卷分立的 `store_dir` 必须限定为**当前操作系统用户独占读写**（POSIX 目录 `0700`、文件只读 `0444`/`0400`；Windows ACL 仅允许当前用户访问），并配备 `<store>/.lock` 跨进程锁，严禁配置在多用户共享可写目录。
-   * 通过硬链接（`hardlink`）物化至 `res://addons/<pkg>/` 的第三方源文件落盘后保持只读保护，防止开发者误编辑反向污染全局 CAS；Windows 卸载只读硬链接后须立即对 CAS 实体补回只读属性；确需本地调试修改时，强制先通过 `gdpm eject <pkg>` 解除硬链接转为独立可写副本。
+   - 私有源下载必须设置 `HTTPRequest.max_redirects = 0` 手动跟随重定向，跨 Host 跳转（如 GitHub 重定向至对象存储 CDN/S3）时强制剥离 `Authorization` 与 `Cookie` 头，防止 Token 泄露。
+   - 全局与按卷分立的 `store_dir` 必须限定为**当前操作系统用户独占读写**（POSIX 目录 `0700`、文件只读 `0444`/`0400`；Windows ACL 仅允许当前用户访问），并配备 `<store>/.lock` 跨进程锁，严禁配置在多用户共享可写目录。
+   - 通过硬链接（`hardlink`）物化至 `res://addons/<pkg>/` 的第三方源文件落盘后保持只读保护，防止开发者误编辑反向污染全局 CAS；Windows 卸载只读硬链接后须立即对 CAS 实体补回只读属性；确需本地调试修改时，强制先通过 `gdpm eject <pkg>` 解除硬链接转为独立可写副本。
 4. **强制 `DirAccess.is_link()` 删除守卫（防 `godot-ai` #185 删库事故）**：
-   * 任何卸载、覆盖升级、回滚或清理流程在触碰目标目录前，**必须先调用 `DirAccess.is_link(path)`**。
-   * 一旦返回 `true`（覆盖 Unix Symlink 与 Windows NTFS Directory Junction），**严禁递归遍历其子目录或删除内部文件**；必须直接移除重解析点本身——POSIX 调用 `DirAccess.remove_absolute(path)`，Windows 目录联接调用 `cmd /c rmdir "<path>"`（底层 `RemoveDirectoryW` 仅卸载联接点），绝不穿透源目录。
+   - 任何卸载、覆盖升级、回滚或清理流程在触碰目标目录前，**必须先调用 `DirAccess.is_link(path)`**。
+   - 一旦返回 `true`（覆盖 Unix Symlink 与 Windows NTFS Directory Junction），**严禁递归遍历其子目录或删除内部文件**；必须直接移除重解析点本身——POSIX 调用 `DirAccess.remove_absolute(path)`，Windows 目录联接调用 `cmd /c rmdir "<path>"`（底层 `RemoveDirectoryW` 仅卸载联接点），绝不穿透源目录。
 
 ### 2.4 边界 4：禁止任意 `postinstall` 钩子，仅允许白名单 `executable_paths`
 
 1. **永久禁用任意安装后执行钩子**：
-   * 与 npm/pnpm 不同，`gdpm` **不提供也不执行**包清单中的 `preinstall`、`install`、`postinstall` 任意脚本钩子，从根源切断“执行 `install` 即自动中招”的供应链攻击路径。
+   - 与 npm/pnpm 不同，`gdpm` **不提供也不执行**包清单中的 `preinstall`、`install`、`postinstall` 任意脚本钩子，从根源切断“执行 `install` 即自动中招”的供应链攻击路径。
 2. **受限的 `executable_paths` 权限白名单**：
-   * Godot `ZIPReader` 解压归档不会保留 POSIX 可执行权限位（`+x`），而包含 C++ GDExtension 原生辅助工具或平台 CLI 的插件在 macOS/Linux 上需要可执行位才能正常运行。
-   * 为此，`godot.json` 仅开放受限声明字段 `"executable_paths"`（例如 `["bin/linux/helper_tool"]`）：
-     * 数组中的每一项均须通过与 ZIP 解压同等严格的相对路径防穿越校验，严禁指向包根目录之外；
-     * 安装时须向用户明示白名单条目并经确认（编辑器内勾选、CLI 确认或锁定审计）；
-     * `gdpm` 内核仅对通过校验的白名单文件补全 POSIX `+x` 权限位，**绝不在安装阶段自动执行任何二进制文件**。
+   - Godot `ZIPReader` 解压归档不会保留 POSIX 可执行权限位（`+x`），而包含 C++ GDExtension 原生辅助工具或平台 CLI 的插件在 macOS/Linux 上需要可执行位才能正常运行。
+   - 为此，`godot.json` 仅开放受限声明字段 `"executable_paths"`（例如 `["bin/linux/helper_tool"]`）：
+     - 数组中的每一项均须通过与 ZIP 解压同等严格的相对路径防穿越校验，严禁指向包根目录之外；
+     - 安装时须向用户明示白名单条目并经确认（编辑器内勾选、CLI 确认或锁定审计）；
+     - `gdpm` 内核仅对通过校验的白名单文件补全 POSIX `+x` 权限位，**绝不在安装阶段自动执行任何二进制文件**。
 
 ---
 
@@ -135,6 +135,7 @@ flowchart LR
 | 纯 GDScript MVP 与 `libgdpm_core` C++ 无运行时 CLI 基座 | `cli`, `core_cpp` | `init`、`install`、`ci-install`、`validate`、`schema`；底部面板与安装前审阅弹窗；`gdpm_c_api.h` C ABI 与无运行时单文件二进制雏形 |
 
 **Phase 1 验收标准（Acceptance Criteria）**：
+
 1. 在 macOS、Windows、Linux 桌面端（Godot 4.7.2）通过 GitHub 直连成功安装并锁定包含 `subfolder` 的第三方插件，且 `.godot_pm/.gdignore` 自动生成。
 2. 构造篡改后的归档 SHA-256 与含 `../escape.gd` 的恶意 ZIP，安装流水线均能在落盘前拦截并返回退出码 `5`。
 3. 安装携带新 `class_name` 的插件后，在编辑器内启用不出现“静默加载失败”（#83）；在全新未打开过的项目（无 `.godot/`）执行无头安装不会触发 `is_cmdline_mode` 崩溃。
@@ -157,6 +158,7 @@ flowchart LR
 | 插件打包器与完整生命周期 CLI | `cli`, `installer` | `gdpm pack`（检查 `plugin.cfg`、`.uid`/`.import`、`executable_paths` 与路径安全）、`eject`、`add`/`remove`/`update`/`list`/`outdated` 与可选薄壳脚本 |
 
 **Phase 2 验收标准（Acceptance Criteria）**：
+
 1. 在同一磁盘卷的两个 Godot 项目中安装同一大体积包：APFS/Btrfs 命中 `clone`（无额外物理块占用且写时隔离），NTFS/ext4 命中 `hardlink`（Windows 无需管理员权限或开发者模式），且两项目各自的 `.import`/`.uid` 互不污染。
 2. 卸载或升级指向本地插件源码的 Windows Directory Junction（`mklink /J`）或 macOS/Linux Symlink 时，仅移除链接节点，目标源目录内所有文件 100% 完好无损（彻底防 #185）。
 3. 构造菱形传递依赖冲突（A 依赖 C `^1.0.0`，B 依赖 C `^2.0.0`），求解器在落盘前中止并清晰打印冲突链；配置 `overrides` 后能按指定版本成功收敛。
@@ -176,6 +178,7 @@ flowchart LR
 | 官方生态兼容与桥接适配器 | `registry` | 上线旧版官方 Asset Library（`https://godotengine.org/asset-library/api`）存量兼容适配器；支持在 GitHub 静态索引中桥接新版 Asset Store URL 并补全依赖与哈希；持续追踪 `store.godotengine.org/api/v1` Beta 接口修复与公开 JSON API 文档进展，就绪后平滑切换原生适配器 |
 
 **Phase 3 验收标准（Acceptance Criteria）**：
+
 1. GitHub Actions（Linux + Windows + macOS 矩阵）在无预先 `.godot/` 缓存状态下，全自动执行两步法流水线并完成测试与 Release 导出，无 #123343 退出异常。
 2. 在 macOS 导出含 `.gdextension` 且启用 `virtual_link` / `link: true` 的项目时，经 `export-prepare --dereference` 处理后 `.app` 包动态库完整可用（规避 #109075），且能提前检出大小写差异（#119526）。
 3. 人工篡改 CAS 内单个文件后，`store verify` 能准确报错并定位哈希；在 APFS Reflink 与 NTFS Hardlink 环境下执行 `store prune`，能准确清理已删除项目的孤立对象且不误删活跃项目引用的文件。

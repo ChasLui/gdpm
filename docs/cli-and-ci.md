@@ -1,6 +1,6 @@
 # CLI 规范、CI/CD 流水线与编辑器 UX 设计
 
-> 本文档属于 **`gdpm` & `gdx`（Godot 4.7.2 包管理方案）** 架构设计文档集。返回总览：[README.md](../README.md)。
+> 本文档属于 **`gdpm` & `gdx`（Godot 4.7.2 包管理方案）** 架构设计文档集。返回总览：[README.md](../README.md) · [文档中心](./README.md)。
 > 相关文档：[总体架构](./architecture.md) · [清单与依赖解析](./manifests-and-resolution.md) · [JSON Schema 规范](./json-schema.md) · [CAS 存储与链接引擎](./storage-and-linking.md) · [多注册表适配器](./registries.md) · [临时工具运行器 `gdx`](./gdx-runner.md) · [核心模块接口契约](./module-contracts.md) · [AI Agent 规范](./agent-integration.md) · [安全边界与实施路线](./security-and-roadmap.md)
 >
 > **规范约定说明**：文中标注 **`[基线规范]`** 的内容直接来自核心技术方案；标注 **`[已确认 / RFC-XX]`** 的内容为经评审定稿的工程规范，具体决策汇总见 [安全边界与实施路线 §4](./security-and-roadmap.md#4-rfc-设计决策登记表已评审定稿)。
@@ -137,6 +137,8 @@ Godot 引擎自身会解析并消耗诸如 `--headless`、`--fullscreen`、`--pa
 ### 2.6 标准 `--json` 输出信封契约 `[已确认 / RFC-02]`
 
 当用户或 CI 传入 `--json` 全局标志时，所有进度日志与非结构化信息一律定向输出至 `stderr`，命令结束时向 `stdout` 输出**单个合法 JSON 对象**，遵循统一顶层信封格式（与内核 `GdpmResult` 字段一一对应）：
+
+<!-- gdpm:schema=cli-envelope -->
 
 ```json
 {
@@ -359,9 +361,9 @@ jobs:
 
 面向 Kubernetes / GitLab Runner / Docker BuildKit 环境，规划提供两类多架构（`linux/amd64`、`linux/arm64`）官方镜像变体：
 
-* **`ghcr.io/<org>/gdpm:slim`**（基于 `scratch`/`distroless`，体积 `< 15 MB`）：由于静态链接 C++ 核心直接调用 OS 系统调用且**零 `/bin/sh` 依赖**，可安全运行于无 Shell 的 `scratch` 镜像（内嵌 Mozilla CA 根证书包并支持 `SSL_CERT_FILE`），适合 CI Step 1 极速拉取依赖或作为 `--read-only` 沙箱化 MCP 容器运行。
-* **`ghcr.io/<org>/gdpm:godot-4.7.2`**（及 `godot-4.7.2-mono` 变体）：预装 Godot 4.7.2 无头二进制与 `gdpm`（可选 `libgodot`），单容器即可依次完成两步法 `ci-install` → `godot --headless --import` → 自动化测试与导出。
-* **同卷 CAS 挂载、UID 对齐与安全约束**：推荐通过宿主命名卷或 BuildKit `--mount=type=cache,target=/cache/gdpm-store` 持久化 CAS；挂载宿主机目录时应使用 `--user $(id -u):$(id -g)` 对齐运行 UID（避免默认 `UID 10001` 与宿主机目录触发 `EACCES` 或 `ERR_STORE_PERMISSION_UNSAFE`）；若 `/workspace` 与 `/cache/gdpm-store` 处于不同挂载点或 OverlayFS 跨层边界，内核自动检测并安全降级为 `copy`；私有源凭据必须通过运行时环境变量或 BuildKit `--mount=type=secret` 注入，严禁写入镜像层。
+- **`ghcr.io/<org>/gdpm:slim`**（基于 `scratch`/`distroless`，体积 `< 15 MB`）：由于静态链接 C++ 核心直接调用 OS 系统调用且**零 `/bin/sh` 依赖**，可安全运行于无 Shell 的 `scratch` 镜像（内嵌 Mozilla CA 根证书包并支持 `SSL_CERT_FILE`），适合 CI Step 1 极速拉取依赖或作为 `--read-only` 沙箱化 MCP 容器运行。
+- **`ghcr.io/<org>/gdpm:godot-4.7.2`**（及 `godot-4.7.2-mono` 变体）：预装 Godot 4.7.2 无头二进制与 `gdpm`（可选 `libgodot`），单容器即可依次完成两步法 `ci-install` → `godot --headless --import` → 自动化测试与导出。
+- **同卷 CAS 挂载、UID 对齐与安全约束**：推荐通过宿主命名卷或 BuildKit `--mount=type=cache,target=/cache/gdpm-store` 持久化 CAS；挂载宿主机目录时应使用 `--user $(id -u):$(id -g)` 对齐运行 UID（避免默认 `UID 10001` 与宿主机目录触发 `EACCES` 或 `ERR_STORE_PERMISSION_UNSAFE`）；若 `/workspace` 与 `/cache/gdpm-store` 处于不同挂载点或 OverlayFS 跨层边界，内核自动检测并安全降级为 `copy`；私有源凭据必须通过运行时环境变量或 BuildKit `--mount=type=secret` 注入，严禁写入镜像层。
 
 ---
 
@@ -404,27 +406,27 @@ jobs:
 
 为落实 [安全边界与实施路线 §2.1](./security-and-roadmap.md#21-边界-1默认不自动启用与安装前文件树审阅) 的默认不自动启用（`auto_enable: false`）与可见性审计要求，参考 Godot 4.7 Asset Store 安装前交互，所有新增或升级第三方包操作在真正物化写入 `res://addons/<pkg>/` 之前，**必须**展示审阅对话框：
 
-* **头部元数据摘要**：显示包名、版本变更（如 `3.4.0 -> 3.4.2`）、来源仓库/索引 URL、归档 SHA-256 校验通过标识与预计链接方式（如 `APFS Reflink`）。
-* **风险高亮区（自动静态扫描）**：
-  * 自动检出并置顶标注包含 `@tool` 注解、继承 `EditorPlugin`、`plugin.cfg` 或 `.gdextension` 原生库的条目。
-  * 若包声明了 `executable_paths` 白名单，则单独列出每个拟授予 POSIX `+x` 权限的相对路径，要求开发者逐项勾选确认。
-* **可勾选文件树（与 `exclude` 声明联动）**：完整列出即将新增、覆盖或删除的文件路径与大小，支持开发者取消勾选不需要的示例目录或文档文件（例如 `examples/`、`docs/`）。**取消勾选的条目会自动规范化为 glob 规则写回 `godot.json` 对应依赖的 `"exclude"` 字段及 `godot-lock.json` 的 `extraction.exclude`**，确保团队成员与 `ci-install` 还原结果完全一致，不产生隐式 UI 状态漂移。
-* **底部确认动作**：
-  * 复选框：`[ ] 安装并刷新文件系统后启用插件` —— **默认不勾选**（严格遵循 `auto_enable: false`）。
-  * 确认后触发四步安全流水线：Staging 预物化 -> 停用旧版 & `is_link()` 守卫 -> Swap 原子切换 -> 等待 `not fs.is_scanning()` 后调用 `EditorInterface.get_resource_filesystem().scan()` 并 `await fs.filesystem_changed` -> 仅在用户勾选启用时调用 `EditorInterface.set_plugin_enabled(pkg, true)` 并合并保存 `project.godot`。
+- **头部元数据摘要**：显示包名、版本变更（如 `3.4.0 -> 3.4.2`）、来源仓库/索引 URL、归档 SHA-256 校验通过标识与预计链接方式（如 `APFS Reflink`）。
+- **风险高亮区（自动静态扫描）**：
+  - 自动检出并置顶标注包含 `@tool` 注解、继承 `EditorPlugin`、`plugin.cfg` 或 `.gdextension` 原生库的条目。
+  - 若包声明了 `executable_paths` 白名单，则单独列出每个拟授予 POSIX `+x` 权限的相对路径，要求开发者逐项勾选确认。
+- **可勾选文件树（与 `exclude` 声明联动）**：完整列出即将新增、覆盖或删除的文件路径与大小，支持开发者取消勾选不需要的示例目录或文档文件（例如 `examples/`、`docs/`）。**取消勾选的条目会自动规范化为 glob 规则写回 `godot.json` 对应依赖的 `"exclude"` 字段及 `godot-lock.json` 的 `extraction.exclude`**，确保团队成员与 `ci-install` 还原结果完全一致，不产生隐式 UI 状态漂移。
+- **底部确认动作**：
+  - 复选框：`[ ] 安装并刷新文件系统后启用插件` —— **默认不勾选**（严格遵循 `auto_enable: false`）。
+  - 确认后触发四步安全流水线：Staging 预物化 -> 停用旧版 & `is_link()` 守卫 -> Swap 原子切换 -> 等待 `not fs.is_scanning()` 后调用 `EditorInterface.get_resource_filesystem().scan()` 并 `await fs.filesystem_changed` -> 仅在用户勾选启用时调用 `EditorInterface.set_plugin_enabled(pkg, true)` 并合并保存 `project.godot`。
 
 ### 5.3 `gdx` 执行确认弹窗（Execution Confirmation Modal）
 
 在编辑器 `gdx Runner` 中触发首次未缓存的远程工具包（或任何声明 `"requires_editor": true` 的工具）时，强制弹出模态确认框：
 
-* **基础信息**：目标包名、精确解析版本、来源 URL、归档 SHA-256 摘要、即将透传的用户参数列表、执行模式徽标（`Standalone Script` / `Dynamic Resource Pack` / `Short-Lived Headless Editor`）。
-* **`requires_editor` 高危警示横幅**：当工具清单声明 `"requires_editor": true` 时，对话框顶部呈现醒目橙/红色警告框，明确告知：*“该工具请求以无头编辑器模式（`--headless --editor`）运行，将获得 `EditorInterface` 权限并可修改项目资源与配置，请仅在完全信任来源时继续。”*
-* **操作按钮**：`取消（默认焦点）` / `信任并运行`（不会永久静默跳过未来不同版本或不同来源的确认）。
+- **基础信息**：目标包名、精确解析版本、来源 URL、归档 SHA-256 摘要、即将透传的用户参数列表、执行模式徽标（`Standalone Script` / `Dynamic Resource Pack` / `Short-Lived Headless Editor`）。
+- **`requires_editor` 高危警示横幅**：当工具清单声明 `"requires_editor": true` 时，对话框顶部呈现醒目橙/红色警告框，明确告知：*“该工具请求以无头编辑器模式（`--headless --editor`）运行，将获得 `EditorInterface` 权限并可修改项目资源与配置，请仅在完全信任来源时继续。”*
+- **操作按钮**：`取消（默认焦点）` / `信任并运行`（不会永久静默跳过未来不同版本或不同来源的确认）。
 
 ### 5.4 进度条、日志流与安全取消机制
 
-* **分阶段进度反馈**：底部常驻细进度条展示当前阶段（`Resolving` -> `Downloading (x.x MB / y.y MB)` -> `Verifying SHA-256` -> `Ingesting CAS (SHA-256)` -> `Materializing` -> `Scanning EditorFileSystem`），避免长时间网络拉取或大包解压造成“编辑器假死”观感。
-* **事务化安全取消（Cancel）**：
-  * 在下载、校验与 CAS 入库阶段点击 `[X] Cancel`，立即中止 `HTTPRequest` 并清理 `DirAccess.create_temp("gdpm_", true)` / `.godot_pm/tmp/` 暂存目录，**不改动**现有 `res://addons/<pkg>/` 与 `godot-lock.json`。
-  * 在 `EditorFileSystem.scan()` 阶段禁用取消按钮（防止中断引擎导入管线导致 `.godot/` 缓存半写），仅提示等待扫描完成。
-  * 在 `gdx` 子进程运行阶段点击 `Stop`，调用 `OS.kill(pid)` 终止工具子进程，回收管道读取 `Thread` 并关闭非阻塞句柄，同时在终端日志区输出 `[gdx] Process terminated by user (exit 130)`。
+- **分阶段进度反馈**：底部常驻细进度条展示当前阶段（`Resolving` -> `Downloading (x.x MB / y.y MB)` -> `Verifying SHA-256` -> `Ingesting CAS (SHA-256)` -> `Materializing` -> `Scanning EditorFileSystem`），避免长时间网络拉取或大包解压造成“编辑器假死”观感。
+- **事务化安全取消（Cancel）**：
+  - 在下载、校验与 CAS 入库阶段点击 `[X] Cancel`，立即中止 `HTTPRequest` 并清理 `DirAccess.create_temp("gdpm_", true)` / `.godot_pm/tmp/` 暂存目录，**不改动**现有 `res://addons/<pkg>/` 与 `godot-lock.json`。
+  - 在 `EditorFileSystem.scan()` 阶段禁用取消按钮（防止中断引擎导入管线导致 `.godot/` 缓存半写），仅提示等待扫描完成。
+  - 在 `gdx` 子进程运行阶段点击 `Stop`，调用 `OS.kill(pid)` 终止工具子进程，回收管道读取 `Thread` 并关闭非阻塞句柄，同时在终端日志区输出 `[gdx] Process terminated by user (exit 130)`。

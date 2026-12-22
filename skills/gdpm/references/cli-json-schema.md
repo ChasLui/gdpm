@@ -2,6 +2,8 @@
 
 All `gdpm ... --json` commands print a single JSON object to `stdout`:
 
+<!-- gdpm:schema=cli-envelope -->
+
 ```json
 {
   "schema_version": 1,

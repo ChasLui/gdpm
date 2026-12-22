@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "gdpm": {
+      "type": "stdio",
+      "command": "python3",
+      "args": [
+        "scripts/gdpm_mcp_launcher.py",
+        "--project",
+        ".",
+        "--read-only"
+      ]
+    }
+  }
+}

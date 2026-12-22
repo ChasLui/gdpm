@@ -1,9 +1,9 @@
 # 测试策略、跨平台验证与百倍性能基准矩阵（Testing & Verification）
 
-> 本文档属于 **`gdpm` & `gdx`（Godot 4.7.2 包管理方案）** 架构设计文档集。返回总览：[README.md](../README.md)。
+> 本文档属于 **`gdpm` & `gdx`（Godot 4.7.2 包管理方案）** 架构设计文档集。返回总览：[README.md](../README.md) · [文档中心](./README.md)。
 > 相关文档：[总体架构](./architecture.md) · [清单与依赖解析](./manifests-and-resolution.md) · [CAS 存储与链接引擎](./storage-and-linking.md) · [多注册表适配器](./registries.md) · [临时工具运行器 `gdx`](./gdx-runner.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [安全边界与实施路线](./security-and-roadmap.md) · [高性能架构](./performance.md) · [核心模块接口契约](./module-contracts.md)
 
-本文定义 `gdpm` 与 `gdx` 在进入编码阶段后的**分层测试体系、安全边界与故障注入用例集、跨平台操作系统矩阵、以及百倍性能回归基准**。测试体系覆盖 C++20 原生单测/基准、十一端一致性套件，以及 Godot 4.7.2 无头模式（`godot --headless --script ...`）端到端测试，均可在离线本地或标准 CI 中全自动执行。
+本文定义 `gdpm` 与 `gdx` 的**分层测试体系、安全边界与故障注入用例集、跨平台操作系统矩阵、以及百倍性能回归基准**（已通过 `scripts/verify_local.py` 与 `tests/` 中的 `T1–T70` 持续验证）。测试体系覆盖 C++20 原生单测/基准、十一端一致性套件，以及 Godot 4.7.2 无头模式（`godot --headless --script ...`）端到端测试，均可在离线本地或标准 CI 中全自动执行。
 
 ---
 
@@ -69,10 +69,11 @@
 
 ## 5. CI 跨平台与十一端一致性测试矩阵（Cross-Runtime Conformance）
 
-编码启动后，仓库 CI 需覆盖以下操作系统与十一端一致性矩阵：
-* **OS 矩阵**：`ubuntu-latest`（ext4 + 模拟跨挂载点）、`macos-latest`（APFS CoW Reflink）、`windows-latest`（NTFS 普通非提权用户 + PowerShell 5.1 控制台版 `*_console.exe`）。
-* **引擎基线**：固定 `Godot 4.7.2-stable` 标准版与 `Godot_mono`（.NET）无头二进制，以及可选 `libgodot` 共享库。
-* **十一端一致性套件（Cross-Runtime Conformance Suite）**：使用同一组测试夹具（含菱形冲突、跨源冲突、`engine_flavor: "mono"` 过滤、`exclude`、安全拦截 `SEC-01`–`SEC-14`），分别通过以下 11 种入口执行并断言 **三项硬性一致**：
+仓库 CI（`.github/workflows/ci.yml`）与本地门禁（`scripts/verify_local.py`）覆盖以下操作系统与十一端一致性矩阵：
+
+- **OS 矩阵**：`ubuntu-latest`（ext4 + 模拟跨挂载点）、`macos-latest`（APFS CoW Reflink）、`windows-latest`（NTFS 普通非提权用户 + PowerShell 5.1 控制台版 `*_console.exe`）。
+- **引擎基线**：固定 `Godot 4.7.2-stable` 标准版与 `Godot_mono`（.NET）无头二进制，以及可选 `libgodot` 共享库。
+- **十一端一致性套件（Cross-Runtime Conformance Suite）**：使用同一组测试夹具（含菱形冲突、跨源冲突、`engine_flavor: "mono"` 过滤、`exclude`、安全拦截 `SEC-01`–`SEC-14`），分别通过以下 11 种入口执行并断言 **三项硬性一致**：
   1. 无运行时 C++ 二进制 CLI（`gdpm`）
   2. Godot C++ GDExtension（`GdpmCore`）
   3. `libgodot` 嵌入式宿主（进程内预导入 & `gdx`）
@@ -84,4 +85,4 @@
   9. WASM（WASI Preview 2 + 浏览器 Web Worker / OPFS）
   10. Docker / OCI 容器（`gdpm:slim` 与 `gdpm:godot-4.7.2`，断言非 root、只读根文件系统与 OverlayFS 跨层降级正确）
   11. 纯 GDScript 兜底内核（`godot --headless --script res://addons/gdpm/cli.gd`）
-  * **硬性断言**：① 生成的 `godot-lock.json` **逐字节 100% 一致**；② `--json` 信封结构、`exit_code` 与 `error.code` 与 `docs/module-contracts.md` §1.2 完全一致；③ 全部 14 项安全拦截用例行为一致（WASM 与 Docker 额外断言零宿主文件系统越权与零凭据泄露）。
+  - **硬性断言**：① 生成的 `godot-lock.json` **逐字节 100% 一致**；② `--json` 信封结构、`exit_code` 与 `error.code` 与 `docs/module-contracts.md` §1.2 完全一致；③ 全部 14 项安全拦截用例行为一致（WASM 与 Docker 额外断言零宿主文件系统越权与零凭据泄露）。

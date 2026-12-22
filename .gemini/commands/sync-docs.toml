@@ -1,0 +1,6 @@
+description = "Regenerate SSOT documentation and run Markdown, Mermaid, and live schema checks."
+
+prompt = """
+Run `python3 scripts/generate_docs.py --write`, `python3 scripts/generate_docs.py --check`, and `python3 scripts/check_docs_engineering.py`, then report any updated files or validation errors.
+Additional context: {{args}}
+"""
