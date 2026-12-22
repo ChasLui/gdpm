@@ -1,0 +1,359 @@
+#pragma once
+#include "json_util.hpp"
+#include "sha256.hpp"
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <set>
+#include <string>
+#include <vector>
+
+#if defined(__APPLE__)
+#include <sys/clonefile.h>
+#endif
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace gdpm {
+
+namespace fs = std::filesystem;
+
+class ScopedFileLock {
+    int fd_ = -1;
+    std::string path_;
+public:
+    ScopedFileLock() = default;
+    ~ScopedFileLock() { unlock(); }
+    ScopedFileLock(const ScopedFileLock&) = delete;
+    ScopedFileLock& operator=(const ScopedFileLock&) = delete;
+
+    bool lock(const fs::path& lock_path, std::string& err_out) {
+        std::error_code ec;
+        fs::create_directories(lock_path.parent_path(), ec);
+        path_ = lock_path.string();
+#if !defined(_WIN32)
+        fd_ = ::open(path_.c_str(), O_CREAT | O_RDWR, 0600);
+        if (fd_ < 0) { err_out = "Cannot open lock file: " + path_; return false; }
+        if (::flock(fd_, LOCK_EX) != 0) {
+            ::close(fd_); fd_ = -1;
+            err_out = "flock failed on: " + path_;
+            return false;
+        }
+        return true;
+#else
+        return true;
+#endif
+    }
+    void unlock() {
+#if !defined(_WIN32)
+        if (fd_ >= 0) {
+            ::flock(fd_, LOCK_UN);
+            ::close(fd_);
+            fd_ = -1;
+        }
+#endif
+    }
+};
+
+// Mandatory is_link() guard (SEC-06 & SEC-07, godot-ai #185)
+inline bool safe_remove_path(const fs::path& target, std::string& err_out) {
+    std::error_code ec;
+    auto st = fs::symlink_status(target, ec);
+    if (ec || !fs::exists(st)) return true;
+
+    if (fs::is_symlink(st)) {
+        // NEVER traverse into symlink/junction; unlink only the reparse point itself
+        fs::remove(target, ec);
+        if (ec) { err_out = "Failed to unlink symlink: " + target.string(); return false; }
+        return true;
+    }
+
+    if (fs::is_directory(st)) {
+        for (const auto& entry : fs::directory_iterator(target, ec)) {
+            if (!safe_remove_path(entry.path(), err_out)) return false;
+        }
+        if (ec) { err_out = "Directory iteration failed: " + target.string(); return false; }
+    }
+    fs::remove(target, ec);
+    if (ec) { err_out = "Failed to remove path: " + target.string(); return false; }
+    return true;
+}
+
+inline uint64_t next_tmp_seq() {
+    static std::atomic<uint64_t> seq{0};
+    return seq.fetch_add(1, std::memory_order_relaxed);
+}
+
+inline bool write_file_atomic(const fs::path& target, const std::string& content, std::string& err_out) {
+    std::error_code ec;
+    fs::create_directories(target.parent_path(), ec);
+    fs::path tmp = target;
+    tmp += ".tmp." + std::to_string(
+#if !defined(_WIN32)
+        ::getpid()
+#else
+        0
+#endif
+    ) + "." + std::to_string(next_tmp_seq());
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) { err_out = "Cannot write temp file: " + tmp.string(); return false; }
+        f.write(content.data(), static_cast<std::streamsize>(content.size()));
+        if (!f) { err_out = "Write failed: " + tmp.string(); return false; }
+    }
+    fs::rename(tmp, target, ec);
+    if (ec) {
+        fs::remove(tmp, ec);
+        err_out = "Atomic rename failed: " + target.string();
+        return false;
+    }
+    return true;
+}
+
+inline bool read_file_text(const fs::path& path, std::string& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    out = ss.str();
+    return true;
+}
+
+inline void ensure_gdignore(const fs::path& dir) {
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    fs::path p = dir / ".gdignore";
+    if (!fs::exists(p, ec)) {
+        std::ofstream f(p, std::ios::binary);
+    }
+}
+
+// Startup Crash Recovery (upon acquiring .godot_pm/project.lock)
+inline void run_startup_crash_recovery(const fs::path& project_root, const fs::path& install_root, std::vector<std::string>& warnings) {
+    std::error_code ec;
+    fs::path backup_dir = project_root / ".godot_pm" / "backup";
+    fs::path staging_dir = project_root / ".godot_pm" / "staging";
+
+    if (fs::exists(backup_dir, ec) && fs::is_directory(backup_dir, ec)) {
+        for (const auto& entry : fs::directory_iterator(backup_dir, ec)) {
+            std::string fname = entry.path().filename().string();
+            auto sep = fname.rfind("_nonce_");
+            std::string pkg = (sep != std::string::npos) ? fname.substr(0, sep) : fname;
+            fs::path dest = install_root / pkg;
+            if (!fs::exists(fs::symlink_status(dest, ec))) {
+                fs::rename(entry.path(), dest, ec);
+                if (!ec) {
+                    warnings.push_back("Crash recovery: restored interrupted package '" + pkg + "' from backup.");
+                }
+            } else {
+                std::string rerr;
+                safe_remove_path(entry.path(), rerr);
+            }
+        }
+    }
+    if (fs::exists(staging_dir, ec) && fs::is_directory(staging_dir, ec)) {
+        for (const auto& entry : fs::directory_iterator(staging_dir, ec)) {
+            std::string rerr;
+            safe_remove_path(entry.path(), rerr);
+        }
+    }
+}
+
+inline bool is_store_permission_safe(const fs::path& store_root, std::string& err_out) {
+#if !defined(_WIN32)
+    struct stat st{};
+    if (::stat(store_root.c_str(), &st) == 0) {
+        if ((st.st_mode & 0002) != 0) {
+            err_out = "Store directory is world-writable (unsafe permissions): " + store_root.string();
+            return false;
+        }
+    }
+#else
+    (void)store_root; (void)err_out;
+#endif
+    return true;
+}
+
+inline fs::path cas_blob_path(const fs::path& store_root, const std::string& sha256_hex) {
+    return store_root / "files" / sha256_hex.substr(0, 2) / sha256_hex.substr(2);
+}
+
+inline bool cas_ingest_bytes(
+    const fs::path& store_root,
+    const std::vector<uint8_t>& data,
+    std::string& out_sha256,
+    std::string& err_out
+) {
+    out_sha256 = sha256_bytes(data.data(), data.size());
+    fs::path dst = cas_blob_path(store_root, out_sha256);
+    std::error_code ec;
+    if (fs::exists(dst, ec)) return true;
+
+    fs::create_directories(store_root / "tmp", ec);
+    fs::create_directories(dst.parent_path(), ec);
+    ensure_gdignore(store_root);
+#if !defined(_WIN32)
+    ::chmod(store_root.c_str(), 0700);
+#endif
+    fs::path tmp = store_root / "tmp" / (out_sha256 + ".tmp." + std::to_string(
+#if !defined(_WIN32)
+        ::getpid()
+#else
+        0
+#endif
+    ) + "." + std::to_string(next_tmp_seq()));
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) { err_out = "Cannot write CAS temp blob"; return false; }
+        f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    }
+#if !defined(_WIN32)
+    ::chmod(tmp.c_str(), 0444);
+#endif
+    fs::rename(tmp, dst, ec);
+    if (ec) {
+        fs::remove(tmp, ec);
+        if (fs::exists(dst, ec)) return true; // raced with another process
+        err_out = "CAS atomic rename failed";
+        return false;
+    }
+    return true;
+}
+
+// 3-tier materialization ladder: clone (APFS clonefile) -> hardlink -> copy
+inline bool materialize_blob(
+    const fs::path& src_blob,
+    const fs::path& dst_file,
+    const std::string& method,
+    bool executable,
+    std::string& used_method,
+    std::string& err_out
+) {
+    std::error_code ec;
+    fs::create_directories(dst_file.parent_path(), ec);
+    if (fs::exists(fs::symlink_status(dst_file, ec))) {
+        fs::remove(dst_file, ec);
+    }
+
+    auto try_clone = [&]() -> bool {
+#if defined(__APPLE__)
+        if (::clonefile(src_blob.c_str(), dst_file.c_str(), 0) == 0) {
+            used_method = "clone";
+            return true;
+        }
+#endif
+        return false;
+    };
+    auto try_hardlink = [&]() -> bool {
+        std::error_code hec;
+        fs::create_hard_link(src_blob, dst_file, hec);
+        if (!hec) {
+            used_method = "hardlink";
+            return true;
+        }
+        return false;
+    };
+    auto do_copy = [&]() -> bool {
+        std::error_code cec;
+        fs::copy_file(src_blob, dst_file, fs::copy_options::overwrite_existing, cec);
+        if (!cec) {
+            used_method = "copy";
+            return true;
+        }
+        err_out = "Copy failed: " + cec.message();
+        return false;
+    };
+
+    bool ok = false;
+    if (method == "clone") {
+        ok = try_clone();
+        if (!ok) { err_out = "Reflink clone unsupported on this volume"; return false; }
+    } else if (method == "hardlink") {
+        ok = try_hardlink();
+        if (!ok) { err_out = "Hardlink unsupported on this volume"; return false; }
+    } else if (method == "copy") {
+        ok = do_copy();
+    } else { // auto / virtual_link
+        ok = try_clone() || try_hardlink() || do_copy();
+    }
+
+#if !defined(_WIN32)
+    if (ok && executable && used_method != "hardlink") {
+        ::chmod(dst_file.c_str(), 0755);
+    }
+#endif
+    return ok;
+}
+
+// Assemble immutable package tree into <store>/trees/<tree_sha256>/ and clone whole tree on APFS via clonefile()
+inline bool materialize_tree_clone(
+    const fs::path& store_root,
+    const std::string& tree_sha256,
+    const std::map<std::string, std::string>& rel_to_blob_sha,
+    const fs::path& staging_dir,
+    std::string& err_out,
+    const std::set<std::string>& exec_rels = {}
+) {
+#if defined(__APPLE__)
+    std::error_code ec;
+    fs::path tree_dir = store_root / "trees" / tree_sha256;
+    if (!fs::exists(tree_dir, ec)) {
+        fs::create_directories(store_root / "tmp", ec);
+        fs::create_directories(store_root / "trees", ec);
+        fs::path tmp_tree = store_root / "tmp" / ("tree_" + tree_sha256 + "_" + std::to_string(::getpid()) + "_" + std::to_string(next_tmp_seq()));
+        std::string rerr;
+        safe_remove_path(tmp_tree, rerr);
+        fs::create_directories(tmp_tree, ec);
+        for (const auto& [rel, bsha] : rel_to_blob_sha) {
+            std::string used;
+            bool is_exec = exec_rels.count(rel) > 0;
+            if (!materialize_blob(cas_blob_path(store_root, bsha), tmp_tree / rel, "auto", is_exec, used, err_out)) {
+                safe_remove_path(tmp_tree, rerr);
+                return false;
+            }
+        }
+        fs::rename(tmp_tree, tree_dir, ec);
+        if (ec && !fs::exists(tree_dir, ec)) {
+            safe_remove_path(tmp_tree, rerr);
+            err_out = "Failed to commit CAS tree: " + ec.message();
+            return false;
+        }
+    }
+    std::string rerr;
+    safe_remove_path(staging_dir, rerr);
+    fs::create_directories(staging_dir.parent_path(), ec);
+    if (::clonefile(tree_dir.c_str(), staging_dir.c_str(), 0) == 0) {
+        return true;
+    }
+#else
+    (void)store_root; (void)tree_sha256; (void)rel_to_blob_sha; (void)staging_dir; (void)err_out; (void)exec_rels;
+#endif
+    return false;
+}
+
+inline uint64_t get_link_count(const fs::path& p) {
+#if !defined(_WIN32)
+    struct stat st{};
+    if (::stat(p.c_str(), &st) == 0) return static_cast<uint64_t>(st.st_nlink);
+#endif
+    return 1;
+}
+
+inline int64_t file_age_seconds(const fs::path& p) {
+#if !defined(_WIN32)
+    struct stat st{};
+    if (::stat(p.c_str(), &st) == 0) {
+        auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+        return static_cast<int64_t>(now) - static_cast<int64_t>(st.st_mtime);
+    }
+#endif
+    return 0;
+}
+
+} // namespace gdpm

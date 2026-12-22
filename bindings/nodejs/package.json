@@ -1,0 +1,8 @@
+{
+  "name": "@gdpm/core",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "index.mjs",
+  "description": "Node.js bindings for gdpm (Godot 4.7.2 Native Package Manager)",
+  "engines": { "node": ">=18.0.0" }
+}

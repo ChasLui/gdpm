@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:gdpm:schema:v1:godot",
+  "title": "gdpm Project & Plugin Manifest (godot.json)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "version"],
+  "properties": {
+    "$schema": { "type": "string", "minLength": 1 },
+    "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+    "version": { "type": "string", "minLength": 5 },
+    "godot_version": { "type": "string", "default": ">=4.7.0 <5.0.0" },
+    "engine_flavor": { "type": "string", "enum": ["any", "standard", "mono"], "default": "any" },
+    "runtime": { "type": "string", "enum": ["gdscript", "csharp", "cpp", "wasm", "hybrid"], "default": "gdscript" },
+    "install_root": { "type": "string", "default": "res://addons" },
+    "cache_dir": { "type": "string", "default": ".godot_pm/cache" },
+    "store_dir": { "type": "string", "default": "" },
+    "import_method": { "type": "string", "enum": ["auto", "clone", "hardlink", "copy", "virtual_link"], "default": "auto" },
+    "registries": { "type": "object", "additionalProperties": { "type": "string" } },
+    "dependencies": { "type": "object", "additionalProperties": { "$ref": "#/$defs/DepSpec" } },
+    "dev_dependencies": { "type": "object", "additionalProperties": { "$ref": "#/$defs/DepSpec" } },
+    "overrides": {
+      "type": "object",
+      "additionalProperties": { "oneOf": [{ "type": "string", "minLength": 1 }, { "$ref": "#/$defs/DepSpec" }] }
+    },
+    "bin": { "type": "object", "additionalProperties": { "type": "string" } },
+    "requires_editor": { "type": "boolean", "default": false },
+    "executable_paths": { "type": "array", "items": { "type": "string" }, "default": [] },
+    "resource_pack": { "type": "string", "default": "" },
+    "x_metadata": { "type": "object" }
+  },
+  "$defs": {
+    "DepSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": { "type": "string", "enum": ["registry", "github", "local", "assetlib", "asset_store"], "default": "registry" },
+        "repo": { "type": "string" },
+        "registry": { "type": "string", "minLength": 1 },
+        "version": { "type": "string", "minLength": 1 },
+        "asset_id": { "type": "string" },
+        "store_url": { "type": "string" },
+        "subfolder": { "type": "string" },
+        "exclude": { "type": "array", "items": { "type": "string" } },
+        "auto_enable": { "type": "boolean", "default": false },
+        "path": { "type": "string", "minLength": 1 },
+        "link": { "type": "boolean", "default": false }
+      }
+    }
+  }
+}

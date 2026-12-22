@@ -1,0 +1,39 @@
+@tool
+extends EditorPlugin
+
+var _native_core: Object = null
+var _reload_timer: Timer = null
+
+func _enter_tree() -> void:
+	if not Engine.is_editor_hint():
+		return
+	if ClassDB.class_exists(&"GdpmCore"):
+		_native_core = ClassDB.instantiate(&"GdpmCore")
+	_write_editor_pid()
+	_reload_timer = Timer.new()
+	_reload_timer.wait_time = 1.0
+	_reload_timer.timeout.connect(_poll_reload_signal)
+	add_child(_reload_timer)
+	_reload_timer.start()
+
+func _exit_tree() -> void:
+	if _reload_timer != null:
+		_reload_timer.queue_free()
+		_reload_timer = null
+	var pid_path := ProjectSettings.globalize_path("res://.godot_pm/editor.pid")
+	if FileAccess.file_exists(pid_path):
+		DirAccess.remove_absolute(pid_path)
+
+func _write_editor_pid() -> void:
+	var dir_path := ProjectSettings.globalize_path("res://.godot_pm")
+	DirAccess.make_dir_recursive_absolute(dir_path)
+	var f := FileAccess.open(dir_path.path_join("editor.pid"), FileAccess.WRITE)
+	if f != null:
+		f.store_string(str(OS.get_process_id()))
+		f.close()
+
+func _poll_reload_signal() -> void:
+	var sig_path := ProjectSettings.globalize_path("res://.godot_pm/reload_signal.json")
+	if FileAccess.file_exists(sig_path):
+		DirAccess.remove_absolute(sig_path)
+		GdpmEditorBridge.sync_filesystem_coalesced(get_tree())

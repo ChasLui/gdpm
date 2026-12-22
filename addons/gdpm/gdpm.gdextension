@@ -1,0 +1,14 @@
+[configuration]
+entry_symbol = "gdpm_library_init"
+compatibility_minimum = "4.7"
+reloadable = true
+
+[libraries]
+macos.debug = "res://addons/gdpm/bin/libgdpm.macos.universal.dylib"
+macos.release = "res://addons/gdpm/bin/libgdpm.macos.universal.dylib"
+linux.debug.x86_64 = "res://addons/gdpm/bin/libgdpm.linux.x86_64.so"
+linux.release.x86_64 = "res://addons/gdpm/bin/libgdpm.linux.x86_64.so"
+windows.debug.x86_64 = "res://addons/gdpm/bin/libgdpm.windows.x86_64.dll"
+windows.release.x86_64 = "res://addons/gdpm/bin/libgdpm.windows.x86_64.dll"
+web.debug.wasm32 = "res://addons/gdpm/bin/gdpm.wasm"
+web.release.wasm32 = "res://addons/gdpm/bin/gdpm.wasm"

@@ -1,0 +1,20 @@
+# Build outputs & local caches
+build/
+.godot/
+.godot_pm/
+.gdpmrc
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.wasm
+__pycache__/
+*.pyc
+node_modules/
+bindings/csharp/bin/
+bindings/csharp/obj/
+bindings/rust/target/
+.DS_Store

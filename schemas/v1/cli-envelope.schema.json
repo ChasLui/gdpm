@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:gdpm:schema:v1:cli-envelope",
+  "title": "gdpm CLI --json Envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "command", "gdpm_version", "ok", "exit_code", "duration_ms", "data", "warnings", "error"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "command": { "type": "string", "minLength": 1 },
+    "gdpm_version": { "type": "string", "minLength": 1 },
+    "ok": { "type": "boolean" },
+    "exit_code": { "type": "integer", "enum": [0, 1, 2, 3, 4, 5, 6, 7, 130] },
+    "duration_ms": { "type": "integer", "minimum": 0 },
+    "data": {},
+    "warnings": { "type": "array", "items": { "type": "string" } },
+    "error": { "type": ["object", "null"] }
+  }
+}

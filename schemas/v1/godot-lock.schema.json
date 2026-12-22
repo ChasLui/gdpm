@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:gdpm:schema:v1:godot-lock",
+  "title": "gdpm Deterministic Lockfile (godot-lock.json v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["lockfile_version", "gdpm_version", "godot_version_constraint", "manifest_hash", "root_dependencies", "packages"],
+  "properties": {
+    "lockfile_version": { "const": 1 },
+    "gdpm_version": { "type": "string", "minLength": 1 },
+    "godot_version_constraint": { "type": "string", "minLength": 1 },
+    "manifest_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "root_dependencies": { "type": "object", "additionalProperties": { "type": "string" } },
+    "packages": { "type": "object" }
+  }
+}
