@@ -9,7 +9,7 @@
 - `bindings/`: Language SDKs over C ABI or CLI (`python/`, `nodejs/`, `csharp/`, `rust/`, `go/`).
 - `schemas/v1/`: 7 Draft 2020-12 JSON Schemas (`additionalProperties: false` on envelopes and plans).
 - `skills/gdpm/`: Progressive Agent Skill (`SKILL.md` + `references/`).
-- `tests/`: End-to-end, security, cross-runtime, and Agent engineering suites (`T1–T42`).
+- `tests/`: End-to-end, security, cross-runtime, and Agent engineering suites (`T1–T50`).
 - `scripts/verify_local.py`: Unified static audit, Release build, and ASan+UBSan verification gate.
 
 ## Non-Negotiable Invariants
@@ -30,7 +30,7 @@ Run before opening or updating any PR:
 python3 scripts/verify_local.py
 ```
 
-This executes static parity & privacy checks, Release build + `T1–T42`, and ASan+UBSan build + `T1–T42`.
+This executes static parity & privacy checks, Release build + `T1–T50`, and ASan+UBSan build + `T1–T50`.
 
 ## Change Checklist
 

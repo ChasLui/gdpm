@@ -81,8 +81,16 @@ def static_audit():
         "skills/gdpm/references/cli-json-schema.md",
         "skills/gdpm/references/error-remediation.md",
         "skills/gdpm/references/codemode-recipes.md",
+        "bindings/rust/build.rs",
+        "bindings/go/gdpm_test.go",
+        "docker/slim.Dockerfile",
+        "docker/godot-ci.Dockerfile",
     ]:
-        assert (REPO / required_doc).exists(), f"Missing Agent guardrail/skill file: {required_doc}"
+        assert (REPO / required_doc).exists(), f"Missing required project file: {required_doc}"
+    for df_rel in ("docker/slim.Dockerfile", "docker/godot-ci.Dockerfile"):
+        df_txt = (REPO / df_rel).read_text()
+        assert "USER 10001:10001" in df_txt, f"Missing non-root USER in {df_rel}"
+    assert "AS builder" in (REPO / "docker/slim.Dockerfile").read_text()
     skill_lines = (REPO / "skills/gdpm/SKILL.md").read_text().splitlines()
     assert skill_lines and skill_lines[0].strip() == "---", "skills/gdpm/SKILL.md missing YAML frontmatter"
     assert len(skill_lines) <= 200, f"skills/gdpm/SKILL.md exceeds 200 lines ({len(skill_lines)})"
@@ -139,6 +147,7 @@ def main():
     run([sys.executable, "tests/run_all_tests.py"], env=clean_env, label="Run Release T1-T17")
     run([sys.executable, "tests/test_advanced.py"], env=clean_env, label="Run Release T18-T34")
     run([sys.executable, "tests/test_agent_engineering.py"], env=clean_env, label="Run Release T35-T42")
+    run([sys.executable, "tests/test_roadmap_fullstack.py"], env=clean_env, label="Run Release T43-T50")
 
     asan_dir = Path("/tmp/gdpm_asan_verify")
     asan_flags = "-fsanitize=address,undefined -fno-omit-frame-pointer"
@@ -163,8 +172,9 @@ def main():
     run([sys.executable, "tests/run_all_tests.py"], env=asan_env, label="Run ASan+UBSan T1-T17 (CLI/MCP)")
     run([sys.executable, "tests/test_advanced.py"], env=asan_env, label="Run ASan+UBSan T18-T34")
     run([sys.executable, "tests/test_agent_engineering.py"], env=asan_env, label="Run ASan+UBSan T35-T42")
+    run([sys.executable, "tests/test_roadmap_fullstack.py"], env=asan_env, label="Run ASan+UBSan T43-T50")
 
-    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T42 + ASan/UBSan T1-T42).")
+    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T50 + ASan/UBSan T1-T50).")
 
 
 if __name__ == "__main__":

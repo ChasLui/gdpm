@@ -1,14 +1,20 @@
 @tool
 extends EditorPlugin
 
+const EditorBridgeScript := preload("res://addons/gdpm/core/editor_bridge.gd")
+const PanelScript := preload("res://addons/gdpm/ui/gdpm_panel.gd")
+
 var _native_core: Object = null
 var _reload_timer: Timer = null
+var _panel: Control = null
 
 func _enter_tree() -> void:
 	if not Engine.is_editor_hint():
 		return
 	if ClassDB.class_exists(&"GdpmCore"):
 		_native_core = ClassDB.instantiate(&"GdpmCore")
+	_panel = PanelScript.new()
+	add_control_to_bottom_panel(_panel, "gdpm")
 	_write_editor_pid()
 	_reload_timer = Timer.new()
 	_reload_timer.wait_time = 1.0
@@ -20,6 +26,10 @@ func _exit_tree() -> void:
 	if _reload_timer != null:
 		_reload_timer.queue_free()
 		_reload_timer = null
+	if _panel != null:
+		remove_control_from_bottom_panel(_panel)
+		_panel.queue_free()
+		_panel = null
 	var pid_path := ProjectSettings.globalize_path("res://.godot_pm/editor.pid")
 	if FileAccess.file_exists(pid_path):
 		DirAccess.remove_absolute(pid_path)
@@ -36,4 +46,4 @@ func _poll_reload_signal() -> void:
 	var sig_path := ProjectSettings.globalize_path("res://.godot_pm/reload_signal.json")
 	if FileAccess.file_exists(sig_path):
 		DirAccess.remove_absolute(sig_path)
-		GdpmEditorBridge.sync_filesystem_coalesced(get_tree())
+		EditorBridgeScript.sync_filesystem_coalesced(get_tree())

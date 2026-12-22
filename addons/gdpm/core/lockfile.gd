@@ -1,7 +1,8 @@
 class_name GdpmLockfile
 extends RefCounted
 
-# Explicit integer coercion to prevent Godot 4.x JSON.parse_string() float degradation (1 -> 1.0)
+const ResultScript := preload("res://addons/gdpm/core/gdpm_result.gd")
+
 static func coerce_integers(lock_dict: Dictionary) -> Dictionary:
 	var out := lock_dict.duplicate(true)
 	if out.has("lockfile_version"):
@@ -16,27 +17,27 @@ static func coerce_integers(lock_dict: Dictionary) -> Dictionary:
 						fm["size"] = int(fm["size"])
 	return out
 
-static func load_from_file(abs_path: String) -> GdpmResult:
+static func load_from_file(abs_path: String) -> RefCounted:
 	if not FileAccess.file_exists(abs_path):
-		return GdpmResult.fail("ERR_LOCKFILE_DRIFT", 7, "godot-lock.json not found")
+		return ResultScript.fail("ERR_LOCKFILE_DRIFT", 7, "godot-lock.json not found")
 	var parsed = JSON.parse_string(FileAccess.get_file_as_string(abs_path))
 	if typeof(parsed) != TYPE_DICTIONARY:
-		return GdpmResult.fail("ERR_LOCKFILE_UNSUPPORTED", 2, "Corrupt godot-lock.json")
+		return ResultScript.fail("ERR_LOCKFILE_UNSUPPORTED", 2, "Corrupt godot-lock.json")
 	var coerced := coerce_integers(parsed)
 	if int(coerced.get("lockfile_version", 0)) != 1:
-		return GdpmResult.fail("ERR_LOCKFILE_UNSUPPORTED", 2, "Unsupported lockfile_version")
-	return GdpmResult.success(coerced)
+		return ResultScript.fail("ERR_LOCKFILE_UNSUPPORTED", 2, "Unsupported lockfile_version")
+	return ResultScript.success(coerced)
 
-static func save_to_file(abs_path: String, lock_dict: Dictionary) -> GdpmResult:
+static func save_to_file(abs_path: String, lock_dict: Dictionary) -> RefCounted:
 	var coerced := coerce_integers(lock_dict)
 	var text := JSON.stringify(coerced, "  ", true) + "\n"
 	var tmp := abs_path + ".tmp." + str(OS.get_process_id())
 	var f := FileAccess.open(tmp, FileAccess.WRITE)
 	if f == null:
-		return GdpmResult.fail("ERR_FS_IO_FAILED", 6, "Cannot write temp lockfile")
+		return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Cannot write temp lockfile")
 	f.store_string(text)
 	f.close()
 	var err := DirAccess.rename_absolute(tmp, abs_path)
 	if err != OK:
-		return GdpmResult.fail("ERR_FS_IO_FAILED", 6, "Atomic lockfile rename failed")
-	return GdpmResult.success(abs_path)
+		return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Atomic lockfile rename failed")
+	return ResultScript.success(abs_path)

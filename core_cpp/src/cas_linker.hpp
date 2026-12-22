@@ -11,6 +11,9 @@
 
 #if defined(__APPLE__)
 #include <sys/clonefile.h>
+#elif defined(__linux__)
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #endif
 
 #if !defined(_WIN32)
@@ -246,6 +249,24 @@ inline bool materialize_blob(
         if (::clonefile(src_blob.c_str(), dst_file.c_str(), 0) == 0) {
             used_method = "clone";
             return true;
+        }
+#elif defined(__linux__) && defined(FICLONE)
+        int src_fd = ::open(src_blob.c_str(), O_RDONLY);
+        if (src_fd >= 0) {
+            int dst_fd = ::open(dst_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (dst_fd >= 0) {
+                int rc = ::ioctl(dst_fd, FICLONE, src_fd);
+                ::close(dst_fd);
+                ::close(src_fd);
+                if (rc == 0) {
+                    used_method = "clone";
+                    return true;
+                }
+                std::error_code rm_ec;
+                fs::remove(dst_file, rm_ec);
+            } else {
+                ::close(src_fd);
+            }
         }
 #endif
         return false;

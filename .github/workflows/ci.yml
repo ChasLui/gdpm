@@ -8,13 +8,14 @@ on:
 jobs:
   build-and-test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ninja-build libcurl4-openssl-dev zlib1g-dev
-      - name: Run Full Verification Gate (Static + Release T1-T42 + ASan/UBSan T1-T42)
+      - name: Run Full Verification Gate (Static + Release T1-T50 + ASan/UBSan T1-T50)
         run: python3 scripts/verify_local.py

@@ -1,7 +1,7 @@
 class_name GdpmCasStore
 extends RefCounted
 
-# Pure GDScript SHA-256 Content-Addressed Store (256-bucket files/<h[0:2]>/<h[2:]> + sharded projects/<hash>.json)
+const ResultScript := preload("res://addons/gdpm/core/gdpm_result.gd")
 
 static func ensure_gdignore(dir_path: String) -> void:
 	DirAccess.make_dir_recursive_absolute(dir_path)
@@ -20,24 +20,24 @@ static func sha256_bytes(data: PackedByteArray) -> String:
 	ctx.update(data)
 	return ctx.finish().hex_encode()
 
-static func ingest_bytes(store_root: String, data: PackedByteArray) -> GdpmResult:
+static func ingest_bytes(store_root: String, data: PackedByteArray) -> RefCounted:
 	var digest := sha256_bytes(data)
 	var dst := blob_path(store_root, digest)
 	if FileAccess.file_exists(dst):
-		return GdpmResult.success(digest)
+		return ResultScript.success(digest)
 	ensure_gdignore(store_root)
 	DirAccess.make_dir_recursive_absolute(store_root.path_join("tmp"))
 	DirAccess.make_dir_recursive_absolute(dst.get_base_dir())
 	var tmp := store_root.path_join("tmp").path_join("%s.tmp.%d" % [digest, OS.get_process_id()])
 	var f := FileAccess.open(tmp, FileAccess.WRITE)
 	if f == null:
-		return GdpmResult.fail("ERR_FS_IO_FAILED", 6, "Cannot write CAS temp blob")
+		return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Cannot write CAS temp blob")
 	f.store_buffer(data)
 	f.close()
 	var err := DirAccess.rename_absolute(tmp, dst)
 	if err != OK and not FileAccess.file_exists(dst):
-		return GdpmResult.fail("ERR_FS_IO_FAILED", 6, "CAS atomic rename failed")
-	return GdpmResult.success(digest)
+		return ResultScript.fail("ERR_FS_IO_FAILED", 6, "CAS atomic rename failed")
+	return ResultScript.success(digest)
 
 static func register_project_refs(
 	store_root: String,
@@ -45,7 +45,7 @@ static func register_project_refs(
 	lockfile_sha256: String,
 	hashes: PackedStringArray,
 	trees: PackedStringArray = PackedStringArray()
-) -> GdpmResult:
+) -> RefCounted:
 	var proj_hash := sha256_bytes(project_root.to_utf8_buffer())
 	var proj_dir := store_root.path_join("projects")
 	DirAccess.make_dir_recursive_absolute(proj_dir)
@@ -62,8 +62,8 @@ static func register_project_refs(
 	var tmp := dst + ".tmp." + str(OS.get_process_id())
 	var f := FileAccess.open(tmp, FileAccess.WRITE)
 	if f == null:
-		return GdpmResult.fail("ERR_FS_IO_FAILED", 6, "Cannot write project ref")
+		return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Cannot write project ref")
 	f.store_string(JSON.stringify(payload, "  ", true) + "\n")
 	f.close()
 	DirAccess.rename_absolute(tmp, dst)
-	return GdpmResult.success(dst)
+	return ResultScript.success(dst)
