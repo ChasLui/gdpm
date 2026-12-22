@@ -1,9 +1,11 @@
 ---
+name: security-auditor
+description: Audits gdpm security gates, secret redaction, and SHA-pinned workflows in read-only mode
+thinking-level: high
 tools:
   - read
   - grep
   - glob
-thinkingLevel: high
 memory: false
 ---
 

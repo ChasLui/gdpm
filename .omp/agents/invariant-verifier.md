@@ -1,10 +1,12 @@
 ---
+name: invariant-verifier
+description: Verifies gdpm architectural invariants, docs SSOT, and multi-agent environment parity
+thinking-level: medium
 tools:
   - read
   - grep
   - glob
   - bash
-thinkingLevel: medium
 memory: false
 ---
 

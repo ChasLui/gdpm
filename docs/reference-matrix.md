@@ -116,7 +116,7 @@
 | `run_all_tests.py` | `17` | `T1–T17` |
 | `test_advanced.py` | `17` | `T18–T34` |
 | `test_agent_engineering.py` | `8` | `T35–T42` |
-| `test_agent_environment.py` | `5` | `T71–T75` |
+| `test_agent_environment.py` | `8` | `T71–T78` |
 | `test_completeness.py` | `10` | `T51–T60` |
 | `test_docs_engineering.py` | `5` | `T66–T70` |
 | `test_git_github_engineering.py` | `5` | `T61–T65` |
@@ -128,7 +128,9 @@
 | --- | --- | :---: | --- |
 | Antigravity (`agy`) | `.agents/skills.json`, `.agents/plugins.json`, `.agents/hooks.json`, `.agents/rules/`, `.agents/plugins/gdpm-dev/` | `--read-only` | `scripts/agent_guard_hook.py --harness agy` |
 | Claude Code (`claude`) | `CLAUDE.md`, `.mcp.json`, `.claude/settings.json`, `.claude/rules/`, `.claude/agents/`, `.claude/commands/` | `--read-only` | `permissions` + `scripts/agent_guard_hook.py --harness claude` |
-| OpenAI Codex (`codex`) | `.codex/config.toml` | `--read-only` | `sandbox_mode = "workspace-write"`, `network_access = false` |
-| Gemini CLI (`gemini`) | `GEMINI.md`, `.gemini/settings.json`, `.gemini/commands/*.toml` | `--read-only` | `trust: false` MCP + project context |
-| Oh My Pi (`omp`) | `.omp/config.yml`, `.omp/mcp.json`, `.omp/rules/`, `.omp/agents/` | `--read-only` | `task.isolation: worktree` + scoped agent tools |
+| OpenAI Codex (`codex`) | `.codex/config.toml`, `.codex/hooks.json`, `.codex/agents/*.toml` | `--read-only` | `sandbox_mode = "workspace-write"`, `network_access = false`, `PreToolUse` hook |
+| Gemini CLI (`gemini`) | `GEMINI.md`, `.gemini/settings.json`, `.gemini/agents/*.md`, `.gemini/commands/*.toml` | `--read-only` | `trust: false` MCP + `BeforeTool` hook + scoped subagents |
+| Oh My Pi (`omp`) | `.omp/config.yml`, `.omp/mcp.json`, `.omp/rules/`, `.omp/agents/`, `.omp/extensions/gdpm-guard.ts` | `--read-only` | `task.isolation.enabled: true` + `bash.patterns` deny + `tool_call` extension |
+| Pi (`pi`) | `.pi/settings.json`, `.pi/mcp.json`, `.pi/APPEND_SYSTEM.md`, `.pi/prompts/*.md`, `.pi/extensions/gdpm-guard.ts` | `--read-only` | `codemode` + `tool_call` guard extension + project-trust safe settings |
+| DeepSeek Harness (`dsh`) | `.dsh/gdpm.cordis.yml`, `.dsh/gdpm-audit.cordis.yml` | `--read-only` | Cordis patch overlays + `read-only` permission preset (audit overlay) |
 | Dev Container | `.devcontainer/devcontainer.json` | - | Non-root `vscode` + `GDPM_NON_INTERACTIVE=1` |

@@ -36,8 +36,13 @@ REQUIRED_FILES = (
     ".claude/commands/audit-security.md",
     ".claude/commands/sync-docs.md",
     ".codex/config.toml",
+    ".codex/hooks.json",
+    ".codex/agents/invariant-auditor.toml",
+    ".codex/agents/security-reviewer.toml",
     "GEMINI.md",
     ".gemini/settings.json",
+    ".gemini/agents/invariant-auditor.md",
+    ".gemini/agents/security-reviewer.md",
     ".gemini/commands/verify.toml",
     ".gemini/commands/doctor.toml",
     ".gemini/commands/sync-docs.toml",
@@ -46,6 +51,17 @@ REQUIRED_FILES = (
     ".omp/rules/gdpm-guardrails.md",
     ".omp/agents/invariant-verifier.md",
     ".omp/agents/security-auditor.md",
+    ".omp/extensions/gdpm-guard.ts",
+    ".pi/settings.json",
+    ".pi/mcp.json",
+    ".pi/APPEND_SYSTEM.md",
+    ".pi/prompts/verify.md",
+    ".pi/prompts/audit-security.md",
+    ".pi/prompts/sync-docs.md",
+    ".pi/prompts/doctor.md",
+    ".pi/extensions/gdpm-guard.ts",
+    ".dsh/gdpm.cordis.yml",
+    ".dsh/gdpm-audit.cordis.yml",
     ".devcontainer/devcontainer.json",
 )
 
@@ -55,6 +71,9 @@ LOCAL_OVERRIDE_IGNORE_PATTERNS = (
     ".codex/*.local.toml",
     ".omp/*.local.yml",
     ".agents/*.local.json",
+    ".pi/settings.local.json",
+    ".pi/mcp.local.json",
+    ".dsh/*.local.yml",
     "CLAUDE.local.md",
 )
 
@@ -64,8 +83,16 @@ FORBIDDEN_CODEX_PROJECT_KEYS = (
     "bearer_token",
 )
 
+FORBIDDEN_PI_PROJECT_KEYS = (
+    "defaultProjectTrust",
+    "httpProxy",
+    "selfUpdateCommand",
+    "cacheWarming",
+)
+
 ALLOWED_CODEX_SANDBOX_MODES = {"read-only", "workspace-write"}
 ALLOWED_CODEX_APPROVAL_POLICIES = {"on-request", "never"}
+ALLOWED_PI_EXPOSURES = {"codemode", "deferred", "direct", "hidden"}
 PERSONAL_PATH_PATTERN = re.compile("/" + "Users/(?!dev/)[A-Za-z0-9._-]+")
 SECRET_PATTERN = re.compile(
     "("
@@ -162,6 +189,194 @@ def audit_codex_config(config_path: Path, repo_root: Path) -> list[str]:
     return violations
 
 
+def audit_pi_settings(settings_path: Path, repo_root: Path) -> list[str]:
+    violations: list[str] = []
+    rel = str(settings_path.relative_to(repo_root)) if settings_path.is_relative_to(repo_root) else settings_path.name
+    try:
+        parsed = json.loads(settings_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        return [f"{rel}: invalid JSON ({error})"]
+    if not isinstance(parsed, dict):
+        return [f"{rel}: root JSON value must be an object"]
+
+    for key in FORBIDDEN_PI_PROJECT_KEYS:
+        if key in parsed:
+            violations.append(f"{rel}: forbidden global-only key '{key}'")
+
+    skills_entries = parsed.get("skills")
+    if not isinstance(skills_entries, list) or not skills_entries:
+        violations.append(f"{rel}: 'skills' must be a non-empty list")
+    else:
+        skill_found = False
+        for entry in skills_entries:
+            if isinstance(entry, str):
+                candidate = (settings_path.parent / entry / "gdpm" / "SKILL.md").resolve()
+                if candidate.is_file():
+                    skill_found = True
+        if not skill_found:
+            violations.append(f"{rel}: 'skills' entries do not resolve to gdpm/SKILL.md")
+    return violations
+
+
+def audit_pi_mcp(mcp_path: Path, repo_root: Path) -> list[str]:
+    violations: list[str] = []
+    rel = str(mcp_path.relative_to(repo_root)) if mcp_path.is_relative_to(repo_root) else mcp_path.name
+    try:
+        parsed = json.loads(mcp_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        return [f"{rel}: invalid JSON ({error})"]
+    if not isinstance(parsed, dict):
+        return [f"{rel}: root JSON value must be an object"]
+
+    servers = parsed.get("mcpServers")
+    if not isinstance(servers, dict) or "gdpm" not in servers:
+        violations.append(f"{rel}: missing mcpServers.gdpm entry")
+        return violations
+
+    gdpm_entry = servers["gdpm"]
+    violations.extend(audit_mcp_server_entry(rel, gdpm_entry))
+    if isinstance(gdpm_entry, dict):
+        if gdpm_entry.get("type") != "stdio":
+            violations.append(f"{rel}: mcpServers.gdpm.type must be 'stdio'")
+        exposure = gdpm_entry.get("exposure")
+        if exposure is not None and exposure not in ALLOWED_PI_EXPOSURES:
+            violations.append(f"{rel}: invalid mcpServers.gdpm.exposure {exposure!r}")
+    return violations
+
+
+def audit_dsh_overlay(
+    overlay_path: Path,
+    repo_root: Path,
+    require_read_only_preset: bool = False,
+) -> list[str]:
+    violations: list[str] = []
+    rel = str(overlay_path.relative_to(repo_root)) if overlay_path.is_relative_to(repo_root) else overlay_path.name
+    raw_text = overlay_path.read_text(encoding="utf-8")
+    if not raw_text.strip():
+        return [f"{rel}: overlay file must not be empty"]
+
+    parsed_yaml: object = None
+    yaml_available = False
+    try:
+        import yaml
+
+        yaml_available = True
+        try:
+            parsed_yaml = yaml.safe_load(raw_text)
+        except Exception as error:
+            return [f"{rel}: invalid YAML ({error})"]
+    except ImportError:
+        yaml_available = False
+
+    if yaml_available:
+        if not isinstance(parsed_yaml, list):
+            return [f"{rel}: root Cordis patch overlay must be a list"]
+        found_mcp = False
+        found_skill = False
+        found_read_only_preset = False
+        for patch in parsed_yaml:
+            if not isinstance(patch, dict):
+                continue
+            insert_items = patch.get("insert")
+            if isinstance(insert_items, list):
+                for item in insert_items:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("name") == "@deepseek-ai/dsh-mcp-client":
+                        found_mcp = True
+                        config = item.get("config")
+                        if not isinstance(config, dict):
+                            violations.append(f"{rel}: gdpm-mcp entry missing config mapping")
+                            continue
+                        if config.get("transport") != "stdio":
+                            violations.append(f"{rel}: gdpm-mcp transport must be 'stdio'")
+                        if config.get("serverName") != "gdpm":
+                            violations.append(f"{rel}: gdpm-mcp serverName must be 'gdpm'")
+                        if config.get("command") != "python3":
+                            violations.append(f"{rel}: gdpm-mcp command must be 'python3'")
+                        args = config.get("args")
+                        if not isinstance(args, list) or "scripts/gdpm_mcp_launcher.py" not in args:
+                            violations.append(f"{rel}: gdpm-mcp args must include scripts/gdpm_mcp_launcher.py")
+                        if not isinstance(args, list) or "--read-only" not in args:
+                            violations.append(f"{rel}: gdpm-mcp args must include '--read-only'")
+            if patch.get("id") == "skill-filesystem":
+                config = patch.get("config")
+                custom_dirs = config.get("customSkillDirs") if isinstance(config, dict) else None
+                if isinstance(custom_dirs, list) and "skills" in custom_dirs:
+                    found_skill = True
+            if patch.get("id") == "permission":
+                config = patch.get("config")
+                if isinstance(config, dict) and config.get("defaultPreset") == "read-only":
+                    found_read_only_preset = True
+        if not found_mcp:
+            violations.append(f"{rel}: missing @deepseek-ai/dsh-mcp-client insert entry")
+        if not found_skill:
+            violations.append(f"{rel}: missing skill-filesystem patch with customSkillDirs: [skills]")
+        if require_read_only_preset and not found_read_only_preset:
+            violations.append(f"{rel}: missing permission patch with defaultPreset: read-only")
+        return violations
+
+    if "@deepseek-ai/dsh-mcp-client" not in raw_text:
+        violations.append(f"{rel}: missing @deepseek-ai/dsh-mcp-client entry")
+    if not re.search(r"^\s*transport:\s*['\"]?stdio['\"]?\s*$", raw_text, re.MULTILINE):
+        violations.append(f"{rel}: missing transport: stdio")
+    if not re.search(r"^\s*serverName:\s*['\"]?gdpm['\"]?\s*$", raw_text, re.MULTILINE):
+        violations.append(f"{rel}: missing serverName: gdpm")
+    if not re.search(r"^\s*command:\s*['\"]?python3['\"]?\s*$", raw_text, re.MULTILINE):
+        violations.append(f"{rel}: missing command: python3")
+    if "scripts/gdpm_mcp_launcher.py" not in raw_text:
+        violations.append(f"{rel}: missing scripts/gdpm_mcp_launcher.py in args")
+    if not re.search(r"^\s*-\s*--read-only\s*$", raw_text, re.MULTILINE):
+        violations.append(f"{rel}: missing '--read-only' in args")
+    if "skill-filesystem" not in raw_text or not re.search(r"^\s*-\s*skills\s*$", raw_text, re.MULTILINE):
+        violations.append(f"{rel}: missing skill-filesystem customSkillDirs entry for 'skills'")
+    if require_read_only_preset and not re.search(
+        r"^\s*defaultPreset:\s*['\"]?read-only['\"]?\s*$", raw_text, re.MULTILINE
+    ):
+        violations.append(f"{rel}: missing defaultPreset: read-only")
+    return violations
+
+
+def audit_omp_config(omp_cfg_path: Path, repo_root: Path) -> list[str]:
+    violations: list[str] = []
+    rel = str(omp_cfg_path.relative_to(repo_root)) if omp_cfg_path.is_relative_to(repo_root) else omp_cfg_path.name
+    omp_text = omp_cfg_path.read_text(encoding="utf-8")
+    if not omp_text.strip() or ":" not in omp_text:
+        return [f"{rel}: expected non-empty YAML mapping"]
+
+    try:
+        import yaml
+
+        try:
+            parsed_yaml = yaml.safe_load(omp_text)
+        except Exception as error:
+            return [f"{rel}: invalid YAML ({error})"]
+        if not isinstance(parsed_yaml, dict):
+            return [f"{rel}: root YAML value must be a mapping"]
+        task_cfg = parsed_yaml.get("task")
+        isolation = task_cfg.get("isolation") if isinstance(task_cfg, dict) else None
+        if not isinstance(isolation, dict) or isolation.get("enabled") is not True:
+            violations.append(f"{rel}: task.isolation must be a mapping with enabled: true")
+        bash_cfg = parsed_yaml.get("bash")
+        patterns = bash_cfg.get("patterns") if isinstance(bash_cfg, dict) else None
+        has_deny = isinstance(patterns, list) and any(
+            isinstance(item, dict) and item.get("approval") == "deny" for item in patterns
+        )
+        if not has_deny:
+            violations.append(f"{rel}: bash.patterns must contain approval: deny safety entries")
+        return violations
+    except ImportError:
+        pass
+
+    if re.search(r"^\s*isolation:\s*worktree\s*$", omp_text, re.MULTILINE):
+        violations.append(f"{rel}: task.isolation must be a mapping with enabled: true, not string 'worktree'")
+    if not re.search(r"^\s*enabled:\s*true\s*$", omp_text, re.MULTILINE):
+        violations.append(f"{rel}: task.isolation.enabled must be true")
+    if not re.search(r"^\s*approval:\s*deny\s*$", omp_text, re.MULTILINE):
+        violations.append(f"{rel}: bash.patterns must contain approval: deny safety entries")
+    return violations
+
+
 def extract_script_ref(command_string: str) -> str | None:
     parts = command_string.split()
     for part in parts:
@@ -193,6 +408,44 @@ def load_json_checked(file_path: Path, repo_root: Path, violations: list[str]) -
         violations.append(f"{rel}: root JSON value must be an object")
         return None
     return parsed
+
+
+def validate_guard_hook_groups(
+    file_rel: str,
+    groups: object,
+    base_dir: Path,
+    expected_harness: str,
+    violations: list[str],
+) -> None:
+    if not isinstance(groups, list) or not groups:
+        violations.append(f"{file_rel}: missing hook groups for harness '{expected_harness}'")
+        return
+    matched_expected = False
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        for handler in group.get("hooks", []):
+            if not isinstance(handler, dict) or not isinstance(handler.get("command"), str):
+                continue
+            command_str = handler["command"]
+            script_ref = extract_script_ref(command_str)
+            if not script_ref or not (base_dir / script_ref).resolve().is_file():
+                violations.append(f"{file_rel}: hook references missing script '{script_ref}'")
+            if f"--harness {expected_harness}" in command_str:
+                matched_expected = True
+    if not matched_expected:
+        violations.append(
+            f"{file_rel}: expected command hook invoking agent_guard_hook.py with '--harness {expected_harness}'"
+        )
+
+
+def validate_guard_extension(ext_path: Path, repo_root: Path, expected_harness: str, violations: list[str]) -> None:
+    rel = str(ext_path.relative_to(repo_root))
+    text = ext_path.read_text(encoding="utf-8")
+    if "scripts" not in text or "agent_guard_hook.py" not in text:
+        violations.append(f"{rel}: must invoke scripts/agent_guard_hook.py")
+    if f'"{expected_harness}"' not in text and f"'{expected_harness}'" not in text:
+        violations.append(f"{rel}: must pass harness '{expected_harness}' to agent_guard_hook.py")
 
 
 def audit_repository(repo_root: Path) -> list[str]:
@@ -291,24 +544,48 @@ def audit_repository(repo_root: Path) -> list[str]:
         if claude_cfg is not None:
             hooks = claude_cfg.get("hooks", {})
             pre_tool_use = hooks.get("PreToolUse", []) if isinstance(hooks, dict) else []
-            hook_checked = False
-            for group in pre_tool_use:
-                if not isinstance(group, dict):
-                    continue
-                for handler in group.get("hooks", []):
-                    if isinstance(handler, dict) and isinstance(handler.get("command"), str):
-                        script_ref = extract_script_ref(handler["command"])
-                        hook_checked = True
-                        if not script_ref or not (repo_root / script_ref).resolve().is_file():
-                            violations.append(
-                                f".claude/settings.json: hook references missing script '{script_ref}'"
-                            )
-            if not hook_checked:
-                violations.append(".claude/settings.json: missing PreToolUse command hook")
+            validate_guard_hook_groups(".claude/settings.json", pre_tool_use, repo_root, "claude", violations)
 
     codex_path = repo_root / ".codex/config.toml"
     if codex_path.is_file():
         violations.extend(audit_codex_config(codex_path, repo_root))
+
+    codex_hooks_path = repo_root / ".codex/hooks.json"
+    if codex_hooks_path.is_file():
+        codex_hooks_cfg = load_json_checked(codex_hooks_path, repo_root, violations)
+        if codex_hooks_cfg is not None:
+            hooks = codex_hooks_cfg.get("hooks", {})
+            pre_tool_use = hooks.get("PreToolUse", []) if isinstance(hooks, dict) else []
+            validate_guard_hook_groups(".codex/hooks.json", pre_tool_use, repo_root, "codex", violations)
+
+    codex_agents_dir = repo_root / ".codex/agents"
+    if codex_agents_dir.is_dir():
+        for toml_path in sorted(codex_agents_dir.glob("*.toml")):
+            rel = str(toml_path.relative_to(repo_root))
+            try:
+                parsed = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+            except tomllib.TOMLDecodeError as error:
+                violations.append(f"{rel}: invalid TOML ({error})")
+                continue
+            for field in ("name", "description", "developer_instructions"):
+                if not isinstance(parsed.get(field), str) or not parsed[field].strip():
+                    violations.append(f"{rel}: missing non-empty '{field}'")
+
+    gemini_settings_path = repo_root / ".gemini/settings.json"
+    if gemini_settings_path.is_file():
+        gemini_cfg = load_json_checked(gemini_settings_path, repo_root, violations)
+        if gemini_cfg is not None:
+            hooks = gemini_cfg.get("hooks", {})
+            before_tool = hooks.get("BeforeTool", []) if isinstance(hooks, dict) else []
+            validate_guard_hook_groups(".gemini/settings.json", before_tool, repo_root, "gemini", violations)
+
+    gemini_agents_dir = repo_root / ".gemini/agents"
+    if gemini_agents_dir.is_dir():
+        for agent_path in sorted(gemini_agents_dir.glob("*.md")):
+            fm = parse_frontmatter(agent_path.read_text(encoding="utf-8"))
+            for field in ("name", "description", "tools"):
+                if not fm or not fm.get(field):
+                    violations.append(f"{agent_path.relative_to(repo_root)}: missing '{field}' frontmatter")
 
     gemini_commands_dir = repo_root / ".gemini/commands"
     if gemini_commands_dir.is_dir():
@@ -326,20 +603,38 @@ def audit_repository(repo_root: Path) -> list[str]:
 
     omp_cfg_path = repo_root / ".omp/config.yml"
     if omp_cfg_path.is_file():
-        omp_text = omp_cfg_path.read_text(encoding="utf-8")
-        if not omp_text.strip() or ":" not in omp_text:
-            violations.append(".omp/config.yml: expected non-empty YAML mapping")
-        else:
-            try:
-                import yaml
+        violations.extend(audit_omp_config(omp_cfg_path, repo_root))
 
-                parsed_yaml = yaml.safe_load(omp_text)
-                if not isinstance(parsed_yaml, dict):
-                    violations.append(".omp/config.yml: root YAML value must be a mapping")
-            except ImportError:
-                pass
-            except Exception as error:
-                violations.append(f".omp/config.yml: invalid YAML ({error})")
+    omp_ext_path = repo_root / ".omp/extensions/gdpm-guard.ts"
+    if omp_ext_path.is_file():
+        validate_guard_extension(omp_ext_path, repo_root, "omp", violations)
+
+    pi_settings_path = repo_root / ".pi/settings.json"
+    if pi_settings_path.is_file():
+        violations.extend(audit_pi_settings(pi_settings_path, repo_root))
+
+    pi_mcp_path = repo_root / ".pi/mcp.json"
+    if pi_mcp_path.is_file():
+        violations.extend(audit_pi_mcp(pi_mcp_path, repo_root))
+
+    pi_prompts_dir = repo_root / ".pi/prompts"
+    if pi_prompts_dir.is_dir():
+        for prompt_path in sorted(pi_prompts_dir.glob("*.md")):
+            fm = parse_frontmatter(prompt_path.read_text(encoding="utf-8"))
+            if not fm or not fm.get("description"):
+                violations.append(f"{prompt_path.relative_to(repo_root)}: missing 'description' frontmatter")
+
+    pi_ext_path = repo_root / ".pi/extensions/gdpm-guard.ts"
+    if pi_ext_path.is_file():
+        validate_guard_extension(pi_ext_path, repo_root, "pi", violations)
+
+    dsh_default_overlay = repo_root / ".dsh/gdpm.cordis.yml"
+    if dsh_default_overlay.is_file():
+        violations.extend(audit_dsh_overlay(dsh_default_overlay, repo_root, require_read_only_preset=False))
+
+    dsh_audit_overlay = repo_root / ".dsh/gdpm-audit.cordis.yml"
+    if dsh_audit_overlay.is_file():
+        violations.extend(audit_dsh_overlay(dsh_audit_overlay, repo_root, require_read_only_preset=True))
 
     claude_rules_dir = repo_root / ".claude/rules"
     if claude_rules_dir.is_dir():
@@ -360,7 +655,7 @@ def audit_repository(repo_root: Path) -> list[str]:
     if omp_agents_dir.is_dir():
         for agent_path in sorted(omp_agents_dir.glob("*.md")):
             fm = parse_frontmatter(agent_path.read_text(encoding="utf-8"))
-            for field in ("tools", "thinkingLevel"):
+            for field in ("name", "description", "thinking-level", "tools"):
                 if not fm or not fm.get(field):
                     violations.append(f"{agent_path.relative_to(repo_root)}: missing '{field}' frontmatter")
 
@@ -403,7 +698,7 @@ def main() -> int:
         for violation in violations:
             print(f"[agent-env] ERROR: {violation}", file=sys.stderr)
         return 1
-    print(f"[PASS] Multi-agent environment audit passed for {repo_root} (6 harnesses)")
+    print(f"[PASS] Multi-agent environment audit passed for {repo_root} (8 harnesses)")
     return 0
 
 

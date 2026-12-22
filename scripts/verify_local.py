@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reusable local verification lever for gdpm: static checks, Release build, ASan+UBSan build & T1-T75 suites."""
+"""Reusable local verification lever for gdpm: static checks, Release build, ASan+UBSan build & T1-T78 suites."""
 import argparse
 import json
 import os
@@ -165,7 +165,7 @@ def static_audit():
 
     print(
         f"[PASS] Static audit: {len(schemas)} schemas, {len(gd_files)} GDScript files, "
-        f"{len(c_funcs)} C ABI symbols, 23/23 ERR_* parity (core/catalog/skill), Agent env (6 harnesses), Docs SSOT, Git/GitHub hygiene & privacy clean"
+        f"{len(c_funcs)} C ABI symbols, 23/23 ERR_* parity (core/catalog/skill), Agent env (8 harnesses), Docs SSOT, Git/GitHub hygiene & privacy clean"
     )
 
 
@@ -200,10 +200,10 @@ def main():
     run([sys.executable, "tests/test_completeness.py"], env=clean_env, label="Run Release T51-T60")
     run([sys.executable, "tests/test_git_github_engineering.py"], env=clean_env, label="Run Release T61-T65")
     run([sys.executable, "tests/test_docs_engineering.py"], env=clean_env, label="Run Release T66-T70")
-    run([sys.executable, "tests/test_agent_environment.py"], env=clean_env, label="Run Release T71-T75")
+    run([sys.executable, "tests/test_agent_environment.py"], env=clean_env, label="Run Release T71-T78")
 
     if arguments.skip_asan:
-        print("\nRELEASE VERIFICATION GATES PASSED (Static + Release T1-T75).")
+        print("\nRELEASE VERIFICATION GATES PASSED (Static + Release T1-T78).")
         return
 
     asan_dir = Path("/tmp/gdpm_asan_verify")
@@ -233,9 +233,9 @@ def main():
     run([sys.executable, "tests/test_completeness.py"], env=asan_env, label="Run ASan+UBSan T51-T60")
     run([sys.executable, "tests/test_git_github_engineering.py"], env=asan_env, label="Run ASan+UBSan T61-T65")
     run([sys.executable, "tests/test_docs_engineering.py"], env=asan_env, label="Run ASan+UBSan T66-T70")
-    run([sys.executable, "tests/test_agent_environment.py"], env=asan_env, label="Run ASan+UBSan T71-T75")
+    run([sys.executable, "tests/test_agent_environment.py"], env=asan_env, label="Run ASan+UBSan T71-T78")
 
-    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T75 + ASan/UBSan T1-T75).")
+    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T78 + ASan/UBSan T1-T78).")
 
 
 if __name__ == "__main__":

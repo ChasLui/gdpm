@@ -16,5 +16,20 @@
       ],
       "trust": false
     }
+  },
+  "hooks": {
+    "BeforeTool": [
+      {
+        "matcher": "run_shell_command",
+        "hooks": [
+          {
+            "type": "command",
+            "name": "gdpm-safety-gate",
+            "command": "python3 scripts/agent_guard_hook.py --harness gemini",
+            "timeout": 10000
+          }
+        ]
+      }
+    ]
   }
 }

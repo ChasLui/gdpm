@@ -1,0 +1,18 @@
+{
+  "$schema": "https://pi.dev/schemas/mcp.schema.json",
+  "mcpServers": {
+    "gdpm": {
+      "type": "stdio",
+      "command": "python3",
+      "args": [
+        "scripts/gdpm_mcp_launcher.py",
+        "--project",
+        ".",
+        "--read-only"
+      ],
+      "description": "Inspect, plan, and validate Godot 4.7.2 packages and lockfiles in read-only mode",
+      "exposure": "direct",
+      "timeout": 60
+    }
+  }
+}

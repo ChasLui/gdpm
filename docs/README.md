@@ -43,7 +43,7 @@ flowchart LR
 | MCP Resources | `core_cpp/src/engine.cpp` | `5` |
 | MCP Prompts | `core_cpp/src/engine.cpp` | `4` |
 | CLI Commands | `core_cpp/targets/cli_native/main.cpp` | `18` |
-| Verification Cases (`T1–T75`) | `tests/*.py` | `75` |
+| Verification Cases (`T1–T78`) | `tests/*.py` | `78` |
 <!-- END:GDPM_GENERATED:INVARIANT_SUMMARY -->
 
 ## Specification Catalog

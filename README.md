@@ -6,7 +6,7 @@
 
 > [!NOTE]
 > **当前状态：一核十一端核心实现已落地并通过自动化测试验证（Implemented & Verified）**
-> 本仓库包含完整设计文档（`docs/`）、文档中心与 ADR（`docs/README.md`、`docs/adr/`）、SSOT 自动生成参考矩阵（`docs/reference-matrix.md`）、`llms.txt`、7 份 Draft 2020-12 JSON Schema（`schemas/v1/`）、零依赖 C++20 核心与原生二进制（`core_cpp/`：`libgdpm_core` + `gdpm` + `gdx`）、纯 GDScript 兜底插件（`addons/gdpm/`）、五语言绑定（`bindings/`：Python / Node.js / C# .NET / Rust / Go）、Docker OCI 定义（`docker/`）、AI Agent Skill（`skills/gdpm/`）、6 大 Agent Harness 环境配置（`.agents/`、`.claude/`、`.codex/`、`.gemini/`、`.omp/`、`.devcontainer/`）及全量端到端测试套件（`tests/`，`T1–T75`）。
+> 本仓库包含完整设计文档（`docs/`）、文档中心与 ADR（`docs/README.md`、`docs/adr/`）、SSOT 自动生成参考矩阵（`docs/reference-matrix.md`）、`llms.txt`、7 份 Draft 2020-12 JSON Schema（`schemas/v1/`）、零依赖 C++20 核心与原生二进制（`core_cpp/`：`libgdpm_core` + `gdpm` + `gdx`）、纯 GDScript 兜底插件（`addons/gdpm/`）、五语言绑定（`bindings/`：Python / Node.js / C# .NET / Rust / Go）、Docker OCI 定义（`docker/`）、AI Agent Skill（`skills/gdpm/`）、8 大 Agent Harness 环境配置（`.agents/`、`.claude/`、`.codex/`、`.gemini/`、`.omp/`、`.pi/`、`.dsh/`、`.devcontainer/`）及全量端到端测试套件（`tests/`，`T1–T78`）。
 >
 > **一键初始化本地 Git 钩子与工程配置**：
 >
@@ -14,7 +14,7 @@
 > python3 scripts/install_git_hooks.py
 > ```
 >
-> **快速构建与全量验证（静态/文档/Agent/Git-GitHub 门禁 + Release 75 组测试 + ASan/UBSan 内存安全实测）**：
+> **快速构建与全量验证（静态/文档/Agent/Git-GitHub 门禁 + Release 78 组测试 + ASan/UBSan 内存安全实测）**：
 >
 > ```bash
 > python3 scripts/verify_local.py

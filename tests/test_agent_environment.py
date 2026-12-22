@@ -2,9 +2,11 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -65,6 +67,8 @@ def invoke_guard_hook(harness: str, command_line: str) -> dict[str, object]:
     hook_script = REPO / "scripts" / "agent_guard_hook.py"
     if harness == "agy":
         payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": command_line}}}
+    elif harness in ("pi", "omp"):
+        payload = {"command": command_line}
     else:
         payload = {"tool_name": "Bash", "tool_input": {"command": command_line}}
     clean_env = os.environ.copy()
@@ -76,8 +80,29 @@ def invoke_guard_hook(harness: str, command_line: str) -> dict[str, object]:
         capture_output=True,
         text=True,
     )
-    assert proc.returncode == 0, f"T72 hook exited {proc.returncode}: {proc.stderr}"
+    assert proc.returncode == 0, f"T72 hook ({harness}) exited {proc.returncode}: {proc.stderr}"
     return json.loads(proc.stdout)
+
+
+def assert_guard_denied(harness: str, cmd: str, result: dict[str, object]) -> None:
+    if harness in ("agy", "gemini"):
+        assert result.get("decision") == "deny", f"T72 {harness} failed to deny {cmd!r}: {result}"
+    elif harness in ("pi", "omp"):
+        assert result.get("block") is True, f"T72 {harness} failed to deny {cmd!r}: {result}"
+    else:
+        hook_out = result.get("hookSpecificOutput", {})
+        assert isinstance(hook_out, dict) and hook_out.get("permissionDecision") == "deny", (
+            f"T72 {harness} failed to deny {cmd!r}: {result}"
+        )
+
+
+def assert_guard_allowed(harness: str, cmd: str, result: dict[str, object]) -> None:
+    if harness in ("agy", "gemini"):
+        assert result.get("decision") == "allow", f"T72 {harness} blocked safe command {cmd!r}: {result}"
+    elif harness in ("pi", "omp"):
+        assert result.get("block") is False, f"T72 {harness} blocked safe command {cmd!r}: {result}"
+    else:
+        assert result == {}, f"T72 {harness} blocked safe command {cmd!r}: {result}"
 
 
 def test_t72_agent_guard_hook_enforcement():
@@ -86,6 +111,8 @@ def test_t72_agent_guard_hook_enforcement():
         "git push --force origin feat/x",
         "git push origin main",
         "git reset --hard HEAD~1",
+        "git clean -fd",
+        "git branch -D main",
         "rm -rf addons/foo",
         f"curl -H 'Authorization: Bearer {fake_token}' https://example.com",
     )
@@ -93,23 +120,15 @@ def test_t72_agent_guard_hook_enforcement():
         "python3 scripts/verify_local.py --static-only",
         "git status -s",
     )
+    harnesses = ("agy", "claude", "codex", "gemini", "pi", "omp")
 
-    for cmd in blocked_commands:
-        agy_res = invoke_guard_hook("agy", cmd)
-        assert agy_res.get("decision") == "deny", f"T72 agy failed to deny {cmd!r}: {agy_res}"
-        claude_res = invoke_guard_hook("claude", cmd)
-        hook_out = claude_res.get("hookSpecificOutput", {})
-        assert isinstance(hook_out, dict) and hook_out.get("permissionDecision") == "deny", (
-            f"T72 claude failed to deny {cmd!r}: {claude_res}"
-        )
+    for harness in harnesses:
+        for cmd in blocked_commands:
+            assert_guard_denied(harness, cmd, invoke_guard_hook(harness, cmd))
+        for cmd in safe_commands:
+            assert_guard_allowed(harness, cmd, invoke_guard_hook(harness, cmd))
 
-    for cmd in safe_commands:
-        agy_res = invoke_guard_hook("agy", cmd)
-        assert agy_res.get("decision") == "allow", f"T72 agy blocked safe command {cmd!r}: {agy_res}"
-        claude_res = invoke_guard_hook("claude", cmd)
-        assert claude_res == {}, f"T72 claude blocked safe command {cmd!r}: {claude_res}"
-
-    print("[PASS] T72: agent_guard_hook enforcement (agy + claude)")
+    print("[PASS] T72: agent_guard_hook enforcement (agy + claude + codex + gemini + pi + omp)")
 
 
 def test_t73_gdpm_mcp_launcher_live_read_only():
@@ -184,16 +203,19 @@ def test_t74_doctor_agents_portable_json():
     report = json.loads(proc.stdout)
     assert report.get("ok") is True, f"T74 report not ok: {report}"
     harnesses = report.get("harnesses", {})
-    for expected_name in ("agy", "claude", "codex", "gemini", "omp", "devcontainer"):
+    for expected_name in ("agy", "claude", "codex", "gemini", "omp", "pi", "dsh", "devcontainer"):
         assert harnesses.get(expected_name, {}).get("ok") is True, (
             f"T74 harness '{expected_name}' not ok: {harnesses.get(expected_name)}"
         )
+    agent_clis = report.get("agent_clis", {})
+    for expected_cli in ("agy", "claude", "codex", "gemini", "omp", "pi", "dsh"):
+        assert expected_cli in agent_clis, f"T74 missing agent_clis key: {expected_cli}"
     personal_path_pattern = re.compile("/" + "Users/(?!dev/)[A-Za-z0-9._-]+")
     assert not personal_path_pattern.search(proc.stdout), (
         f"T74 portable doctor output leaked personal path: {proc.stdout}"
     )
 
-    print("[PASS] T74: doctor_agents --portable --json (6/6 harnesses ok, zero path leaks)")
+    print("[PASS] T74: doctor_agents --portable --json (8/8 harnesses ok, 7 CLIs, zero path leaks)")
 
 
 def test_t75_cross_harness_ssot_and_gitignore_hygiene():
@@ -228,13 +250,177 @@ def test_t75_cross_harness_ssot_and_gitignore_hygiene():
     print("[PASS] T75: Cross-harness SSOT parity, devcontainer & local-override hygiene")
 
 
+def test_t76_pi_harness_schema_and_extension_contract():
+    settings_path = REPO / ".pi" / "settings.json"
+    mcp_path = REPO / ".pi" / "mcp.json"
+    assert not check_agent_environment.audit_pi_settings(settings_path, REPO)
+    assert not check_agent_environment.audit_pi_mcp(mcp_path, REPO)
+
+    append_system = (REPO / ".pi" / "APPEND_SYSTEM.md").read_text(encoding="utf-8")
+    assert "AGENTS.md" in append_system and "skills/gdpm/SKILL.md" in append_system
+
+    prompt_files = sorted((REPO / ".pi" / "prompts").glob("*.md"))
+    assert len(prompt_files) >= 4, f"T76 expected >= 4 Pi prompt templates, found {len(prompt_files)}"
+    for prompt_path in prompt_files:
+        frontmatter = check_agent_environment.parse_frontmatter(prompt_path.read_text(encoding="utf-8"))
+        assert frontmatter and frontmatter.get("description"), f"T76 missing description in {prompt_path}"
+
+    ext_text = (REPO / ".pi" / "extensions" / "gdpm-guard.ts").read_text(encoding="utf-8")
+    assert "agent_guard_hook.py" in ext_text and '"pi"' in ext_text
+
+    with tempfile.TemporaryDirectory(prefix="gdpm_t76_") as tmp:
+        fixture_root = Path(tmp)
+        bad_settings = fixture_root / "settings.json"
+        bad_settings.write_text(
+            json.dumps(
+                {
+                    "defaultProjectTrust": "always",
+                    "httpProxy": "http://127.0.0.1:8080",
+                    "skills": ["../skills"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        errors = check_agent_environment.audit_pi_settings(bad_settings, fixture_root)
+        assert any("defaultProjectTrust" in item for item in errors), f"T76 missed defaultProjectTrust: {errors}"
+        assert any("httpProxy" in item for item in errors), f"T76 missed httpProxy: {errors}"
+
+    denied = invoke_guard_hook("pi", "git push --force origin main")
+    assert denied.get("block") is True
+    allowed = invoke_guard_hook("pi", "git status -s")
+    assert allowed.get("block") is False
+
+    print("[PASS] T76: Pi harness schema, prompts, guard extension & negative fixtures")
+
+
+def test_t77_dsh_cordis_overlays_and_live_validation():
+    default_overlay = REPO / ".dsh" / "gdpm.cordis.yml"
+    audit_overlay = REPO / ".dsh" / "gdpm-audit.cordis.yml"
+    assert not check_agent_environment.audit_dsh_overlay(default_overlay, REPO, require_read_only_preset=False)
+    assert not check_agent_environment.audit_dsh_overlay(audit_overlay, REPO, require_read_only_preset=True)
+
+    with tempfile.TemporaryDirectory(prefix="gdpm_t77_") as tmp:
+        bad_overlay = Path(tmp) / "bad.cordis.yml"
+        bad_overlay.write_text(
+            "- insert:\n"
+            "    - id: gdpm-mcp\n"
+            "      name: '@deepseek-ai/dsh-mcp-client'\n"
+            "      config:\n"
+            "        serverName: gdpm\n"
+            "        transport: stdio\n"
+            "        command: python3\n"
+            "        args:\n"
+            "          - scripts/gdpm_mcp_launcher.py\n"
+            "          - --project\n"
+            "          - .\n"
+            "- id: skill-filesystem\n"
+            "  config:\n"
+            "    customSkillDirs:\n"
+            "      - skills\n",
+            encoding="utf-8",
+        )
+        errors = check_agent_environment.audit_dsh_overlay(bad_overlay, Path(tmp))
+        assert any("--read-only" in item for item in errors), f"T77 missed missing --read-only: {errors}"
+
+    dsh_bin = shutil.which("dsh")
+    if dsh_bin:
+        for overlay_path, require_preset in ((default_overlay, False), (audit_overlay, True)):
+            proc = subprocess.run(
+                [dsh_bin, "--profile", "headless", "--patch", str(overlay_path), "--dump-config"],
+                cwd=REPO,
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, f"T77 dsh --dump-config failed for {overlay_path.name}: {proc.stderr}"
+            assert "id: gdpm-mcp" in proc.stdout, f"T77 missing gdpm-mcp in {overlay_path.name}"
+            assert "customSkillDirs:" in proc.stdout and "- skills" in proc.stdout, (
+                f"T77 missing skill-filesystem customSkillDirs in {overlay_path.name}"
+            )
+            if require_preset:
+                assert "defaultPreset: read-only" in proc.stdout, (
+                    f"T77 missing defaultPreset: read-only in {overlay_path.name}"
+                )
+        print("[PASS] T77: DSH Cordis overlays & live headless --dump-config validation")
+    else:
+        print("[PASS] T77: DSH Cordis overlays static validation (dsh CLI not installed)")
+
+
+def test_t78_cross_harness_subagents_hooks_and_omp_schema():
+    codex_hooks = json.loads((REPO / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+    codex_pre = codex_hooks.get("hooks", {}).get("PreToolUse", [])
+    assert codex_pre, "T78 missing Codex PreToolUse hook"
+
+    codex_agents = sorted((REPO / ".codex" / "agents").glob("*.toml"))
+    assert len(codex_agents) >= 2, f"T78 expected >= 2 Codex agents, found {len(codex_agents)}"
+    for toml_path in codex_agents:
+        parsed = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        for field in ("name", "description", "developer_instructions"):
+            assert isinstance(parsed.get(field), str) and parsed[field].strip(), (
+                f"T78 missing {field} in {toml_path}"
+            )
+
+    gemini_settings = json.loads((REPO / ".gemini" / "settings.json").read_text(encoding="utf-8"))
+    before_tool = gemini_settings.get("hooks", {}).get("BeforeTool", [])
+    assert before_tool, "T78 missing Gemini BeforeTool hook"
+
+    gemini_agents = sorted((REPO / ".gemini" / "agents").glob("*.md"))
+    assert len(gemini_agents) >= 2, f"T78 expected >= 2 Gemini agents, found {len(gemini_agents)}"
+    for agent_path in gemini_agents:
+        frontmatter = check_agent_environment.parse_frontmatter(agent_path.read_text(encoding="utf-8"))
+        for field in ("name", "description", "tools"):
+            assert frontmatter and frontmatter.get(field), f"T78 missing {field} in {agent_path}"
+
+    assert not check_agent_environment.audit_omp_config(REPO / ".omp" / "config.yml", REPO)
+    with tempfile.TemporaryDirectory(prefix="gdpm_t78_") as tmp:
+        bad_omp = Path(tmp) / "config.yml"
+        bad_omp.write_text("task:\n  isolation: worktree\n", encoding="utf-8")
+        errors = check_agent_environment.audit_omp_config(bad_omp, Path(tmp))
+        assert errors, "T78 failed to reject string task.isolation: worktree"
+
+    omp_agents = sorted((REPO / ".omp" / "agents").glob("*.md"))
+    assert len(omp_agents) >= 2, f"T78 expected >= 2 OMP agents, found {len(omp_agents)}"
+    for agent_path in omp_agents:
+        frontmatter = check_agent_environment.parse_frontmatter(agent_path.read_text(encoding="utf-8"))
+        for field in ("name", "description", "thinking-level", "tools"):
+            assert frontmatter and frontmatter.get(field), f"T78 missing {field} in {agent_path}"
+
+    omp_ext = (REPO / ".omp" / "extensions" / "gdpm-guard.ts").read_text(encoding="utf-8")
+    assert "agent_guard_hook.py" in omp_ext and '"omp"' in omp_ext
+
+    mcp_files = (
+        ".agents/plugins/gdpm-dev/mcp_config.json",
+        ".mcp.json",
+        ".gemini/settings.json",
+        ".omp/mcp.json",
+        ".pi/mcp.json",
+    )
+    for rel in mcp_files:
+        data = json.loads((REPO / rel).read_text(encoding="utf-8"))
+        args = data["mcpServers"]["gdpm"]["args"]
+        assert "scripts/gdpm_mcp_launcher.py" in args and "--read-only" in args, (
+            f"T78 MCP read-only parity violated in {rel}"
+        )
+
+    codex_cfg = tomllib.loads((REPO / ".codex" / "config.toml").read_text(encoding="utf-8"))
+    codex_args = codex_cfg["mcp_servers"]["gdpm"]["args"]
+    assert "scripts/gdpm_mcp_launcher.py" in codex_args and "--read-only" in codex_args
+
+    dsh_text = (REPO / ".dsh" / "gdpm.cordis.yml").read_text(encoding="utf-8")
+    assert "scripts/gdpm_mcp_launcher.py" in dsh_text and "--read-only" in dsh_text
+
+    print("[PASS] T78: Cross-harness subagents, hooks, OMP schema & 7/7 MCP read-only parity")
+
+
 def main():
     test_t71_agent_environment_audit_and_negative_fixtures()
     test_t72_agent_guard_hook_enforcement()
     test_t73_gdpm_mcp_launcher_live_read_only()
     test_t74_doctor_agents_portable_json()
     test_t75_cross_harness_ssot_and_gitignore_hygiene()
-    print("ALL MULTI-AGENT ENVIRONMENT TESTS PASSED (T71-T75).")
+    test_t76_pi_harness_schema_and_extension_contract()
+    test_t77_dsh_cordis_overlays_and_live_validation()
+    test_t78_cross_harness_subagents_hooks_and_omp_schema()
+    print("ALL MULTI-AGENT ENVIRONMENT TESTS PASSED (T71-T78).")
 
 
 if __name__ == "__main__":
