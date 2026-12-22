@@ -192,7 +192,8 @@ public:
         const JsonValue& manifest,
         const JsonValue& existing_lock,
         bool prefer_lock,
-        bool offline
+        bool offline,
+        const std::set<std::string>& update_targets = {}
     ) {
         ResolveOutput out;
         auto host_sv = SemVer::parse(host_godot_version_).value_or(SemVer{4, 7, 2, ""});
@@ -582,24 +583,15 @@ public:
         seed_map("dev_dependencies", true);
         if (!out.ok) return out;
 
-        // 2. Iterative flat convergence with diamond intersection, cycle detection & overrides
         std::set<std::string> expanded_version_key;
         int guard_iters = 0;
         while (!queue.empty() && ++guard_iters < 1000) {
             std::string pkg_id = queue.front();
             queue.pop_front();
 
-            // Determine registry URL
             std::string alias = "default";
             if (root_specs.count(pkg_id)) alias = root_specs[pkg_id].get_string("registry", "default");
-            if (!registries.contains(alias)) {
-                out.ok = false; out.exit_code = 2; out.error_code = "ERR_MANIFEST_INVALID";
-                out.error_message = "Missing registry '" + alias + "' for transitive package '" + pkg_id + "'";
-                return out;
-            }
-            std::string reg_url = registries.get_string(alias);
 
-            // Check root override
             bool is_overridden = false;
             std::optional<SemVerRange> override_range;
             if (overrides.is_object() && overrides.contains(pkg_id)) {
@@ -607,8 +599,135 @@ public:
                 if (ov.is_string()) {
                     override_range = SemVerRange::parse(ov.as_string());
                     is_overridden = true;
+                } else if (ov.is_object()) {
+                    std::string ov_source = ov.get_string("source", "registry");
+                    if (ov_source == "local") {
+                        std::string ov_rel = ov.get_string("path");
+                        fs::path ov_abs = fs::weakly_canonical(project_root / ov_rel);
+                        if (!fs::exists(ov_abs)) {
+                            out.ok = false; out.exit_code = 6;
+                            out.error_code = "ERR_LOCAL_DEP_MISSING";
+                            out.error_message = "Local override path not found for '" + pkg_id + "': " + ov_abs.string();
+                            return out;
+                        }
+                        ResolvedPackage rp;
+                        rp.pkg_id = pkg_id;
+                        rp.source = "local";
+                        rp.version = "0.0.0-local";
+                        rp.local_path = ov_rel;
+                        rp.abs_local_path = ov_abs;
+                        rp.link = ov.get_bool("link", false);
+                        rp.auto_enable = ov.get_bool("auto_enable", root_specs.count(pkg_id) ? root_specs[pkg_id].get_bool("auto_enable", false) : false);
+                        rp.overridden = true;
+                        rp.is_dev = !is_prod_reachable[pkg_id];
+                        out.packages[pkg_id] = rp;
+                        out.warnings.push_back("Override for '" + pkg_id + "' redirects to local path '" + ov_rel + "'");
+                        std::string local_raw;
+                        if (read_file_text(ov_abs / "godot.json", local_raw)) {
+                            try {
+                                JsonValue local_manifest = parse_json(local_raw);
+                                if (local_manifest.contains("dependencies") && local_manifest.at_or_null("dependencies").is_object()) {
+                                    for (const auto& [sub_id, sub_spec] : local_manifest.at_or_null("dependencies").as_object()) {
+                                        if (is_prod_reachable[pkg_id]) is_prod_reachable[sub_id] = true;
+                                        else if (!is_prod_reachable.count(sub_id)) is_prod_reachable[sub_id] = false;
+                                        if (sub_spec.get_string("source", "registry") == "registry") {
+                                            std::string sub_range_str = sub_spec.get_string("version");
+                                            auto sub_range = SemVerRange::parse(sub_range_str);
+                                            if (sub_range) {
+                                                constraints[sub_id].push_back({pkg_id, sub_range_str, *sub_range});
+                                                out.packages[pkg_id].dependencies.as_object_mut()[sub_id] = sub_range_str;
+                                                queue.push_back(sub_id);
+                                            }
+                                        }
+                                    }
+                                }
+                            } catch (...) {}
+                        }
+                        continue;
+                    }
+                    if (ov_source == "github") {
+                        std::string ov_repo = ov.get_string("repo");
+                        std::string ov_ver_str = ov.get_string("version");
+                        auto ov_range = SemVerRange::parse(ov_ver_str);
+                        if (!ov_range || ov_repo.empty()) {
+                            out.ok = false; out.exit_code = 2;
+                            out.error_code = "ERR_MANIFEST_INVALID";
+                            out.error_message = "Invalid github override for '" + pkg_id + "'";
+                            return out;
+                        }
+                        if (offline && existing_lock.is_object() && existing_lock.at_or_null("packages").contains(pkg_id)) {
+                            const auto& lp = existing_lock.at_or_null("packages").at_or_null(pkg_id);
+                            ResolvedPackage rp;
+                            rp.pkg_id = pkg_id; rp.source = "github"; rp.version = lp.get_string("version");
+                            rp.github_repo = ov_repo;
+                            rp.github_tag = lp.at_or_null("resolved_from").get_string("tag");
+                            rp.download_url = lp.at_or_null("download").get_string("url");
+                            rp.archive_sha256 = lp.at_or_null("download").get_string("archive_sha256");
+                            rp.strip_single_root = true;
+                            rp.subfolder = ov.get_string("subfolder", "");
+                            rp.overridden = true;
+                            rp.is_dev = !is_prod_reachable[pkg_id];
+                            out.packages[pkg_id] = std::move(rp);
+                            continue;
+                        }
+                        std::string api_url = "https://api.github.com/repos/" + ov_repo + "/releases?per_page=100";
+                        std::map<std::string, std::string> gh_hdrs = {{"Accept", "application/vnd.github+json"}};
+                        if (!github_token_.empty()) gh_hdrs["Authorization"] = "Bearer " + github_token_;
+                        auto resp = http_get(api_url, gh_hdrs, "", mirrors_, timeout_sec_, "", max_retries_, http_cache_dir_);
+                        if (!resp.error.empty() || resp.status_code != 200) {
+                            out.ok = false; out.exit_code = 4;
+                            out.error_code = (resp.status_code == 404) ? "ERR_REGISTRY_NOT_FOUND" : "ERR_NETWORK_TIMEOUT";
+                            out.error_message = "GitHub override API failed for " + ov_repo + ": " + resp.error;
+                            return out;
+                        }
+                        JsonValue rels = parse_json(resp.body);
+                        std::string best_ver, best_tag, best_dl;
+                        SemVer best_sv;
+                        bool found_gh = false;
+                        if (rels.is_array()) {
+                            for (const auto& rel : rels.as_array()) {
+                                if (rel.get_bool("draft", false)) continue;
+                                std::string tag = rel.get_string("tag_name");
+                                auto sv = SemVer::parse(tag);
+                                if (!sv || !ov_range->matches(*sv)) continue;
+                                if (!found_gh || *sv > best_sv) {
+                                    found_gh = true; best_sv = *sv; best_tag = tag;
+                                    best_ver = (!tag.empty() && (tag[0] == 'v' || tag[0] == 'V')) ? tag.substr(1) : tag;
+                                    best_dl = "https://github.com/" + ov_repo + "/archive/refs/tags/" + tag + ".zip";
+                                }
+                            }
+                        }
+                        if (!found_gh) {
+                            out.ok = false; out.exit_code = 3;
+                            out.error_code = "ERR_SEMVER_CONFLICT";
+                            out.error_message = "No matching GitHub release for override '" + pkg_id + "' in " + ov_repo;
+                            return out;
+                        }
+                        ResolvedPackage rp;
+                        rp.pkg_id = pkg_id; rp.source = "github"; rp.version = best_ver;
+                        rp.github_repo = ov_repo; rp.github_tag = best_tag;
+                        rp.download_url = best_dl; rp.strip_single_root = true;
+                        rp.subfolder = ov.get_string("subfolder", "");
+                        rp.overridden = true;
+                        rp.is_dev = !is_prod_reachable[pkg_id];
+                        out.packages[pkg_id] = std::move(rp);
+                        out.warnings.push_back("Override for '" + pkg_id + "' redirects to github:" + ov_repo + "@" + best_ver);
+                        continue;
+                    }
+                    if (ov_source == "registry") {
+                        if (ov.contains("registry")) alias = ov.get_string("registry");
+                        if (ov.contains("version")) override_range = SemVerRange::parse(ov.get_string("version"));
+                        is_overridden = true;
+                    }
                 }
             }
+
+            if (!registries.contains(alias)) {
+                out.ok = false; out.exit_code = 2; out.error_code = "ERR_MANIFEST_INVALID";
+                out.error_message = "Missing registry '" + alias + "' for transitive package '" + pkg_id + "'";
+                return out;
+            }
+            std::string reg_url = registries.get_string(alias);
 
             if (offline) {
                 // Offline resolution reuses locked package AND recursively enqueues its transitive dependencies
@@ -653,9 +772,9 @@ public:
                 return out;
             }
 
-            // Prefer locked version if it satisfies all current constraints
+            bool should_prefer_lock = prefer_lock || (!update_targets.empty() && !update_targets.count(pkg_id));
             std::string locked_ver;
-            if (prefer_lock && existing_lock.is_object() && existing_lock.at_or_null("packages").contains(pkg_id)) {
+            if (should_prefer_lock && existing_lock.is_object() && existing_lock.at_or_null("packages").contains(pkg_id)) {
                 locked_ver = existing_lock.at_or_null("packages").at_or_null(pkg_id).get_string("version");
             }
 
@@ -791,13 +910,16 @@ public:
                     if (!trng) continue;
 
                     std::string t_orig = "registry:" + reg_url;
-                    if (source_origin.count(tdep) && source_origin[tdep] != t_orig) {
+                    bool target_has_override = overrides.is_object() && overrides.contains(tdep);
+                    if (!target_has_override && source_origin.count(tdep) && source_origin[tdep] != t_orig) {
                         out.ok = false; out.exit_code = 3;
                         out.error_code = "ERR_SOURCE_CONFLICT";
                         out.error_message = "Transitive source conflict for '" + tdep + "': " + source_origin[tdep] + " vs " + t_orig;
                         return out;
                     }
-                    source_origin[tdep] = t_orig;
+                    if (!target_has_override) {
+                        source_origin[tdep] = t_orig;
+                    }
 
                     // dev_dependencies promotion: if parent is prod, child becomes prod!
                     if (is_prod_reachable[pkg_id]) {

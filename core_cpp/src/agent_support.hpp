@@ -11,6 +11,9 @@
 #include <vector>
 #if !defined(_WIN32)
 #include <unistd.h>
+#else
+#include <cstdio>
+#include <io.h>
 #endif
 
 namespace gdpm {
@@ -447,7 +450,7 @@ inline bool is_interactive_stdin() {
 #if !defined(_WIN32)
     return ::isatty(STDIN_FILENO) != 0;
 #else
-    return false;
+    return ::_isatty(::_fileno(stdin)) != 0;
 #endif
 }
 

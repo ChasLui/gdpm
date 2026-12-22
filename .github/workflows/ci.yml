@@ -17,5 +17,5 @@ jobs:
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ninja-build libcurl4-openssl-dev zlib1g-dev
-      - name: Run Full Verification Gate (Static + Release T1-T50 + ASan/UBSan T1-T50)
+      - name: Run Full Verification Gate (Static + Release T1-T60 + ASan/UBSan T1-T60)
         run: python3 scripts/verify_local.py

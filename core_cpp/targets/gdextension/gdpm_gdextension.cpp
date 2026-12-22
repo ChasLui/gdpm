@@ -20,11 +20,20 @@ protected:
     static void _bind_methods() {
         ClassDB::bind_method(D_METHOD("exec_command", "req_json"), &GdpmCore::exec_command);
         ClassDB::bind_method(D_METHOD("abi_version"), &GdpmCore::abi_version);
+        ClassDB::bind_method(D_METHOD("core_version"), &GdpmCore::core_version);
+        ClassDB::bind_method(D_METHOD("cancel"), &GdpmCore::cancel);
     }
 public:
     GdpmCore() { ctx_ = gdpm_ctx_create("{}"); }
     ~GdpmCore() override { gdpm_ctx_destroy(ctx_); }
     int abi_version() const { return static_cast<int>(gdpm_abi_version()); }
+    String core_version() const {
+        const char* ver = gdpm_core_version();
+        return String::utf8(ver ? ver : "");
+    }
+    void cancel() {
+        if (ctx_) gdpm_cancel(ctx_);
+    }
     String exec_command(const String& req_json) {
         CharString utf8 = req_json.utf8();
         gdpm_result_t r = gdpm_exec_command(ctx_, utf8.get_data(), nullptr, nullptr);

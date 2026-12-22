@@ -73,9 +73,10 @@ struct GdpmRcConfig {
 
     static GdpmRcConfig load(const fs::path& project_root) {
         GdpmRcConfig cfg;
-        // Lowest precedence: user global ~/.gdpmrc
         if (const char* home = std::getenv("HOME"); home && *home) {
             cfg.load_file(fs::path(home) / ".gdpmrc");
+        } else if (const char* user_profile = std::getenv("USERPROFILE"); user_profile && *user_profile) {
+            cfg.load_file(fs::path(user_profile) / ".gdpmrc");
         }
         // Higher precedence: project local .gdpmrc
         cfg.load_file(project_root / ".gdpmrc");

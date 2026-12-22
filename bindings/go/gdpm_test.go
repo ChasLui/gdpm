@@ -28,6 +28,10 @@ func TestClientParity(t *testing.T) {
 		return
 	}
 
+	schemaCode, schemaEnv := client.Schema(context.Background(), "godot", "jsonschema")
+	if schemaCode != 0 || !strings.Contains(schemaEnv, "urn:gdpm:schema:v1:godot") {
+		t.Fatalf("Schema failed: code=%d env=%s", schemaCode, schemaEnv)
+	}
 	project := os.Getenv("GDPM_TEST_PROJECT")
 	if project == "" {
 		return
@@ -35,6 +39,10 @@ func TestClientParity(t *testing.T) {
 	code, env := client.List(context.Background(), project)
 	if code != 0 {
 		t.Fatalf("List failed: code=%d env=%s", code, env)
+	}
+	valCode, valEnv := client.Validate(context.Background(), project, project+"/godot.json")
+	if valCode != 0 {
+		t.Fatalf("Validate failed: code=%d env=%s", valCode, valEnv)
 	}
 	expectedHash := os.Getenv("GDPM_EXPECTED_MANIFEST_HASH")
 	if expectedHash != "" && !strings.Contains(env, expectedHash) {
