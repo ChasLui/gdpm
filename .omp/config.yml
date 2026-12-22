@@ -1,2 +1,23 @@
+skills:
+  enableSkillCommands: true
+mcp:
+  shared: true
 task:
-  isolation: worktree
+  isolation:
+    enabled: true
+    apply: true
+    merge: patch
+bash:
+  patterns:
+    - match: "git push --force*"
+      approval: deny
+    - match: "git push -f*"
+      approval: deny
+    - match: "git reset --hard*"
+      approval: deny
+    - match: "git clean -f*"
+      approval: deny
+    - match: "git branch -D main*"
+      approval: deny
+    - match: "rm -rf addons*"
+      approval: deny

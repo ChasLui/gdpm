@@ -43,4 +43,7 @@ bindings/rust/Cargo.lock
 .codex/*.local.toml
 .omp/*.local.yml
 .agents/*.local.json
+.pi/settings.local.json
+.pi/mcp.local.json
+.dsh/*.local.yml
 CLAUDE.local.md

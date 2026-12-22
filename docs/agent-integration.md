@@ -206,22 +206,24 @@ skills/gdpm/
 
 ---
 
-## 7. 多 Harness 仓库级 Agent 环境工程（6 大平台统一接入）
+## 7. 多 Harness 仓库级 Agent 环境工程（8 大平台统一接入）
 
-仓库为 6 类 AI Agent 与开发容器提供开箱即用、零重复逻辑、默认最小权限（`--read-only`）的共享配置，并由 `scripts/` 下 4 个零依赖脚本统一驱动与校验：
+仓库为 8 类 AI Agent 与开发容器提供开箱即用、零重复逻辑、默认最小权限（`--read-only`）的共享配置，并由 `scripts/` 下 4 个零依赖脚本统一驱动与校验：
 
 | Harness | 仓库配置入口 | 关键能力 |
 | --- | --- | --- |
 | **Antigravity (`agy`)** | `.agents/skills.json`, `.agents/plugins.json`, `.agents/hooks.json`, `.agents/rules/`, `.agents/plugins/gdpm-dev/` | 自动发现 `skills/gdpm/`、插件化 MCP 与 `PreToolUse` 安全守卫钩子 |
 | **Claude Code (`claude`)** | `CLAUDE.md`, `.mcp.json`, `.claude/settings.json`, `.claude/rules/`, `.claude/agents/`, `.claude/commands/` | 路径作用域规则、最小权限白/黑名单、专用只读审查 Subagents 与快捷命令 |
-| **OpenAI Codex (`codex`)** | `.codex/config.toml` | `workspace-write` 沙箱（禁网）、`on-request` 审批、`audit`/`ci` Profiles |
-| **Gemini CLI (`gemini`)** | `GEMINI.md`, `.gemini/settings.json`, `.gemini/commands/*.toml` | 统一指令入口、非信任默认 MCP 与自定义 TOML 命令 |
-| **Oh My Pi (`omp`)** | `.omp/config.yml`, `.omp/mcp.json`, `.omp/rules/`, `.omp/agents/` | Worktree 任务隔离、常驻护栏规则与角色化 Subagents |
+| **OpenAI Codex (`codex`)** | `.codex/config.toml`, `.codex/hooks.json`, `.codex/agents/*.toml` | `workspace-write` 沙箱（禁网）、`on-request` 审批、`audit`/`ci` Profiles、`PreToolUse` 钩子与 TOML Subagents |
+| **Gemini CLI (`gemini`)** | `GEMINI.md`, `.gemini/settings.json`, `.gemini/agents/*.md`, `.gemini/commands/*.toml` | 统一指令入口、非信任默认 MCP、`BeforeTool` 安全钩子、专用 Subagents 与 TOML 命令 |
+| **Oh My Pi (`omp`)** | `.omp/config.yml`, `.omp/mcp.json`, `.omp/rules/`, `.omp/agents/`, `.omp/extensions/gdpm-guard.ts` | Worktree 任务隔离（`task.isolation.enabled: true`）、`bash.patterns` 拒绝规则、`tool_call` 守卫扩展与角色化 Subagents |
+| **Pi (`pi`)** | `.pi/settings.json`, `.pi/mcp.json`, `.pi/APPEND_SYSTEM.md`, `.pi/prompts/*.md`, `.pi/extensions/gdpm-guard.ts` | Project-trust 安全配置、`codemode` 工具模式、直连只读 MCP、Prompt 模板与 `tool_call` 守卫扩展 |
+| **DeepSeek Harness (`dsh`)** | `.dsh/gdpm.cordis.yml`, `.dsh/gdpm-audit.cordis.yml` | 可通过 `dsh --profile headless --patch .dsh/gdpm.cordis.yml` 挂载的 Cordis 覆盖层（审计层默认 `read-only` preset） |
 | **Dev Container** | `.devcontainer/devcontainer.json` | 非 root `vscode` 用户、预装 Ninja/libcurl/zlib、自动安装 Git 钩子与静态门禁 |
 
 共享支撑脚本：
 
-- `scripts/gdpm_mcp_launcher.py`：跨 6 大平台统一的 stdio MCP 启动器（默认 `--read-only`，自动定位 `build/gdpm` 或 `GDPM_BIN`）。
-- `scripts/agent_guard_hook.py`：统一 `PreToolUse` 安全守卫（支持 `--harness agy|claude`，拦截强推、直推 `main`、`reset --hard`、裸 `rm -rf addons/` 与命令行明文凭据）。
-- `scripts/doctor_agents.py`：环境就绪体检工具（`--portable --json` 脱敏输出工具链、二进制、Git 钩子与 6 套配置状态）。
-- `scripts/check_agent_environment.py`：零依赖静态契约审计器（已接入 `scripts/verify_local.py`、`ci.yml` 与 `T71–T75`）。
+- `scripts/gdpm_mcp_launcher.py`：跨 7 大 MCP 平台统一的 stdio MCP 启动器（默认 `--read-only`，自动定位 `build/gdpm` 或 `GDPM_BIN`）。
+- `scripts/agent_guard_hook.py`：统一 `PreToolUse` / `BeforeTool` / `tool_call` 安全守卫（支持 `--harness agy|claude|codex|gemini|pi|omp`，拦截强推、直推 `main`、`reset --hard`、`clean -fd`、`branch -D main`、裸 `rm -rf addons/` 与命令行明文凭据）。
+- `scripts/doctor_agents.py`：环境就绪体检工具（`--portable --json` 脱敏输出工具链、7 大 Agent CLI、二进制、Git 钩子与 8 套配置状态）。
+- `scripts/check_agent_environment.py`：零依赖静态契约审计器（已接入 `scripts/verify_local.py`、`ci.yml` 与 `T71–T78`）。

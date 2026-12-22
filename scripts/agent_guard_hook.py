@@ -12,6 +12,7 @@ MAIN_PUSH_PATTERN = re.compile(
 )
 RESET_HARD_PATTERN = re.compile(r"\bgit\s+reset\s+--hard\b")
 CLEAN_FD_PATTERN = re.compile(r"\bgit\s+clean\s+-[a-zA-Z]*f[a-zA-Z]*d|\bgit\s+clean\s+-[a-zA-Z]*d[a-zA-Z]*f")
+BRANCH_DELETE_MAIN_PATTERN = re.compile(r"\bgit\s+branch\s+-[a-zA-Z]*D[a-zA-Z]*\s+(?:main|master)\b")
 RAW_RM_RF_PATTERN = re.compile(
     r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(?:\.\.?/?(?:\s|$|;|&&|\|)|/(?:\s|$|;|&&|\|)|(?:res://)?addons(?:/|\s|$|;|&&|\|))"
     r"|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+(?:\.\.?/?(?:\s|$|;|&&|\|)|/(?:\s|$|;|&&|\|)|(?:res://)?addons(?:/|\s|$|;|&&|\|))"
@@ -41,11 +42,22 @@ def extract_command(harness: str, payload: dict[str, object]) -> str:
                     if isinstance(value, str):
                         return value
         return ""
+    if harness in ("pi", "omp"):
+        direct_command = payload.get("command")
+        if isinstance(direct_command, str):
+            return direct_command
+        input_obj = payload.get("input")
+        if isinstance(input_obj, dict):
+            nested_command = input_obj.get("command")
+            if isinstance(nested_command, str):
+                return nested_command
+        return ""
     tool_input = payload.get("tool_input")
     if isinstance(tool_input, dict):
-        command = tool_input.get("command")
-        if isinstance(command, str):
-            return command
+        for key in ("command", "cmd"):
+            value = tool_input.get(key)
+            if isinstance(value, str):
+                return value
     return ""
 
 
@@ -64,6 +76,8 @@ def evaluate_command(command_line: str) -> str | None:
         return "Blocked destructive 'git reset --hard' command."
     if CLEAN_FD_PATTERN.search(command_line):
         return "Blocked destructive 'git clean -fd' command."
+    if BRANCH_DELETE_MAIN_PATTERN.search(command_line):
+        return "Blocked destructive 'git branch -D main' command."
     if RAW_RM_RF_PATTERN.search(command_line):
         return "Blocked raw 'rm -rf' on root or addons/; use 'gdpm remove' or 'gdpm eject' to respect is_link() guards."
     for match in TOKEN_BODY_PATTERN.finditer(command_line):
@@ -74,10 +88,14 @@ def evaluate_command(command_line: str) -> str | None:
 
 
 def format_decision(harness: str, deny_reason: str | None) -> dict[str, object]:
-    if harness == "agy":
+    if harness in ("agy", "gemini"):
         if deny_reason:
             return {"decision": "deny", "reason": deny_reason}
         return {"decision": "allow"}
+    if harness in ("pi", "omp"):
+        if deny_reason:
+            return {"block": True, "reason": deny_reason}
+        return {"block": False}
     if deny_reason:
         return {
             "hookSpecificOutput": {
@@ -91,7 +109,12 @@ def format_decision(harness: str, deny_reason: str | None) -> dict[str, object]:
 
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Unified PreToolUse safety guard hook for gdpm.")
-    parser.add_argument("--harness", required=True, choices=("agy", "claude"), help="Target agent harness protocol.")
+    parser.add_argument(
+        "--harness",
+        required=True,
+        choices=("agy", "claude", "codex", "gemini", "pi", "omp"),
+        help="Target agent harness protocol.",
+    )
     return parser.parse_args()
 
 

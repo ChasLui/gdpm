@@ -28,7 +28,7 @@ Run the fast static gate during iteration:
 python3 scripts/verify_local.py --static-only
 ```
 
-Run the full verification gate (Static audit + Release `T1–T75` + ASan/UBSan `T1–T75`) before opening or updating any Pull Request:
+Run the full verification gate (Static audit + Release `T1–T78` + ASan/UBSan `T1–T78`) before opening or updating any Pull Request:
 
 ```bash
 python3 scripts/verify_local.py
@@ -49,5 +49,5 @@ python3 scripts/verify_local.py
 - Fill out `.github/PULL_REQUEST_TEMPLATE.md` completely.
 - Keep PRs focused and small when possible.
 - Update relevant documentation in `docs/` or `skills/gdpm/references/` when CLI flags, MCP tools, or schemas change; re-run `python3 scripts/generate_docs.py --write` and `python3 scripts/check_docs_engineering.py`.
-- Keep multi-agent harness configs (`.agents/`, `.claude/`, `.codex/`, `.gemini/`, `.omp/`, `.devcontainer/`) passing `python3 scripts/check_agent_environment.py`.
+- Keep multi-agent harness configs (`.agents/`, `.claude/`, `.codex/`, `.gemini/`, `.omp/`, `.pi/`, `.dsh/`, `.devcontainer/`) passing `python3 scripts/check_agent_environment.py`.
 - Ensure all required CI checks (`static-audit`, `build-and-test`, `docker-build`, `conventional-title`, security scans) pass.

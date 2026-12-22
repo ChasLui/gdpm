@@ -1,0 +1,28 @@
+- insert:
+    - id: gdpm-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: gdpm
+        transport: stdio
+        command: python3
+        args:
+          - scripts/gdpm_mcp_launcher.py
+          - --project
+          - .
+          - --read-only
+        env: {}
+        cwd: .
+        toolCallTimeoutMs: 60000
+        closeTimeoutMs: 5000
+        expandTemplates: false
+        failOnStartupError: false
+        toolLoading: eager
+        catalogDescriptionMaxLength: 160
+- id: skill-filesystem
+  config:
+    includeDefaultRoots: true
+    customSkillDirs:
+      - skills
+- id: permission
+  config:
+    defaultPreset: read-only

@@ -10,6 +10,8 @@
 /.codex/ @ChasLui
 /.gemini/ @ChasLui
 /.omp/ @ChasLui
+/.pi/ @ChasLui
+/.dsh/ @ChasLui
 /.devcontainer/ @ChasLui
 /docker/ @ChasLui
 /.github/ @ChasLui

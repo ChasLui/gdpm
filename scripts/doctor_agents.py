@@ -12,7 +12,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import gdpm_mcp_launcher  # noqa: E402
 
 BUILD_TOOLS = ("python3", "git", "cmake", "ninja", "godot", "markdownlint-cli2", "mermaid-lint", "docker")
-AGENT_CLIS = ("agy", "claude", "codex", "gemini", "omp")
+AGENT_CLIS = ("agy", "claude", "codex", "gemini", "omp", "pi", "dsh")
 
 HARNESS_SPECS = {
     "agy": (
@@ -42,10 +42,15 @@ HARNESS_SPECS = {
     ),
     "codex": (
         ".codex/config.toml",
+        ".codex/hooks.json",
+        ".codex/agents/invariant-auditor.toml",
+        ".codex/agents/security-reviewer.toml",
     ),
     "gemini": (
         "GEMINI.md",
         ".gemini/settings.json",
+        ".gemini/agents/invariant-auditor.md",
+        ".gemini/agents/security-reviewer.md",
         ".gemini/commands/verify.toml",
         ".gemini/commands/doctor.toml",
         ".gemini/commands/sync-docs.toml",
@@ -56,6 +61,21 @@ HARNESS_SPECS = {
         ".omp/rules/gdpm-guardrails.md",
         ".omp/agents/invariant-verifier.md",
         ".omp/agents/security-auditor.md",
+        ".omp/extensions/gdpm-guard.ts",
+    ),
+    "pi": (
+        ".pi/settings.json",
+        ".pi/mcp.json",
+        ".pi/APPEND_SYSTEM.md",
+        ".pi/prompts/verify.md",
+        ".pi/prompts/audit-security.md",
+        ".pi/prompts/sync-docs.md",
+        ".pi/prompts/doctor.md",
+        ".pi/extensions/gdpm-guard.ts",
+    ),
+    "dsh": (
+        ".dsh/gdpm.cordis.yml",
+        ".dsh/gdpm-audit.cordis.yml",
     ),
     "devcontainer": (
         ".devcontainer/devcontainer.json",

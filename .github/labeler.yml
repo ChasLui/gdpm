@@ -31,6 +31,8 @@ agent-mcp:
           - .codex/**
           - .gemini/**
           - .omp/**
+          - .pi/**
+          - .dsh/**
           - .devcontainer/**
           - scripts/agent_guard_hook.py
           - scripts/gdpm_mcp_launcher.py

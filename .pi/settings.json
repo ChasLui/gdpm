@@ -1,0 +1,16 @@
+{
+  "$schema": "https://pi.dev/schemas/settings.schema.json",
+  "skills": [
+    "../skills"
+  ],
+  "enableSkillCommands": true,
+  "codemode": {
+    "mode": "on"
+  },
+  "defaultTools": [
+    "+codemode"
+  ],
+  "compaction": {
+    "enabled": true
+  }
+}
