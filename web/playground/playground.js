@@ -1,5 +1,101 @@
 (function () {
-  const WORKER_URL = "./worker.js";
+  const LANG = document.documentElement.lang === "zh-CN" ? "zh-CN" : "en";
+  const I18N = {
+    en: {
+      wasmReady: "WASM Ready · v{v} (ABI v{abi})",
+      wasmUnavailable: "WASM unavailable",
+      wasmLoadError: "Failed to load playground/wasm/gdpm.wasm. If running a local static preview, build WASM with `python3 scripts/build_wasm.py --out build/wasm` and pass `--wasm-dir build/wasm`.",
+      wasmInitError: "WASM runtime failed to initialize: {msg}. Run `python3 scripts/build_wasm.py --out build/wasm` to enable the live engine.",
+      opfsSync: "OPFS SyncHandle",
+      opfsWritable: "OPFS Writable",
+      memfsEphemeral: "MEMFS · Ephemeral",
+      memfsFallback: "MEMFS Fallback",
+      filesUnit: "files",
+      vfsTelemetryTitle: "OPFS / VFS Telemetry",
+      mountTableTitle: "Mount Table",
+      cmdSucceeded: "Command succeeded",
+      cmdFailed: "Command returned structured error",
+      errRemTitle: "Error & Remediation",
+      loadPrefix: "Load: ",
+      warningsTitle: "Warnings ({n})",
+      historyEmpty: "Run a command to record execution history.",
+      emptyDir: "Empty",
+      cliMode: "CLI Mode",
+      rawJson: "Raw JSON",
+      copyJson: "Copy JSON",
+      copied: "Copied",
+      invalidJson: "Invalid JSON request payload: {msg}",
+      restoredOpfs: "Restored /workspace and /store CAS from browser OPFS.",
+      savedVfs: "Saved {path} and synced to VFS.",
+      newFilePrompt: "New file path inside /workspace:",
+      invalidRelFile: "Invalid relative file name.",
+      needInstallCas: "Install a package first to populate /store/files.",
+      tamperedCas: "Tampered CAS blob: {path}. Run `gdpm store verify` to trigger ERR_HASH_MISMATCH.",
+      switchedBackend: "Switched VFS mount backend to {backend}.",
+      syncedOpfs: "Synced VFS to OPFS ({files} files, {ms} ms).",
+      clearedOpfs: "Cleared browser OPFS namespace and reset /workspace.",
+      shareCopied: "Shareable playground URL copied to clipboard (encoded in URL hash).",
+      sc_quickstart: "Quickstart: Plan & Install",
+      sc_schema_errors: "Schema Validation (Draft 2020-12)",
+      sc_flavor_conflict: "Engine Flavor Conflict (standard vs mono)",
+      sc_cas_integrity: "CAS Integrity & Tamper Detection",
+      sc_gdx_ephemeral: "gdx Ephemeral Tool Gate",
+      sc_stub_codegen: "Schema & Stub Codegen (TS / PYI)",
+    },
+    "zh-CN": {
+      wasmReady: "WASM 就绪 · v{v} (ABI v{abi})",
+      wasmUnavailable: "WASM 不可用",
+      wasmLoadError: "无法加载 playground/wasm/gdpm.wasm。若在本地静态预览，请先运行 `python3 scripts/build_wasm.py --out build/wasm` 并传入 `--wasm-dir build/wasm`。",
+      wasmInitError: "WASM 运行时初始化失败：{msg}。请运行 `python3 scripts/build_wasm.py --out build/wasm` 启用真实内核。",
+      opfsSync: "OPFS 同步句柄",
+      opfsWritable: "OPFS 可写流",
+      memfsEphemeral: "MEMFS · 临时内存",
+      memfsFallback: "MEMFS 回退",
+      filesUnit: "文件",
+      vfsTelemetryTitle: "OPFS / VFS 遥测",
+      mountTableTitle: "挂载表",
+      cmdSucceeded: "命令执行成功",
+      cmdFailed: "命令返回结构化错误",
+      errRemTitle: "错误与修复建议",
+      loadPrefix: "载入命令：",
+      warningsTitle: "警告（{n}）",
+      historyEmpty: "运行命令后将在此记录执行历史。",
+      emptyDir: "空目录",
+      cliMode: "CLI 模式",
+      rawJson: "原始 JSON",
+      copyJson: "复制 JSON",
+      copied: "已复制",
+      invalidJson: "无效的 JSON 请求载荷：{msg}",
+      restoredOpfs: "已从浏览器 OPFS 恢复 /workspace 与 /store CAS。",
+      savedVfs: "已保存 {path} 并同步至 VFS。",
+      newFilePrompt: "输入 /workspace 下的新建文件路径：",
+      invalidRelFile: "相对文件名不合法。",
+      needInstallCas: "请先安装一个包以填充 /store/files。",
+      tamperedCas: "已篡改 CAS 数据块：{path}。请运行 `gdpm store verify` 触发 ERR_HASH_MISMATCH。",
+      switchedBackend: "已将 VFS 挂载后端切换为 {backend}。",
+      syncedOpfs: "已将 VFS 同步至 OPFS（{files} 个文件，{ms} ms）。",
+      clearedOpfs: "已清空浏览器 OPFS 命名空间并重置 /workspace。",
+      shareCopied: "已将可分享演练场链接复制到剪贴板（状态保存在 URL Hash 中）。",
+      sc_quickstart: "快速上手：规划与安装",
+      sc_schema_errors: "Schema 校验（Draft 2020-12）",
+      sc_flavor_conflict: "引擎风味冲突（standard 与 mono）",
+      sc_cas_integrity: "CAS 完整性与篡改检测",
+      sc_gdx_ephemeral: "gdx 临时工具安全门禁",
+      sc_stub_codegen: "Schema 与类型存根生成（TS / PYI）",
+    },
+  };
+  function tr(key, vars) {
+    const table = I18N[LANG] || I18N.en;
+    let out = table[key] || I18N.en[key] || key;
+    if (vars) {
+      Object.keys(vars).forEach((name) => {
+        out = out.replaceAll("{" + name + "}", String(vars[name]));
+      });
+    }
+    return out;
+  }
+  const pgRoot = document.getElementById("pg-root");
+  const WORKER_URL = (pgRoot && pgRoot.getAttribute("data-worker-url")) || "./worker.js";
   const BASE_MANIFEST = {
     name: "playground-game",
     version: "0.1.0",
@@ -16,7 +112,7 @@
   const SCENARIOS = [
     {
       id: "quickstart",
-      label: "Quickstart: Plan & Install",
+      label: tr("sc_quickstart"),
       hostGodot: "4.7.2",
       hostFlavor: "standard",
       command: "gdpm install",
@@ -27,7 +123,7 @@
     },
     {
       id: "schema-errors",
-      label: "Schema Validation (Draft 2020-12)",
+      label: tr("sc_schema_errors"),
       hostGodot: "4.7.2",
       hostFlavor: "standard",
       command: "gdpm validate godot.json",
@@ -47,7 +143,7 @@
     },
     {
       id: "flavor-conflict",
-      label: "Engine Flavor Conflict (standard vs mono)",
+      label: tr("sc_flavor_conflict"),
       hostGodot: "4.7.2",
       hostFlavor: "standard",
       command: "gdpm install",
@@ -68,7 +164,7 @@
     },
     {
       id: "cas-integrity",
-      label: "CAS Integrity & Tamper Detection",
+      label: tr("sc_cas_integrity"),
       hostGodot: "4.7.2",
       hostFlavor: "standard",
       command: "gdpm install",
@@ -88,7 +184,7 @@
     },
     {
       id: "gdx-ephemeral",
-      label: "gdx Ephemeral Tool Gate",
+      label: tr("sc_gdx_ephemeral"),
       hostGodot: "4.7.2",
       hostFlavor: "standard",
       command: "gdx dlx gdpm-fmt",
@@ -106,7 +202,7 @@
     },
     {
       id: "stub-codegen",
-      label: "Schema & Stub Codegen (TS / PYI)",
+      label: tr("sc_stub_codegen"),
       hostGodot: "4.7.2",
       hostFlavor: "standard",
       command: "gdpm schema --format ts",
@@ -175,11 +271,11 @@
     const isOpfs = vfsStats.backend && vfsStats.backend.startsWith("opfs");
     if (isOpfs) {
       vfsStatusBadge.setAttribute("data-state", "ready");
-      const modeLabel = vfsStats.backend === "opfs-sync-handle" ? "OPFS SyncHandle" : "OPFS Writable";
-      vfsStatusText.textContent = `${modeLabel} · ${vfsStats.opfsFiles} files`;
+      const modeLabel = vfsStats.backend === "opfs-sync-handle" ? tr("opfsSync") : tr("opfsWritable");
+      vfsStatusText.textContent = `${modeLabel} · ${vfsStats.opfsFiles} ${tr("filesUnit")}`;
     } else {
       vfsStatusBadge.setAttribute("data-state", vfsStats.opfsSupported ? "loading" : "error");
-      vfsStatusText.textContent = vfsStats.opfsSupported ? "MEMFS · Ephemeral" : "MEMFS Fallback";
+      vfsStatusText.textContent = vfsStats.opfsSupported ? tr("memfsEphemeral") : tr("memfsFallback");
     }
     if (vfsBackendSelect) {
       vfsBackendSelect.value = isOpfs ? "opfs" : "memfs";
@@ -204,7 +300,7 @@
     const card = document.createElement("div");
     card.className = "pg-summary-card";
     const title = document.createElement("h3");
-    title.textContent = "OPFS / VFS Telemetry";
+    title.textContent = tr("vfsTelemetryTitle");
     card.appendChild(title);
     const dl = document.createElement("dl");
     dl.className = "pg-summary-kv";
@@ -227,7 +323,7 @@
     const mountCard = document.createElement("div");
     mountCard.className = "pg-summary-card";
     const mountTitle = document.createElement("h3");
-    mountTitle.textContent = "Mount Table";
+    mountTitle.textContent = tr("mountTableTitle");
     mountCard.appendChild(mountTitle);
     const mountDl = document.createElement("dl");
     mountDl.className = "pg-summary-kv";
@@ -499,7 +595,7 @@
     const statusCard = document.createElement("div");
     statusCard.className = "pg-summary-card";
     const heading = document.createElement("h3");
-    heading.textContent = envelope.ok ? "Command succeeded" : "Command returned structured error";
+    heading.textContent = envelope.ok ? tr("cmdSucceeded") : tr("cmdFailed");
     statusCard.appendChild(heading);
 
     const dl = document.createElement("dl");
@@ -522,7 +618,7 @@
       const errCard = document.createElement("div");
       errCard.className = "pg-summary-card";
       const errTitle = document.createElement("h3");
-      errTitle.textContent = "Error & Remediation";
+      errTitle.textContent = tr("errRemTitle");
       errCard.appendChild(errTitle);
       const errDl = document.createElement("dl");
       errDl.className = "pg-summary-kv";
@@ -553,7 +649,7 @@
           btn.type = "button";
           btn.className = "pg-mini-btn";
           btn.style.marginTop = "0.45rem";
-          btn.textContent = `Load: ${item.command}`;
+          btn.textContent = `${tr("loadPrefix")}${item.command}`;
           btn.addEventListener("click", () => {
             rawMode = false;
             syncModeUi();
@@ -570,7 +666,7 @@
       const warnCard = document.createElement("div");
       warnCard.className = "pg-summary-card";
       const warnTitle = document.createElement("h3");
-      warnTitle.textContent = `Warnings (${envelope.warnings.length})`;
+      warnTitle.textContent = tr("warningsTitle", { n: envelope.warnings.length });
       warnCard.appendChild(warnTitle);
       const ul = document.createElement("ul");
       ul.style.margin = "0";
@@ -590,7 +686,7 @@
     if (!runHistory.length) {
       const empty = document.createElement("p");
       empty.className = "pg-tree-empty";
-      empty.textContent = "Run a command to record execution history.";
+      empty.textContent = tr("historyEmpty");
       historyOutput.appendChild(empty);
       return;
     }
@@ -676,7 +772,7 @@
       if (!group.items.length) {
         const empty = document.createElement("div");
         empty.className = "pg-tree-empty";
-        empty.textContent = "Empty";
+        empty.textContent = tr("emptyDir");
         section.appendChild(empty);
       } else {
         group.items.forEach((item) => {
@@ -735,7 +831,7 @@
 
   function syncModeUi() {
     rawWrap.classList.toggle("visible", rawMode);
-    modeToggleBtn.textContent = rawMode ? "CLI Mode" : "Raw JSON";
+    modeToggleBtn.textContent = rawMode ? tr("cliMode") : tr("rawJson");
   }
 
   async function saveActiveEditorIfDirty() {
@@ -755,7 +851,7 @@
       try {
         req = JSON.parse(label);
       } catch (error) {
-        showBanner(`Invalid JSON request payload: ${error.message}`, "danger");
+        showBanner(tr("invalidJson", { msg: error.message }), "danger");
         return;
       }
     } else {
@@ -832,11 +928,8 @@
       }
     };
     worker.onerror = (event) => {
-      setStatus("error", "WASM unavailable");
-      showBanner(
-        "Failed to load playground/wasm/gdpm.wasm. If running a local static preview, build WASM with `python3 scripts/build_wasm.py --out build/wasm` and pass `--wasm-dir build/wasm`.",
-        "danger"
-      );
+      setStatus("error", tr("wasmUnavailable"));
+      showBanner(tr("wasmLoadError"), "danger");
       if (event && event.message) console.error(event.message);
     };
 
@@ -848,7 +941,7 @@
         vfsMode: "opfs",
       });
       wasmReady = true;
-      setStatus("ready", `WASM Ready · v${info.coreVersion} (ABI v${info.abiVersion})`);
+      setStatus("ready", tr("wasmReady", { v: info.coreVersion, abi: info.abiVersion }));
       renderFileTree(info.files);
       updateVfsStatus(info.vfs);
       scenarioSelect.value = currentScenario.id;
@@ -857,18 +950,15 @@
       cmdInput.value = (shared && shared.command) ? shared.command : currentScenario.command;
       renderQuickCommands(currentScenario.quickCmds);
       if (info.hydratedFromOpfs) {
-        showBanner("Restored /workspace and /store CAS from browser OPFS.", "warn");
+        showBanner(tr("restoredOpfs"), "warn");
         await openFile("/workspace/godot.json");
       } else {
         await openFile(Object.keys(initialFiles)[0] || "/workspace/godot.json");
         await executeCurrent();
       }
     } catch (error) {
-      setStatus("error", "WASM unavailable");
-      showBanner(
-        `WASM runtime failed to initialize: ${error.message}. Run \`python3 scripts/build_wasm.py --out build/wasm\` to enable the live engine.`,
-        "danger"
-      );
+      setStatus("error", tr("wasmUnavailable"));
+      showBanner(tr("wasmInitError", { msg: error.message }), "danger");
     }
   }
 
@@ -918,7 +1008,7 @@
     const snap = await rpc("listFiles");
     renderFileTree(snap.files);
     updateVfsStatus(snap.vfs);
-    showBanner(`Saved ${activePath} and synced to VFS.`, "warn");
+    showBanner(tr("savedVfs", { path: activePath }), "warn");
   });
 
   deleteFileBtn.addEventListener("click", async () => {
@@ -931,11 +1021,11 @@
   });
 
   newFileBtn.addEventListener("click", async () => {
-    const rawName = window.prompt("New file path inside /workspace:", "override.json");
+    const rawName = window.prompt(tr("newFilePrompt"), "override.json");
     if (!rawName) return;
     const clean = rawName.trim().replace(/^\/+/, "");
     if (!clean || clean.includes("..")) {
-      showBanner("Invalid relative file name.", "danger");
+      showBanner(tr("invalidRelFile"), "danger");
       return;
     }
     const target = `/workspace/${clean}`;
@@ -948,12 +1038,12 @@
   tamperBtn.addEventListener("click", async () => {
     const res = await rpc("tamperCasBlob");
     if (!res.ok) {
-      showBanner(res.message || "Install a package first to populate /store/files.", "warn");
+      showBanner(res.message || tr("needInstallCas"), "warn");
       return;
     }
     renderFileTree(res.files);
     updateVfsStatus(res.vfs);
-    showBanner(`Tampered CAS blob: ${res.tamperedPath}. Run \`gdpm store verify\` to trigger ERR_HASH_MISMATCH.`, "warn");
+    showBanner(tr("tamperedCas", { path: res.tamperedPath }), "warn");
     cmdInput.value = "gdpm store verify";
   });
 
@@ -963,7 +1053,7 @@
       const res = await rpc("vfsSwitchBackend", { mode });
       renderFileTree(res.files);
       updateVfsStatus(res.vfs);
-      showBanner(`Switched VFS mount backend to ${res.vfs.backend}.`, "warn");
+      showBanner(tr("switchedBackend", { backend: res.vfs.backend }), "warn");
     });
   }
 
@@ -972,7 +1062,7 @@
       const res = await rpc("vfsSync");
       renderFileTree(res.files);
       updateVfsStatus(res.vfs);
-      showBanner(`Synced VFS to OPFS (${res.vfs.opfsFiles} files, ${res.vfs.lastSyncMs} ms).`, "warn");
+      showBanner(tr("syncedOpfs", { files: res.vfs.opfsFiles, ms: res.vfs.lastSyncMs }), "warn");
     });
   }
 
@@ -982,7 +1072,7 @@
       renderFileTree(res.files);
       updateVfsStatus(res.vfs);
       await openFile(Object.keys(currentScenario.files)[0] || "/workspace/godot.json");
-      showBanner("Cleared browser OPFS namespace and reset /workspace.", "warn");
+      showBanner(tr("clearedOpfs"), "warn");
     });
   }
 
@@ -1011,15 +1101,15 @@
     if (navigator.clipboard) {
       navigator.clipboard.writeText(window.location.href).catch(() => {});
     }
-    showBanner("Shareable playground URL copied to clipboard (encoded in URL hash).", "warn");
+    showBanner(tr("shareCopied"), "warn");
   });
 
   copyJsonBtn.addEventListener("click", () => {
     if (!lastEnvelope || !navigator.clipboard) return;
     navigator.clipboard.writeText(JSON.stringify(lastEnvelope, null, 2)).catch(() => {});
-    copyJsonBtn.textContent = "Copied";
+    copyJsonBtn.textContent = tr("copied");
     setTimeout(() => {
-      copyJsonBtn.textContent = "Copy JSON";
+      copyJsonBtn.textContent = tr("copyJson");
     }, 1200);
   });
 

@@ -15,6 +15,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import check_docs_engineering  # noqa: E402
 import doctor_agents  # noqa: E402
 import generate_docs  # noqa: E402
+import pages_i18n  # noqa: E402
 
 GITHUB_REPO_URL = "https://github.com/ChasLui/gdpm"
 DEFAULT_BASE_URL = "https://chaslui.github.io/gdpm"
@@ -36,6 +37,11 @@ REQUIRED_SITE_FILES = (
     "playground/playground.js",
     "playground/opfs-vfs.js",
     "playground/worker.js",
+    "zh-CN/index.html",
+    "zh-CN/errors/index.html",
+    "zh-CN/schemas/index.html",
+    "zh-CN/playground/index.html",
+    "zh-CN/search-index.json",
     "assets/site.css",
     "assets/site.js",
     "assets/favicon.svg",
@@ -287,6 +293,43 @@ code, pre, kbd { font-family: var(--font-mono); }
 .top-links a:hover { color: var(--text); text-decoration: none; }
 .top-links a.active { color: var(--text); border-bottom-color: var(--accent); }
 .top-actions { display: flex; align-items: center; gap: 0.45rem; }
+.lang-switch {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--bg-rail);
+  flex: 0 0 auto;
+}
+.lang-switch a {
+  padding: 0.28rem 0.52rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--text-muted);
+  white-space: nowrap;
+  text-decoration: none;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.lang-switch a:hover { color: var(--text); background: var(--accent-tint); text-decoration: none; }
+.lang-switch a.active { background: var(--accent); color: #ffffff; }
+:root[data-theme="dark"] .lang-switch a.active { color: #0b0d10; }
+.source-lang-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.6rem 0.9rem;
+  margin: 0 0 1.35rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-rail);
+  color: var(--text-muted);
+  font-size: 0.84rem;
+}
+.source-lang-notice a { font-weight: 600; white-space: nowrap; }
 
 .btn {
   display: inline-flex;
@@ -1023,12 +1066,17 @@ SITE_JS = """(function () {
   }
 
   const themeBtn = document.getElementById("theme-toggle");
+  const labelLight = document.body.getAttribute("data-label-light") || "Light";
+  const labelDark = document.body.getAttribute("data-label-dark") || "Dark";
+  const labelCopied = document.body.getAttribute("data-label-copied") || "Copied";
+  const labelFailed = document.body.getAttribute("data-label-failed") || "Failed";
+  const labelEmpty = document.body.getAttribute("data-label-empty") || "No matching entries.";
   const syncThemeBtn = () => {
     if (!themeBtn) return;
     const isDark = root.getAttribute("data-theme") === "dark";
     const label = themeBtn.querySelector(".theme-label");
-    if (label) label.textContent = isDark ? "Light" : "Dark";
-    themeBtn.setAttribute("aria-label", isDark ? "Switch to light theme" : "Switch to dark theme");
+    if (label) label.textContent = isDark ? labelLight : labelDark;
+    themeBtn.setAttribute("aria-label", isDark ? labelLight : labelDark);
   };
   syncThemeBtn();
   if (themeBtn) {
@@ -1049,20 +1097,31 @@ SITE_JS = """(function () {
     });
   }
 
+  document.querySelectorAll(".lang-switch a[data-lang]").forEach((link) => {
+    link.addEventListener("click", (e) => {
+      const targetLang = link.getAttribute("data-lang");
+      if (targetLang) localStorage.setItem("gdpm-lang", targetLang);
+      if (window.location.hash && link.href && !link.getAttribute("href").includes("#")) {
+        e.preventDefault();
+        window.location.href = link.getAttribute("href") + window.location.hash;
+      }
+    });
+  });
+
   const copyText = async (text, btn) => {
     try {
       await navigator.clipboard.writeText(text);
       btn.classList.add("copied");
       const label = btn.querySelector(".copy-label");
       const prev = label ? label.textContent : null;
-      if (label) label.textContent = "Copied";
+      if (label) label.textContent = labelCopied;
       setTimeout(() => {
         btn.classList.remove("copied");
         if (label && prev) label.textContent = prev;
       }, 1400);
     } catch {
       const label = btn.querySelector(".copy-label");
-      if (label) label.textContent = "Failed";
+      if (label) label.textContent = labelFailed;
     }
   };
 
@@ -1196,13 +1255,14 @@ SITE_JS = """(function () {
   const searchClose = document.getElementById("search-close");
   const catChips = Array.from(document.querySelectorAll(".cat-chip"));
   const sitePrefix = document.body.getAttribute("data-root-prefix") || "";
+  const searchIndexRel = document.body.getAttribute("data-search-index") || "search-index.json";
   let searchIndex = null;
   let activeCategory = "all";
   let activeResultIndex = -1;
 
   const ensureIndex = async () => {
     if (searchIndex) return searchIndex;
-    const resp = await fetch(`${sitePrefix}search-index.json`);
+    const resp = await fetch(`${sitePrefix}${searchIndexRel}`);
     searchIndex = await resp.json();
     return searchIndex;
   };
@@ -1253,7 +1313,7 @@ SITE_JS = """(function () {
     if (!matched.length) {
       const empty = document.createElement("div");
       empty.className = "search-item";
-      empty.textContent = "No matching entries.";
+      empty.textContent = labelEmpty;
       searchResults.appendChild(empty);
       return;
     }
@@ -1267,7 +1327,7 @@ SITE_JS = """(function () {
       appendHighlighted(strong, entry.title, q);
       const cat = document.createElement("span");
       cat.className = "search-item-cat";
-      cat.textContent = entry.category;
+      cat.textContent = entry.category_label || entry.category;
       head.appendChild(strong);
       head.appendChild(cat);
       const small = document.createElement("small");
@@ -1552,16 +1612,25 @@ def split_table_row(row_line: str) -> list[str]:
     return cells
 
 
-def render_code_block(code_text: str, language: str) -> str:
+def locale_site_path(base_rel_path: str, locale: str) -> str:
+    return base_rel_path if locale == "en" else f"{locale}/{base_rel_path}"
+
+
+def doc_is_primarily_chinese(raw_markdown: str) -> bool:
+    return sum(1 for ch in raw_markdown if "\u4e00" <= ch <= "\u9fff") >= 100
+
+
+def render_code_block(code_text: str, language: str, locale: str = "en") -> str:
     lang = language.strip().lower()
     if lang == "mermaid":
         return f'<pre class="mermaid">{html.escape(code_text)}</pre>'
     lang_label = html.escape(lang or "text")
     highlighted = highlight_code(code_text, lang)
+    copy_label = html.escape(pages_i18n.t(locale, "copy"))
     return (
         '<div class="code-wrap">'
         f'<div class="code-bar"><span class="code-lang">{lang_label}</span>'
-        f'<button type="button" class="copy-btn">{svg_icon("copy")}<span class="copy-label">Copy</span></button></div>'
+        f'<button type="button" class="copy-btn">{svg_icon("copy")}<span class="copy-label">{copy_label}</span></button></div>'
         f'<pre><code class="language-{lang_label}">{highlighted}</code></pre>'
         "</div>"
     )
@@ -1573,6 +1642,7 @@ def convert_markdown_to_html(
     current_site_path: str,
     repo_root: Path,
     repo_to_site: dict[str, str],
+    locale: str = "en",
 ) -> tuple[str, str, list[tuple[int, str, str]], str]:
     body_text = strip_frontmatter(markdown_text)
     lines = body_text.splitlines()
@@ -1616,7 +1686,7 @@ def convert_markdown_to_html(
                     break
                 code_lines.append(lines[idx])
                 idx += 1
-            blocks.append(render_code_block("\n".join(code_lines), info))
+            blocks.append(render_code_block("\n".join(code_lines), info, locale))
             continue
 
         heading_match = HEADING_PATTERN.match(line)
@@ -1659,7 +1729,7 @@ def convert_markdown_to_html(
                 alert_kind = alert_match.group(1).lower()
                 inner_lines = ([alert_match.group(2)] if alert_match.group(2) else []) + quote_lines[1:]
                 inner_html, _, _, _ = convert_markdown_to_html(
-                    "\n".join(inner_lines), source_md, current_site_path, repo_root, repo_to_site
+                    "\n".join(inner_lines), source_md, current_site_path, repo_root, repo_to_site, locale
                 )
                 blocks.append(
                     f'<div class="alert alert-{alert_kind}">'
@@ -1668,7 +1738,7 @@ def convert_markdown_to_html(
                 )
             else:
                 inner_html, _, _, _ = convert_markdown_to_html(
-                    "\n".join(quote_lines), source_md, current_site_path, repo_root, repo_to_site
+                    "\n".join(quote_lines), source_md, current_site_path, repo_root, repo_to_site, locale
                 )
                 blocks.append(f"<blockquote>{inner_html}</blockquote>")
             continue
@@ -1771,23 +1841,26 @@ def build_sidebar_html(
     display_titles: dict[str, str],
     current_site_path: str,
     prefix: str,
+    locale: str = "en",
 ) -> str:
     sections: dict[str, list[tuple[str, str]]] = {
         "Portal": [
-            ("Home", "index.html"),
-            ("Playground", "playground/index.html"),
-            ("Error Explorer", "errors/index.html"),
-            ("Schema Browser", "schemas/index.html"),
+            (pages_i18n.t(locale, "nav_home"), locale_site_path("index.html", locale)),
+            (pages_i18n.t(locale, "nav_playground"), locale_site_path("playground/index.html", locale)),
+            (pages_i18n.t(locale, "errors_title"), locale_site_path("errors/index.html", locale)),
+            (pages_i18n.t(locale, "schemas_title"), locale_site_path("schemas/index.html", locale)),
         ]
     }
-    for repo_rel, site_rel, category in map_entries:
-        label = display_titles.get(site_rel, Path(repo_rel).stem)
-        sections.setdefault(category, []).append((label, site_rel))
+    for repo_rel, base_site_rel, category in map_entries:
+        localized_site_rel = locale_site_path(base_site_rel, locale)
+        label = display_titles.get(base_site_rel, Path(repo_rel).stem)
+        sections.setdefault(category, []).append((label, localized_site_rel))
 
     parts: list[str] = ['<aside class="sidebar" id="sidebar" aria-label="Documentation navigation">']
     for section_title, items in sections.items():
+        localized_section = pages_i18n.cat_label(locale, section_title)
         parts.append(
-            f'<div class="sidebar-head"><p class="rail-title">{html.escape(section_title)}</p>'
+            f'<div class="sidebar-head"><p class="rail-title">{html.escape(localized_section)}</p>'
             f'<span class="sidebar-count">{len(items)}</span></div><ul>'
         )
         for label, target_site_path in items:
@@ -1815,25 +1888,40 @@ def render_page_shell(
     next_page: tuple[str, str] | None = None,
     extra_head_html: str = "",
     extra_scripts_html: str = "",
+    locale: str = "en",
+    base_rel_path: str | None = None,
 ) -> str:
     prefix = root_prefix_for(site_rel_path)
+    logical_rel = base_rel_path or site_rel_path
+    en_site_rel = locale_site_path(logical_rel, "en")
+    zh_site_rel = locale_site_path(logical_rel, "zh-CN")
     canonical_path = "" if site_rel_path == "index.html" else site_rel_path
     canonical_url = f"{base_url.rstrip('/')}/{canonical_path}"
-    desc = description or "gdpm & gdx: Zero-dependency C++20 native package manager and ephemeral tool runner for Godot 4.7.2."
+    en_url = f"{base_url.rstrip('/')}/{'' if en_site_rel == 'index.html' else en_site_rel}"
+    zh_url = f"{base_url.rstrip('/')}/{zh_site_rel}"
+    desc = description or pages_i18n.t(locale, "site_desc")
     nav_items = (
-        ("Overview", "overview.html"),
-        ("Docs", "docs/index.html"),
-        ("Playground", "playground/index.html"),
-        ("Errors", "errors/index.html"),
-        ("Schemas", "schemas/index.html"),
-        ("Skill", "skills/gdpm/index.html"),
+        (pages_i18n.t(locale, "nav_overview"), locale_site_path("overview.html", locale)),
+        (pages_i18n.t(locale, "nav_docs"), locale_site_path("docs/index.html", locale)),
+        (pages_i18n.t(locale, "nav_playground"), locale_site_path("playground/index.html", locale)),
+        (pages_i18n.t(locale, "nav_errors"), locale_site_path("errors/index.html", locale)),
+        (pages_i18n.t(locale, "nav_schemas"), locale_site_path("schemas/index.html", locale)),
+        (pages_i18n.t(locale, "nav_skill"), locale_site_path("skills/gdpm/index.html", locale)),
     )
     nav_html = "".join(
-        f'<a href="{prefix}{path}" class="{"active" if path == site_rel_path else ""}">{label}</a>'
+        f'<a href="{prefix}{path}" class="{"active" if path == site_rel_path else ""}">{html.escape(label)}</a>'
         for label, path in nav_items
     )
+    en_active = ' class="active" aria-current="page"' if locale == "en" else ""
+    zh_active = ' class="active" aria-current="page"' if locale == "zh-CN" else ""
+    lang_switch_html = (
+        '<div class="lang-switch" role="group" aria-label="Language switcher">'
+        f'<a href="{prefix}{en_site_rel}" data-lang="en"{en_active}>EN</a>'
+        f'<a href="{prefix}{zh_site_rel}" data-lang="zh-CN"{zh_active}>简中</a>'
+        "</div>"
+    )
     layout_class = "layout full-width" if full_width else "layout"
-    sidebar_html = "" if full_width else build_sidebar_html(map_entries, display_titles, site_rel_path, prefix)
+    sidebar_html = "" if full_width else build_sidebar_html(map_entries, display_titles, site_rel_path, prefix, locale)
     progress_html = "" if full_width else '<div class="read-progress" id="read-progress" aria-hidden="true"></div>'
     toc_html = ""
     if not full_width:
@@ -1842,10 +1930,12 @@ def render_page_shell(
                 f'<li class="level-{level}"><a href="#{html.escape(slug, quote=True)}">{html.escape(label)}</a></li>'
                 for level, label, slug in toc
             )
-            toc_html = f'<nav class="toc" aria-label="On this page"><p class="rail-title">On this page</p><ul>{toc_items}</ul></nav>'
+            toc_label = html.escape(pages_i18n.t(locale, "on_this_page"))
+            toc_html = f'<nav class="toc" aria-label="{toc_label}"><p class="rail-title">{toc_label}</p><ul>{toc_items}</ul></nav>'
         else:
+            res_label = html.escape(pages_i18n.t(locale, "resources"))
             toc_html = (
-                '<nav class="toc" aria-label="Resources"><p class="rail-title">Resources</p><ul>'
+                f'<nav class="toc" aria-label="{res_label}"><p class="rail-title">{res_label}</p><ul>'
                 f'<li><a href="{prefix}llms.txt">llms.txt</a></li>'
                 f'<li><a href="{prefix}api/ssot.json">api/ssot.json</a></li>'
                 f'<li><a href="{GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer">GitHub</a></li>'
@@ -1853,18 +1943,18 @@ def render_page_shell(
             )
 
     meta_bar_html = ""
-    if not full_width and site_rel_path != "index.html":
-        crumbs = [f'<a href="{prefix}index.html">Home</a>']
+    if not full_width and logical_rel != "index.html":
+        crumbs = [f'<a href="{prefix}{locale_site_path("index.html", locale)}">{html.escape(pages_i18n.t(locale, "nav_home"))}</a>']
         if category:
-            crumbs.append(f"<span>/</span><span>{html.escape(category)}</span>")
-        crumbs.append(f"<span>/</span><span>{html.escape(display_titles.get(site_rel_path, title))}</span>")
+            crumbs.append(f"<span>/</span><span>{html.escape(pages_i18n.cat_label(locale, category))}</span>")
+        crumbs.append(f"<span>/</span><span>{html.escape(display_titles.get(logical_rel, title))}</span>")
         right_parts: list[str] = []
         if reading_minutes > 0:
-            right_parts.append(f"<span>{reading_minutes} min read</span>")
+            right_parts.append(f"<span>{html.escape(pages_i18n.t(locale, 'min_read', minutes=reading_minutes))}</span>")
         if source_repo_rel:
             right_parts.append(
                 f'<a href="{GITHUB_REPO_URL}/blob/main/{source_repo_rel}" target="_blank" rel="noopener noreferrer">'
-                f'<span>View source</span>{svg_icon("external")}</a>'
+                f'<span>{html.escape(pages_i18n.t(locale, "view_source"))}</span>{svg_icon("external")}</a>'
             )
         meta_bar_html = (
             f'<div class="meta-bar"><nav class="breadcrumbs" aria-label="Breadcrumb">{" ".join(crumbs)}</nav>'
@@ -1877,32 +1967,38 @@ def render_page_shell(
         if prev_page:
             links.append(
                 f'<a class="prev" href="{prefix}{prev_page[1]}">'
-                f'<small>{svg_icon("arrow-left")}<span>Previous</span></small>'
+                f'<small>{svg_icon("arrow-left")}<span>{html.escape(pages_i18n.t(locale, "previous"))}</span></small>'
                 f"<strong>{html.escape(prev_page[0])}</strong></a>"
             )
         if next_page:
             links.append(
                 f'<a class="next" href="{prefix}{next_page[1]}">'
-                f'<small><span>Next</span>{svg_icon("arrow-right")}</small>'
+                f'<small><span>{html.escape(pages_i18n.t(locale, "next"))}</span>{svg_icon("arrow-right")}</small>'
                 f"<strong>{html.escape(next_page[0])}</strong></a>"
             )
         pager_html = f'<nav class="pager" aria-label="Page pagination">{"".join(links)}</nav>'
 
     cat_buttons = "".join(
-        f'<button type="button" class="cat-chip{" active" if val == "all" else ""}" data-cat="{val}">{label}</button>'
-        for val, label in (
-            ("all", "All"),
-            ("Specifications", "Specs"),
-            ("Error Code", "Errors"),
-            ("CLI Command", "CLI"),
-            ("MCP Tool", "MCP"),
-            ("ADRs", "ADRs"),
-            ("Agent Skill", "Skill"),
+        f'<button type="button" class="cat-chip{" active" if val == "all" else ""}" data-cat="{val}">{html.escape(pages_i18n.t(locale, label_key))}</button>'
+        for val, label_key in (
+            ("all", "cat_all"),
+            ("Specifications", "cat_specs"),
+            ("Error Code", "cat_errors"),
+            ("CLI Command", "cat_cli"),
+            ("MCP Tool", "cat_mcp"),
+            ("ADRs", "cat_adrs"),
+            ("Agent Skill", "cat_skill"),
         )
+    )
+    search_index_rel = locale_site_path("search-index.json", locale)
+    alternates_html = (
+        f'<link rel="alternate" hreflang="en" href="{html.escape(en_url, quote=True)}">\n'
+        f'  <link rel="alternate" hreflang="zh-CN" href="{html.escape(zh_url, quote=True)}">\n'
+        f'  <link rel="alternate" hreflang="x-default" href="{html.escape(en_url, quote=True)}">'
     )
 
     return f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="{locale}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1913,6 +2009,7 @@ def render_page_shell(
   <meta property="og:type" content="website">
   <meta property="og:url" content="{html.escape(canonical_url, quote=True)}">
   <link rel="canonical" href="{html.escape(canonical_url, quote=True)}">
+  {alternates_html}
   <link rel="icon" type="image/svg+xml" href="{prefix}assets/favicon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1920,17 +2017,18 @@ def render_page_shell(
   <link rel="stylesheet" href="{prefix}assets/site.css">
   {extra_head_html}
 </head>
-<body data-root-prefix="{prefix}">
-  <a class="skip-link" href="#main-content">Skip to content</a>
+<body data-root-prefix="{prefix}" data-lang="{locale}" data-search-index="{search_index_rel}" data-label-dark="{html.escape(pages_i18n.t(locale, 'theme_dark'), quote=True)}" data-label-light="{html.escape(pages_i18n.t(locale, 'theme_light'), quote=True)}" data-label-copied="{html.escape(pages_i18n.t(locale, 'copied'), quote=True)}" data-label-failed="{html.escape(pages_i18n.t(locale, 'copy_failed'), quote=True)}" data-label-empty="{html.escape(pages_i18n.t(locale, 'search_empty'), quote=True)}">
+  <a class="skip-link" href="#main-content">{html.escape(pages_i18n.t(locale, "skip_to_content"))}</a>
   <header class="topbar">
     <div class="brand-group">
-      <button type="button" class="btn menu-toggle" id="menu-toggle" aria-label="Toggle navigation" aria-expanded="false">{svg_icon("menu")}</button>
-      <a class="brand" href="{prefix}index.html"><img src="{prefix}assets/favicon.svg" alt="gdpm logo"><span>gdpm</span></a>
+      <button type="button" class="btn menu-toggle" id="menu-toggle" aria-label="{html.escape(pages_i18n.t(locale, 'toggle_nav'), quote=True)}" aria-expanded="false">{svg_icon("menu")}</button>
+      <a class="brand" href="{prefix}{locale_site_path('index.html', locale)}"><img src="{prefix}assets/favicon.svg" alt="gdpm logo"><span>gdpm</span></a>
     </div>
     <nav class="top-links" aria-label="Primary">{nav_html}</nav>
     <div class="top-actions">
-      <button type="button" class="btn" id="search-open" aria-label="Open search">{svg_icon("search")}<span>Search</span><kbd>/</kbd></button>
-      <button type="button" class="btn btn-quiet" id="theme-toggle" aria-label="Toggle color theme"><span class="theme-label">Dark</span></button>
+      {lang_switch_html}
+      <button type="button" class="btn" id="search-open" aria-label="{html.escape(pages_i18n.t(locale, 'search_open_aria'), quote=True)}">{svg_icon("search")}<span>{html.escape(pages_i18n.t(locale, "search"))}</span><kbd>/</kbd></button>
+      <button type="button" class="btn btn-quiet" id="theme-toggle" aria-label="{html.escape(pages_i18n.t(locale, 'theme_dark'), quote=True)}"><span class="theme-label">{html.escape(pages_i18n.t(locale, "theme_dark"))}</span></button>
       <a class="btn btn-quiet" href="{GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer">GitHub{svg_icon("external")}</a>
     </div>
   </header>
@@ -1946,26 +2044,26 @@ def render_page_shell(
   </div>
   <footer class="footer">
     <div class="footer-inner">
-      <span>gdpm &amp; gdx for Godot 4.7.2 · Deterministic SSOT documentation</span>
+      <span>{html.escape(pages_i18n.t(locale, "site_tagline"))}</span>
       <div class="footer-links">
         <a href="{prefix}llms.txt">llms.txt</a>
         <a href="{prefix}api/ssot.json">api/ssot.json</a>
-        <a href="{prefix}schemas/index.html">Schemas</a>
-        <a href="{prefix}errors/index.html">Errors</a>
-        <a href="{prefix}LICENSE">MIT License</a>
+        <a href="{prefix}{locale_site_path('schemas/index.html', locale)}">{html.escape(pages_i18n.t(locale, "nav_schemas"))}</a>
+        <a href="{prefix}{locale_site_path('errors/index.html', locale)}">{html.escape(pages_i18n.t(locale, "nav_errors"))}</a>
+        <a href="{prefix}LICENSE">{html.escape(pages_i18n.t(locale, "license"))}</a>
       </div>
     </div>
   </footer>
-  <div class="search-backdrop" id="search-backdrop" role="dialog" aria-modal="true" aria-label="Search documentation">
+  <div class="search-backdrop" id="search-backdrop" role="dialog" aria-modal="true" aria-label="{html.escape(pages_i18n.t(locale, 'search_dialog_aria'), quote=True)}">
     <div class="search-modal">
       <div class="search-head">
         {svg_icon("search")}
-        <input class="input" id="search-input" type="search" placeholder="Search docs, ERR_* codes, CLI commands, MCP tools...">
-        <button type="button" class="btn btn-quiet" id="search-close" aria-label="Close search"><kbd>Esc</kbd></button>
+        <input class="input" id="search-input" type="search" placeholder="{html.escape(pages_i18n.t(locale, 'search_placeholder'), quote=True)}">
+        <button type="button" class="btn btn-quiet" id="search-close" aria-label="{html.escape(pages_i18n.t(locale, 'search_close_aria'), quote=True)}"><kbd>Esc</kbd></button>
       </div>
       <div class="search-cats">{cat_buttons}</div>
       <div class="search-results" id="search-results"></div>
-      <div class="search-foot"><span>Arrow keys to navigate · Enter to open</span><span>Press / or ⌘K anytime</span></div>
+      <div class="search-foot"><span>{html.escape(pages_i18n.t(locale, "search_hint_nav"))}</span><span>{html.escape(pages_i18n.t(locale, "search_hint_open"))}</span></div>
     </div>
   </div>
   <script src="{prefix}assets/site.js" defer></script>
@@ -1988,6 +2086,7 @@ def build_ssot_payload(repo_root: Path, base_url: str) -> dict[str, object]:
         "project": "gdpm",
         "base_url": base_url.rstrip("/"),
         "repository": GITHUB_REPO_URL,
+        "locales": list(pages_i18n.LOCALES),
         "invariants": {
             "schemas": len(schemas),
             "c_abi_exports": len(c_exports),
@@ -2009,22 +2108,23 @@ def build_ssot_payload(repo_root: Path, base_url: str) -> dict[str, object]:
     }
 
 
-def render_landing_body(ssot: dict[str, object]) -> str:
+def render_landing_body(ssot: dict[str, object], locale: str = "en") -> str:
     inv = ssot["invariants"]
     assert isinstance(inv, dict)
+    is_zh = locale == "zh-CN"
     surfaces = [
-        ("cli", "Native CLI", "Zero-runtime C++20 single binary", "bash", "gdpm init --template addon\ngdpm add @godot/ui@^2.1.0 --json\ngdpm install --ci\ngdpm store verify --json"),
-        ("gdx", "gdx Runner", "3-tier ephemeral tool execution", "bash", "gdx --version\ngdx @tools/format -- --check addons/my_game"),
-        ("mcp", "MCP Server", "stdio JSON-RPC 2.0 · --read-only default", "bash", "python3 scripts/gdpm_mcp_launcher.py --project . --read-only"),
-        ("python", "Python SDK", "ctypes over 7-export libgdpm_core C ABI", "python", 'from gdpm import GdpmClient\nclient = GdpmClient()\nplan = client.plan_install(".")\nprint(plan)'),
-        ("nodejs", "Node.js SDK", "ESM wrapper over native core / CLI", "ts", 'import { GdpmClient } from "./bindings/nodejs/index.mjs";\nconst client = new GdpmClient();\nconst result = await client.validateMany(["godot.json"]);'),
-        ("rust", "Rust Crate", "Safe FFI wrapper (bindings/rust/)", "rust", 'use gdpm::GdpmClient;\nlet client = GdpmClient::new()?;\nlet status = client.validate_many(&["godot.json"])?;'),
-        ("go", "Go Module", "cgo + wazero dual backend (bindings/go/)", "go", 'client, err := gdpm.NewClient()\nplan, err := client.PlanInstall(".")'),
-        ("csharp", "C# .NET 10", "P/Invoke bindings for Godot_mono", "csharp", 'using Gdpm.Bindings;\nusing var client = new GdpmClient();\nvar outJson = client.ExportPrepare(checkOnly: true);'),
-        ("gdext", "GDExtension", "In-process C++20 addon bridge", "ini", '[configuration]\nentry_symbol = "gdpm_library_init"\ncompatibility_minimum = "4.7"'),
-        ("wasm", "WASM / WASI", "Browser & sandboxed core compilation target", "bash", "python3 scripts/build_wasm.py --out build/wasm\nnode tests/test_wasm_runtime.mjs build/wasm"),
-        ("gdscript", "Pure GDScript", "Zero-binary Godot 4.7.2 fallback", "bash", "godot --headless --script addons/gdpm/cli/gdpm_cli.gd -- --help"),
-        ("docker", "Docker OCI", "Non-root multi-stage slim & Godot CI images", "bash", "docker build -f docker/slim.Dockerfile -t gdpm:slim .\ndocker run --rm gdpm:slim --version"),
+        ("cli", "原生 CLI" if is_zh else "Native CLI", "零运行时 C++20 单文件二进制" if is_zh else "Zero-runtime C++20 single binary", "bash", "gdpm init --template addon\ngdpm add @godot/ui@^2.1.0 --json\ngdpm install --ci\ngdpm store verify --json"),
+        ("gdx", "gdx 运行器" if is_zh else "gdx Runner", "三级临时工具执行器" if is_zh else "3-tier ephemeral tool execution", "bash", "gdx --version\ngdx @tools/format -- --check addons/my_game"),
+        ("mcp", "MCP 服务端" if is_zh else "MCP Server", "stdio JSON-RPC 2.0 · 默认 --read-only" if is_zh else "stdio JSON-RPC 2.0 · --read-only default", "bash", "python3 scripts/gdpm_mcp_launcher.py --project . --read-only"),
+        ("python", "Python SDK", "基于 7 导出 libgdpm_core C ABI 的 ctypes" if is_zh else "ctypes over 7-export libgdpm_core C ABI", "python", 'from gdpm import GdpmClient\nclient = GdpmClient()\nplan = client.plan_install(".")\nprint(plan)'),
+        ("nodejs", "Node.js SDK", "面向原生内核 / CLI 的 ESM 封装" if is_zh else "ESM wrapper over native core / CLI", "ts", 'import { GdpmClient } from "./bindings/nodejs/index.mjs";\nconst client = new GdpmClient();\nconst result = await client.validateMany(["godot.json"]);'),
+        ("rust", "Rust Crate", "安全 FFI 封装 (bindings/rust/)" if is_zh else "Safe FFI wrapper (bindings/rust/)", "rust", 'use gdpm::GdpmClient;\nlet client = GdpmClient::new()?;\nlet status = client.validate_many(&["godot.json"])?;'),
+        ("go", "Go Module", "cgo + wazero 双后端 (bindings/go/)" if is_zh else "cgo + wazero dual backend (bindings/go/)", "go", 'client, err := gdpm.NewClient()\nplan, err := client.PlanInstall(".")'),
+        ("csharp", "C# .NET 10", "面向 Godot_mono 的 P/Invoke 绑定" if is_zh else "P/Invoke bindings for Godot_mono", "csharp", 'using Gdpm.Bindings;\nusing var client = new GdpmClient();\nvar outJson = client.ExportPrepare(checkOnly: true);'),
+        ("gdext", "GDExtension", "进程内 C++20 插件桥接" if is_zh else "In-process C++20 addon bridge", "ini", '[configuration]\nentry_symbol = "gdpm_library_init"\ncompatibility_minimum = "4.7"'),
+        ("wasm", "WASM / OPFS", "浏览器 VFS + OPFS 与沙箱编译目标" if is_zh else "Browser VFS + OPFS & sandboxed core target", "bash", "python3 scripts/build_wasm.py --out build/wasm\nnode tests/test_wasm_runtime.mjs build/wasm"),
+        ("gdscript", "纯 GDScript" if is_zh else "Pure GDScript", "零二进制 Godot 4.7.2 兜底实现" if is_zh else "Zero-binary Godot 4.7.2 fallback", "bash", "godot --headless --script addons/gdpm/cli/gdpm_cli.gd -- --help"),
+        ("docker", "Docker OCI", "非 root 多阶段 slim 与 Godot CI 镜像" if is_zh else "Non-root multi-stage slim & Godot CI images", "bash", "docker build -f docker/slim.Dockerfile -t gdpm:slim .\ndocker run --rm gdpm:slim --version"),
     ]
     nav_buttons = "".join(
         f'<button type="button" class="surface-btn{" active" if idx == 0 else ""}" '
@@ -2036,102 +2136,108 @@ def render_landing_body(ssot: dict[str, object]) -> str:
         f'<div class="surface-panel{" active" if idx == 0 else ""}" data-panel="{key}">'
         f'<div class="surface-meta"><strong>{html.escape(label)}</strong>'
         f'<span class="surface-layer">{html.escape(layer)}</span></div>'
-        f"{render_code_block(code, lang)}</div>"
+        f"{render_code_block(code, lang, locale)}</div>"
         for idx, (key, label, layer, lang, code) in enumerate(surfaces)
     )
 
     verify_cmd = "python3 scripts/verify_local.py"
+    prefix = "../" if locale != "en" else ""
+    copy_txt = html.escape(pages_i18n.t(locale, "copy"))
     return f"""
 <section class="masthead">
   <div>
     <h1>gdpm &amp; gdx</h1>
-    <p class="masthead-lead">Zero-dependency C++20 native package manager, volume-sharded SHA-256 CAS deduplication engine, and ephemeral tool runner for Godot 4.7.2, unified across eleven runtime surfaces from one deterministic SSOT.</p>
+    <p class="masthead-lead">{html.escape(pages_i18n.t(locale, "home_lead"))}</p>
     <div class="masthead-actions">
-      <a class="btn btn-primary" href="playground/index.html"><span>Try WASM Playground</span>{svg_icon("arrow-right")}</a>
-      <a class="btn" href="docs/index.html">Documentation Hub</a>
-      <a class="btn" href="errors/index.html">Error Explorer</a>
-      <a class="btn" href="schemas/index.html">Schema Browser</a>
+      <a class="btn btn-primary" href="playground/index.html"><span>{html.escape(pages_i18n.t(locale, "home_cta_playground"))}</span>{svg_icon("arrow-right")}</a>
+      <a class="btn" href="docs/index.html">{html.escape(pages_i18n.t(locale, "home_cta_docs"))}</a>
+      <a class="btn" href="errors/index.html">{html.escape(pages_i18n.t(locale, "home_cta_errors"))}</a>
+      <a class="btn" href="schemas/index.html">{html.escape(pages_i18n.t(locale, "home_cta_schemas"))}</a>
     </div>
     <div class="cmd-strip">
       <code>{html.escape(verify_cmd)}</code>
-      <button type="button" class="copy-btn" data-copy-text="{html.escape(verify_cmd, quote=True)}">{svg_icon("copy")}<span class="copy-label">Copy</span></button>
+      <button type="button" class="copy-btn" data-copy-text="{html.escape(verify_cmd, quote=True)}">{svg_icon("copy")}<span class="copy-label">{copy_txt}</span></button>
     </div>
   </div>
-  <dl class="ledger" aria-label="Verified specification invariants">
-    <div class="ledger-row"><dt>Core Engine</dt><dd>C++20 · 0 runtime deps</dd></div>
-    <div class="ledger-row"><dt>C ABI Surface</dt><dd>{inv["c_abi_exports"]} exported functions</dd></div>
-    <div class="ledger-row"><dt>JSON Schemas</dt><dd>{inv["schemas"]} · Draft 2020-12</dd></div>
-    <div class="ledger-row"><dt>Canonical Errors</dt><dd>{inv["error_codes"]} ERR_* codes</dd></div>
-    <div class="ledger-row"><dt>MCP Protocol</dt><dd>{inv["mcp_tools"]} tools · {inv["mcp_resources"]} res · {inv["mcp_prompts"]} prompts</dd></div>
-    <div class="ledger-row"><dt>Agent Harnesses</dt><dd>{inv["harnesses"]} configured platforms</dd></div>
-    <div class="ledger-row"><dt>Latency Budgets</dt><dd>BM-01 ≤ 50ms · BM-02 ≤ 80ms</dd></div>
-    <div class="ledger-row"><dt>Verification</dt><dd>T1–T{inv["tests"]} (Release + ASan)</dd></div>
+  <dl class="ledger" aria-label="{html.escape(pages_i18n.t(locale, 'ledger_aria'), quote=True)}">
+    <div class="ledger-row"><dt>{html.escape(pages_i18n.t(locale, "ledger_core"))}</dt><dd>{html.escape(pages_i18n.t(locale, "ledger_core_val"))}</dd></div>
+    <div class="ledger-row"><dt>{html.escape(pages_i18n.t(locale, "ledger_cabi"))}</dt><dd>{html.escape(pages_i18n.t(locale, "ledger_cabi_val", n=inv["c_abi_exports"]))}</dd></div>
+    <div class="ledger-row"><dt>{html.escape(pages_i18n.t(locale, "ledger_schemas"))}</dt><dd>{html.escape(pages_i18n.t(locale, "ledger_schemas_val", n=inv["schemas"]))}</dd></div>
+    <div class="ledger-row"><dt>{html.escape(pages_i18n.t(locale, "ledger_errors"))}</dt><dd>{html.escape(pages_i18n.t(locale, "ledger_errors_val", n=inv["error_codes"]))}</dd></div>
+    <div class="ledger-row"><dt>{html.escape(pages_i18n.t(locale, "ledger_mcp"))}</dt><dd>{html.escape(pages_i18n.t(locale, "ledger_mcp_val", tools=inv["mcp_tools"], res=inv["mcp_resources"], prompts=inv["mcp_prompts"]))}</dd></div>
+    <div class="ledger-row"><dt>{html.escape(pages_i18n.t(locale, "ledger_harnesses"))}</dt><dd>{html.escape(pages_i18n.t(locale, "ledger_harnesses_val", n=inv["harnesses"]))}</dd></div>
+    <div class="ledger-row"><dt>{html.escape(pages_i18n.t(locale, "ledger_latency"))}</dt><dd>BM-01 ≤ 50ms · BM-02 ≤ 80ms</dd></div>
+    <div class="ledger-row"><dt>{html.escape(pages_i18n.t(locale, "ledger_verify"))}</dt><dd>{html.escape(pages_i18n.t(locale, "ledger_verify_val", n=inv["tests"]))}</dd></div>
   </dl>
 </section>
 
 <section class="portal-section">
   <div class="section-head">
-    <h2>One core, every entrypoint</h2>
-    <p>Inspect how the same lockfile, schema validators, and CAS storage contract surface across native binaries, Godot runtimes, SDKs, MCP, and containers.</p>
+    <h2>{html.escape(pages_i18n.t(locale, "matrix_title"))}</h2>
+    <p>{html.escape(pages_i18n.t(locale, "matrix_desc"))}</p>
   </div>
   <div class="surface-matrix" data-surface-matrix="entrypoints">
-    <div class="surface-nav" role="tablist" aria-label="Entrypoint surfaces">{nav_buttons}</div>
+    <div class="surface-nav" role="tablist" aria-label="{html.escape(pages_i18n.t(locale, 'matrix_aria'), quote=True)}">{nav_buttons}</div>
     <div class="surface-pane">{panels}</div>
   </div>
 </section>
 
 <section class="portal-section">
   <div class="section-head">
-    <h2>Reading index by role</h2>
-    <p>Follow the shortest path to the specification that answers your task.</p>
+    <h2>{html.escape(pages_i18n.t(locale, "roles_title"))}</h2>
+    <p>{html.escape(pages_i18n.t(locale, "roles_desc"))}</p>
   </div>
   <div class="role-list">
     <div class="role-row">
-      <h3>Godot Developer</h3>
-      <p>Declarative <code>godot.json</code> manifests, deterministic lockfiles, CAS linking, and ephemeral <code>gdx</code> execution.</p>
-      <div class="role-links"><a href="docs/manifests-and-resolution.html">Manifests</a><a href="docs/cli-and-ci.html">CLI &amp; CI</a><a href="docs/gdx-runner.html">gdx Runner</a></div>
+      <h3>{pages_i18n.t(locale, "role_dev_title")}</h3>
+      <p>{pages_i18n.t(locale, "role_dev_desc")}</p>
+      <div class="role-links"><a href="docs/manifests-and-resolution.html">{pages_i18n.t(locale, "role_dev_l1")}</a><a href="docs/cli-and-ci.html">{pages_i18n.t(locale, "role_dev_l2")}</a><a href="docs/gdx-runner.html">{pages_i18n.t(locale, "role_dev_l3")}</a></div>
     </div>
     <div class="role-row">
-      <h3>Core &amp; Binding Engineer</h3>
-      <p>Zero-dependency C++20 kernel, 7-export C ABI, storage deduplication, performance budgets, and ADRs.</p>
-      <div class="role-links"><a href="docs/architecture.html">Architecture</a><a href="docs/storage-and-linking.html">Storage</a><a href="docs/adr/0001-single-core-eleven-entrypoints.html">ADRs</a></div>
+      <h3>{pages_i18n.t(locale, "role_core_title")}</h3>
+      <p>{pages_i18n.t(locale, "role_core_desc")}</p>
+      <div class="role-links"><a href="docs/architecture.html">{pages_i18n.t(locale, "role_core_l1")}</a><a href="docs/storage-and-linking.html">{pages_i18n.t(locale, "role_core_l2")}</a><a href="docs/adr/0001-single-core-eleven-entrypoints.html">{pages_i18n.t(locale, "role_core_l3")}</a></div>
     </div>
     <div class="role-row">
-      <h3>AI Agent &amp; MCP Integrator</h3>
-      <p>Read-only MCP defaults, single-use TOCTOU <code>plan_hash</code>, 8-harness setups, and Code Mode recipes.</p>
-      <div class="role-links"><a href="docs/agent-integration.html">Agent Spec</a><a href="skills/gdpm/index.html">Skill</a><a href="errors/index.html">Errors</a></div>
+      <h3>{pages_i18n.t(locale, "role_agent_title")}</h3>
+      <p>{pages_i18n.t(locale, "role_agent_desc")}</p>
+      <div class="role-links"><a href="docs/agent-integration.html">{pages_i18n.t(locale, "role_agent_l1")}</a><a href="skills/gdpm/index.html">{pages_i18n.t(locale, "role_agent_l2")}</a><a href="errors/index.html">{pages_i18n.t(locale, "role_agent_l3")}</a></div>
     </div>
     <div class="role-row">
-      <h3>Security &amp; CI Maintainer</h3>
-      <p>ZIP traversal defenses, <code>is_link()</code> guards, secret redaction, and SHA-pinned Node-24 workflows.</p>
-      <div class="role-links"><a href="docs/security-and-roadmap.html">Security</a><a href="docs/testing-and-verification.html">Verification</a><a href="SECURITY.html">Policy</a></div>
+      <h3>{pages_i18n.t(locale, "role_sec_title")}</h3>
+      <p>{pages_i18n.t(locale, "role_sec_desc")}</p>
+      <div class="role-links"><a href="docs/security-and-roadmap.html">{pages_i18n.t(locale, "role_sec_l1")}</a><a href="docs/testing-and-verification.html">{pages_i18n.t(locale, "role_sec_l2")}</a><a href="SECURITY.html">{pages_i18n.t(locale, "role_sec_l3")}</a></div>
     </div>
   </div>
 </section>
 
 <section class="portal-section">
   <div class="section-head">
-    <h2>Machine-readable index</h2>
-    <p>Direct endpoints for automation, CI checks, and LLM context loaders.</p>
+    <h2>{html.escape(pages_i18n.t(locale, "machine_title"))}</h2>
+    <p>{html.escape(pages_i18n.t(locale, "machine_desc"))}</p>
   </div>
   <div class="resource-strip">
-    <a class="resource-link" href="api/ssot.json"><strong>SSOT API</strong><span>api/ssot.json</span></a>
-    <a class="resource-link" href="search-index.json"><strong>Search Index</strong><span>search-index.json</span></a>
-    <a class="resource-link" href="llms.txt"><strong>LLM Manifest</strong><span>llms.txt</span></a>
-    <a class="resource-link" href="schemas/index.html"><strong>JSON Schemas</strong><span>schemas/v1/</span></a>
-    <a class="resource-link" href="docs/reference-matrix.html"><strong>Reference Matrix</strong><span>docs/reference-matrix.html</span></a>
+    <a class="resource-link" href="{prefix}api/ssot.json"><strong>{html.escape(pages_i18n.t(locale, "res_ssot"))}</strong><span>api/ssot.json</span></a>
+    <a class="resource-link" href="{locale_site_path('search-index.json', locale) if locale == 'en' else 'search-index.json'}"><strong>{html.escape(pages_i18n.t(locale, "res_search"))}</strong><span>{locale_site_path('search-index.json', locale)}</span></a>
+    <a class="resource-link" href="{prefix}llms.txt"><strong>{html.escape(pages_i18n.t(locale, "res_llms"))}</strong><span>llms.txt</span></a>
+    <a class="resource-link" href="schemas/index.html"><strong>{html.escape(pages_i18n.t(locale, "res_schemas"))}</strong><span>schemas/v1/</span></a>
+    <a class="resource-link" href="docs/reference-matrix.html"><strong>{html.escape(pages_i18n.t(locale, "res_matrix"))}</strong><span>docs/reference-matrix.html</span></a>
   </div>
 </section>
 """
 
 
-def render_errors_body(ssot: dict[str, object]) -> str:
+def render_errors_body(ssot: dict[str, object], locale: str = "en") -> str:
     error_codes = ssot["error_codes"]
     assert isinstance(error_codes, list)
     safe_count = sum(1 for entry in error_codes if entry["safe_auto"])
     manual_count = len(error_codes) - safe_count
     exit_codes = sorted({int(entry["exit_code"]) for entry in error_codes})
-    exit_options = "".join(f'<option value="{code}">Exit {code}</option>' for code in exit_codes)
+    exit_options = "".join(
+        f'<option value="{code}">{html.escape(pages_i18n.t(locale, "errors_exit_option", code=code))}</option>'
+        for code in exit_codes
+    )
+    copy_txt = html.escape(pages_i18n.t(locale, "copy"))
     rows: list[str] = []
     for entry in error_codes:
         code = str(entry["code"])
@@ -2139,12 +2245,17 @@ def render_errors_body(ssot: dict[str, object]) -> str:
         badge_cls = "badge-ok" if entry["safe_auto"] else "badge-manual"
         badge_txt = "safe_auto" if entry["safe_auto"] else "manual"
         raw_cmd = str(entry["command"]) if entry["command"] else ""
+        desc_text = (
+            pages_i18n.ERROR_DESCRIPTIONS_ZH.get(code, str(entry["description"]))
+            if locale == "zh-CN"
+            else str(entry["description"])
+        )
         if raw_cmd:
             cmd_html = (
                 f'<span class="inline-cmd"><code>{html.escape(raw_cmd)}</code>'
                 f'<button type="button" class="copy-btn" data-copy-text="{html.escape(raw_cmd, quote=True)}" '
                 f'aria-label="Copy remediation command for {html.escape(code, quote=True)}">'
-                f'{svg_icon("copy")}<span class="copy-label">Copy</span></button></span>'
+                f'{svg_icon("copy")}<span class="copy-label">{copy_txt}</span></button></span>'
             )
         else:
             cmd_html = "-"
@@ -2154,45 +2265,45 @@ def render_errors_body(ssot: dict[str, object]) -> str:
             f'<td>{entry["exit_code"]}</td>'
             f'<td><code>{html.escape(str(entry["action"]))}</code></td>'
             f'<td><span class="badge {badge_cls}">{badge_txt}</span></td>'
-            f'<td>{html.escape(str(entry["description"]))}</td>'
+            f'<td>{html.escape(desc_text)}</td>'
             f"<td>{cmd_html}</td>"
             "</tr>"
         )
     return f"""
-<h1>Canonical Error Explorer</h1>
-<p>Every canonical <code>ERR_*</code> code emitted by <code>libgdpm_core</code>, extracted directly from <code>core_cpp/src/agent_support.hpp</code> with stable anchor permalinks.</p>
+<h1>{html.escape(pages_i18n.t(locale, "errors_title"))}</h1>
+<p>{pages_i18n.t(locale, "errors_lead")}</p>
 <div class="summary-strip">
-  <span><strong>{len(error_codes)}</strong>Total codes</span>
+  <span><strong>{len(error_codes)}</strong>{html.escape(pages_i18n.t(locale, "errors_total"))}</span>
   <span><strong>{safe_count}</strong>safe_auto</span>
   <span><strong>{manual_count}</strong>manual</span>
-  <span><strong>{len(exit_codes)}</strong>Exit codes ({", ".join(str(c) for c in exit_codes)})</span>
+  <span><strong>{len(exit_codes)}</strong>{html.escape(pages_i18n.t(locale, "errors_exit_codes"))} ({", ".join(str(c) for c in exit_codes)})</span>
 </div>
 <div class="filter-bar">
   <div class="seg-group" role="group" aria-label="Filter by remediation mode">
-    <button type="button" class="seg-btn active" data-auto-filter="all">All</button>
+    <button type="button" class="seg-btn active" data-auto-filter="all">{html.escape(pages_i18n.t(locale, "cat_all"))}</button>
     <button type="button" class="seg-btn" data-auto-filter="true">safe_auto</button>
     <button type="button" class="seg-btn" data-auto-filter="false">manual</button>
   </div>
-  <input class="input" id="error-filter-input" type="search" placeholder="Filter by code, action, description, or command...">
-  <select class="btn" id="error-filter-exit" aria-label="Filter by exit code">
-    <option value="all">All exit codes</option>
+  <input class="input" id="error-filter-input" type="search" placeholder="{html.escape(pages_i18n.t(locale, 'errors_filter_placeholder'), quote=True)}">
+  <select class="btn" id="error-filter-exit" aria-label="{html.escape(pages_i18n.t(locale, 'errors_filter_all_exits'), quote=True)}">
+    <option value="all">{html.escape(pages_i18n.t(locale, "errors_filter_all_exits"))}</option>
     {exit_options}
   </select>
   <span class="badge" id="error-count">{len(error_codes)} / {len(error_codes)}</span>
 </div>
 <div class="table-wrap">
   <table id="error-table">
-    <thead><tr><th>Code</th><th>Exit</th><th>Action</th><th>Mode</th><th>Description</th><th>Recommended Command</th></tr></thead>
+    <thead><tr><th>{html.escape(pages_i18n.t(locale, "errors_col_code"))}</th><th>{html.escape(pages_i18n.t(locale, "errors_col_exit"))}</th><th>{html.escape(pages_i18n.t(locale, "errors_col_action"))}</th><th>{html.escape(pages_i18n.t(locale, "errors_col_mode"))}</th><th>{html.escape(pages_i18n.t(locale, "errors_col_desc"))}</th><th>{html.escape(pages_i18n.t(locale, "errors_col_cmd"))}</th></tr></thead>
     <tbody>
       {"".join(rows)}
-      <tr id="error-empty-row" style="display:none"><td colspan="6">No error codes match the current filter. <button type="button" class="btn" id="error-reset" style="margin-left:0.5rem">Reset filters</button></td></tr>
+      <tr id="error-empty-row" style="display:none"><td colspan="6">{html.escape(pages_i18n.t(locale, "errors_empty"))} <button type="button" class="btn" id="error-reset" style="margin-left:0.5rem">{html.escape(pages_i18n.t(locale, "errors_reset"))}</button></td></tr>
     </tbody>
   </table>
 </div>
 """
 
 
-def render_schemas_body(ssot: dict[str, object], repo_root: Path) -> str:
+def render_schemas_body(ssot: dict[str, object], repo_root: Path, locale: str = "en", prefix: str = "../") -> str:
     schemas = ssot["schemas"]
     assert isinstance(schemas, list)
     items: list[str] = []
@@ -2200,86 +2311,96 @@ def render_schemas_body(ssot: dict[str, object], repo_root: Path) -> str:
         filename = str(schema["filename"])
         target = str(schema["target"])
         strict = not bool(schema["additional_properties"])
-        strict_badge = '<span class="badge badge-strict">Strict · additionalProperties: false</span>' if strict else '<span class="badge">Extensible</span>'
+        strict_badge = (
+            f'<span class="badge badge-strict">{html.escape(pages_i18n.t(locale, "schemas_strict"))}</span>'
+            if strict
+            else f'<span class="badge">{html.escape(pages_i18n.t(locale, "schemas_extensible"))}</span>'
+        )
         req_html = " ".join(f"<code>{html.escape(str(field))}</code>" for field in schema["required"])
         validate_cmd = f"gdpm validate --schema {target} <file.json> --json"
         raw_schema = (repo_root / "schemas" / "v1" / filename).read_text(encoding="utf-8")
         schema_id = str(schema["id"])
+        schema_title = (
+            pages_i18n.SCHEMA_TITLES_ZH.get(target, str(schema["title"]))
+            if locale == "zh-CN"
+            else str(schema["title"])
+        )
         items.append(
             f'<section class="schema-item" id="{html.escape(target, quote=True)}">'
             f'<div class="schema-head"><h2>{html.escape(filename)}</h2>{strict_badge}</div>'
-            f"<p>{html.escape(str(schema['title']))}</p>"
+            f"<p>{html.escape(schema_title)}</p>"
             f'<div class="schema-meta">'
             f'<span><strong>$id:</strong> <code>{html.escape(schema_id)}</code></span>'
-            f'<button type="button" class="copy-btn" data-copy-text="{html.escape(schema_id, quote=True)}">{svg_icon("copy")}<span class="copy-label">Copy $id</span></button>'
+            f'<button type="button" class="copy-btn" data-copy-text="{html.escape(schema_id, quote=True)}">{svg_icon("copy")}<span class="copy-label">{html.escape(pages_i18n.t(locale, "schemas_copy_id"))}</span></button>'
             "</div>"
-            f'<div class="schema-req"><strong>Required:</strong> {req_html}</div>'
+            f'<div class="schema-req"><strong>{html.escape(pages_i18n.t(locale, "schemas_required"))}</strong> {req_html}</div>'
             f'<div class="schema-actions">'
-            f'<a class="btn btn-primary" href="../schemas/v1/{html.escape(filename, quote=True)}">{svg_icon("download")}<span>Download JSON</span></a>'
-            f'<button type="button" class="btn" data-copy-text="{html.escape(validate_cmd, quote=True)}">{svg_icon("copy")}<span class="copy-label">Copy validate command</span></button>'
+            f'<a class="btn btn-primary" href="{prefix}schemas/v1/{html.escape(filename, quote=True)}">{svg_icon("download")}<span>{html.escape(pages_i18n.t(locale, "schemas_download"))}</span></a>'
+            f'<button type="button" class="btn" data-copy-text="{html.escape(validate_cmd, quote=True)}">{svg_icon("copy")}<span class="copy-label">{html.escape(pages_i18n.t(locale, "schemas_copy_cmd"))}</span></button>'
             "</div>"
-            f'<details class="schema-viewer"><summary>Inspect JSON Schema</summary>{render_code_block(raw_schema, "json")}</details>'
+            f'<details class="schema-viewer"><summary>{html.escape(pages_i18n.t(locale, "schemas_inspect"))}</summary>{render_code_block(raw_schema, "json", locale)}</details>'
             "</section>"
         )
     return f"""
-<h1>JSON Schema Browser</h1>
-<p>Verbatim-mirrored Draft 2020-12 contracts from <code>schemas/v1/</code> used identically by native CLI validators, MCP envelopes, GDScript fallback, and language SDKs.</p>
+<h1>{html.escape(pages_i18n.t(locale, "schemas_title"))}</h1>
+<p>{pages_i18n.t(locale, "schemas_lead")}</p>
 <div class="schema-list">{"".join(items)}</div>
 """
 
 
-def render_playground_body(ssot: dict[str, object]) -> str:
+def render_playground_body(ssot: dict[str, object], locale: str = "en", prefix: str = "../") -> str:
     inv = ssot["invariants"]
     assert isinstance(inv, dict)
+    worker_url = "./worker.js" if locale == "en" else f"{prefix}playground/worker.js"
     return f"""
-<div class="pg-wrap">
+<div class="pg-wrap" id="pg-root" data-worker-url="{html.escape(worker_url, quote=True)}">
   <header class="pg-header">
     <div>
-      <h1>WASM Playground</h1>
-      <p>Run the real C++20 <code>libgdpm_core</code> engine directly in your browser via single-threaded WebAssembly inside a Web Worker with a mounted <code>VFS + OPFS</code> filesystem that persists <code>/workspace</code> and <code>/store</code> CAS across reloads.</p>
+      <h1>{html.escape(pages_i18n.t(locale, "pg_title"))}</h1>
+      <p>{pages_i18n.t(locale, "pg_lead")}</p>
     </div>
     <div class="pg-status-row">
       <span class="pg-status-badge" id="pg-status" data-state="loading" role="status" aria-live="polite">
         <span class="pg-status-dot" aria-hidden="true"></span>
-        <span id="pg-status-text">Initializing WASM…</span>
+        <span id="pg-status-text">{html.escape(pages_i18n.t(locale, "pg_status_init"))}</span>
       </span>
       <span class="pg-status-badge" id="pg-vfs-status" data-state="loading">
         <span class="pg-status-dot" aria-hidden="true"></span>
-        <span id="pg-vfs-status-text">Probing OPFS…</span>
+        <span id="pg-vfs-status-text">{html.escape(pages_i18n.t(locale, "pg_vfs_probing"))}</span>
       </span>
-      <a class="btn btn-quiet" href="../errors/index.html">Error Explorer</a>
+      <a class="btn btn-quiet" href="../errors/index.html">{html.escape(pages_i18n.t(locale, "home_cta_errors"))}</a>
     </div>
   </header>
 
   <div class="pg-toolbar">
     <div class="pg-field">
-      <label for="pg-scenario">Scenario</label>
+      <label for="pg-scenario">{html.escape(pages_i18n.t(locale, "pg_scenario"))}</label>
       <select class="pg-select" id="pg-scenario"></select>
     </div>
     <div class="pg-field">
-      <label for="pg-host-godot">Host Godot</label>
-      <input class="pg-select" id="pg-host-godot" type="text" value="4.7.2" size="7" aria-label="Simulated host Godot version">
+      <label for="pg-host-godot">{html.escape(pages_i18n.t(locale, "pg_host_godot"))}</label>
+      <input class="pg-select" id="pg-host-godot" type="text" value="4.7.2" size="7" aria-label="{html.escape(pages_i18n.t(locale, 'pg_host_godot'), quote=True)}">
     </div>
     <div class="pg-field">
-      <label for="pg-host-flavor">Flavor</label>
+      <label for="pg-host-flavor">{html.escape(pages_i18n.t(locale, "pg_flavor"))}</label>
       <select class="pg-select" id="pg-host-flavor">
         <option value="standard">standard</option>
         <option value="mono">mono</option>
       </select>
     </div>
     <div class="pg-field">
-      <label for="pg-vfs-backend">VFS</label>
+      <label for="pg-vfs-backend">{html.escape(pages_i18n.t(locale, "pg_vfs"))}</label>
       <select class="pg-select" id="pg-vfs-backend">
-        <option value="opfs">OPFS (Persistent)</option>
-        <option value="memfs">MEMFS (Ephemeral)</option>
+        <option value="opfs">{html.escape(pages_i18n.t(locale, "pg_vfs_opfs"))}</option>
+        <option value="memfs">{html.escape(pages_i18n.t(locale, "pg_vfs_memfs"))}</option>
       </select>
     </div>
     <div class="pg-toolbar-spacer"></div>
-    <button type="button" class="pg-mini-btn" id="pg-vfs-sync">Sync OPFS</button>
-    <button type="button" class="pg-mini-btn" id="pg-vfs-clear">Clear OPFS</button>
-    <button type="button" class="pg-mini-btn" id="pg-tamper-cas">Tamper CAS Blob</button>
-    <button type="button" class="pg-mini-btn" id="pg-share">Share URL</button>
-    <button type="button" class="pg-mini-btn" id="pg-reset">Reset</button>
+    <button type="button" class="pg-mini-btn" id="pg-vfs-sync">{html.escape(pages_i18n.t(locale, "pg_sync_opfs"))}</button>
+    <button type="button" class="pg-mini-btn" id="pg-vfs-clear">{html.escape(pages_i18n.t(locale, "pg_clear_opfs"))}</button>
+    <button type="button" class="pg-mini-btn" id="pg-tamper-cas">{html.escape(pages_i18n.t(locale, "pg_tamper"))}</button>
+    <button type="button" class="pg-mini-btn" id="pg-share">{html.escape(pages_i18n.t(locale, "pg_share"))}</button>
+    <button type="button" class="pg-mini-btn" id="pg-reset">{html.escape(pages_i18n.t(locale, "pg_reset"))}</button>
   </div>
 
   <div class="pg-banner" id="pg-banner" role="alert"></div>
@@ -2287,9 +2408,9 @@ def render_playground_body(ssot: dict[str, object]) -> str:
   <section class="pg-grid" aria-label="Interactive WASM workbench">
     <div class="pg-panel pg-files-panel">
       <div class="pg-panel-head">
-        <p class="pg-panel-title">VFS Files</p>
+        <p class="pg-panel-title">{html.escape(pages_i18n.t(locale, "pg_files_title"))}</p>
         <div class="pg-panel-actions">
-          <button type="button" class="pg-mini-btn" id="pg-new-file">New File</button>
+          <button type="button" class="pg-mini-btn" id="pg-new-file">{html.escape(pages_i18n.t(locale, "pg_new_file"))}</button>
         </div>
       </div>
       <div class="pg-file-tree" id="pg-file-tree"></div>
@@ -2297,36 +2418,36 @@ def render_playground_body(ssot: dict[str, object]) -> str:
 
     <div class="pg-panel">
       <div class="pg-panel-head">
-        <p class="pg-panel-title">File Editor</p>
+        <p class="pg-panel-title">{html.escape(pages_i18n.t(locale, "pg_editor_title"))}</p>
         <div class="pg-panel-actions">
-          <button type="button" class="pg-mini-btn" id="pg-save-file">Save</button>
-          <button type="button" class="pg-mini-btn" id="pg-delete-file">Delete</button>
+          <button type="button" class="pg-mini-btn" id="pg-save-file">{html.escape(pages_i18n.t(locale, "pg_save"))}</button>
+          <button type="button" class="pg-mini-btn" id="pg-delete-file">{html.escape(pages_i18n.t(locale, "pg_delete"))}</button>
         </div>
       </div>
       <div class="pg-editor-meta">
         <span id="pg-editor-path">/workspace/godot.json</span>
         <span id="pg-editor-size">0B</span>
       </div>
-      <textarea class="pg-textarea" id="pg-editor" spellcheck="false" aria-label="Virtual file editor"></textarea>
+      <textarea class="pg-textarea" id="pg-editor" spellcheck="false" aria-label="{html.escape(pages_i18n.t(locale, 'pg_editor_title'), quote=True)}"></textarea>
     </div>
 
     <div class="pg-panel">
       <div class="pg-panel-head">
-        <p class="pg-panel-title">Output</p>
+        <p class="pg-panel-title">{html.escape(pages_i18n.t(locale, "pg_output_title"))}</p>
         <div class="pg-tab-bar" role="tablist" aria-label="Output views">
-          <button type="button" class="pg-tab active" data-pg-tab="summary" role="tab" aria-selected="true">Summary</button>
-          <button type="button" class="pg-tab" data-pg-tab="json" role="tab" aria-selected="false">JSON</button>
-          <button type="button" class="pg-tab" data-pg-tab="history" role="tab" aria-selected="false">History</button>
-          <button type="button" class="pg-tab" data-pg-tab="vfs" role="tab" aria-selected="false">VFS / OPFS</button>
+          <button type="button" class="pg-tab active" data-pg-tab="summary" role="tab" aria-selected="true">{html.escape(pages_i18n.t(locale, "pg_tab_summary"))}</button>
+          <button type="button" class="pg-tab" data-pg-tab="json" role="tab" aria-selected="false">{html.escape(pages_i18n.t(locale, "pg_tab_json"))}</button>
+          <button type="button" class="pg-tab" data-pg-tab="history" role="tab" aria-selected="false">{html.escape(pages_i18n.t(locale, "pg_tab_history"))}</button>
+          <button type="button" class="pg-tab" data-pg-tab="vfs" role="tab" aria-selected="false">{html.escape(pages_i18n.t(locale, "pg_tab_vfs"))}</button>
         </div>
       </div>
       <div class="pg-output-meta" id="pg-output-meta">
-        <span class="badge">waiting</span>
+        <span class="badge">{html.escape(pages_i18n.t(locale, "pg_waiting"))}</span>
       </div>
       <div class="pg-out-pane active" data-pg-pane="summary" id="pg-summary-output"></div>
       <div class="pg-out-pane" data-pg-pane="json">
         <div style="display:flex;justify-content:flex-end;margin-bottom:0.5rem">
-          <button type="button" class="pg-mini-btn" id="pg-copy-json">Copy JSON</button>
+          <button type="button" class="pg-mini-btn" id="pg-copy-json">{html.escape(pages_i18n.t(locale, "pg_copy_json"))}</button>
         </div>
         <pre class="pg-json-pre" id="pg-json-output"></pre>
       </div>
@@ -2338,8 +2459,8 @@ def render_playground_body(ssot: dict[str, object]) -> str:
   <section class="pg-cmd-bar" aria-label="Command runner">
     <div class="pg-cmd-row">
       <input class="pg-cmd-input" id="pg-cmd-input" type="text" value="gdpm install" spellcheck="false" aria-label="gdpm or gdx command">
-      <button type="button" class="btn btn-primary" id="pg-run-btn">Run</button>
-      <button type="button" class="btn" id="pg-mode-toggle">Raw JSON</button>
+      <button type="button" class="btn btn-primary" id="pg-run-btn">{html.escape(pages_i18n.t(locale, "pg_run"))}</button>
+      <button type="button" class="btn" id="pg-mode-toggle">{html.escape(pages_i18n.t(locale, "pg_raw_json"))}</button>
     </div>
     <div class="pg-quick-cmds" id="pg-quick-cmds"></div>
     <div class="pg-raw-wrap" id="pg-raw-wrap">
@@ -2348,19 +2469,19 @@ def render_playground_body(ssot: dict[str, object]) -> str:
   </section>
 
   <section class="pg-notes-section" aria-label="Sandbox notes">
-    <h2>How this sandbox works</h2>
+    <h2>{html.escape(pages_i18n.t(locale, "pg_notes_title"))}</h2>
     <div class="pg-notes">
       <div class="pg-note-item">
-        <h3>Real C++20 Kernel</h3>
-        <p>Compiled directly from <code>core_cpp/</code> with <code>{inv["schemas"]}</code> embedded Draft 2020-12 schemas, <code>{inv["error_codes"]}</code> canonical <code>ERR_*</code> codes, and <code>zip_guard.hpp</code>.</p>
+        <h3>{html.escape(pages_i18n.t(locale, "pg_note1_title"))}</h3>
+        <p>{pages_i18n.t(locale, "pg_note1_body", schemas=inv["schemas"], errors=inv["error_codes"])}</p>
       </div>
       <div class="pg-note-item">
-        <h3>Mounted VFS + OPFS</h3>
-        <p>Mounts <code>/workspace</code> and <code>/store</code> via <code>FS.mount</code> + <code>FS.syncfs</code> backed by <code>createSyncAccessHandle()</code> in a Web Worker — zero COOP/COEP headers required.</p>
+        <h3>{html.escape(pages_i18n.t(locale, "pg_note2_title"))}</h3>
+        <p>{pages_i18n.t(locale, "pg_note2_body")}</p>
       </div>
       <div class="pg-note-item">
-        <h3>Offline Virtual Registry</h3>
-        <p>On boot, <code>gdpm pack</code> builds real deterministic ZIP archives under <code>/registry/archives/</code> served via <code>file:///registry/index.json</code>. Direct HTTP(S) is disabled in-browser.</p>
+        <h3>{html.escape(pages_i18n.t(locale, "pg_note3_title"))}</h3>
+        <p>{pages_i18n.t(locale, "pg_note3_body")}</p>
       </div>
     </div>
   </section>
@@ -2368,15 +2489,15 @@ def render_playground_body(ssot: dict[str, object]) -> str:
 """
 
 
-def render_404_body() -> str:
+def render_404_body(locale: str = "en") -> str:
     return f"""
 <section class="not-found">
-  <h1>404: Page not found</h1>
-  <p>The requested path does not exist on this GitHub Pages portal. Open search to jump directly to specifications, error codes, CLI commands, or MCP tools.</p>
+  <h1>{html.escape(pages_i18n.t(locale, "not_found_title"))}</h1>
+  <p>{html.escape(pages_i18n.t(locale, "not_found_body"))}</p>
   <div class="masthead-actions">
-    <a class="btn btn-primary" href="index.html">Back to Home</a>
-    <a class="btn" href="docs/index.html">Documentation Hub</a>
-    <a class="btn" href="errors/index.html">Error Explorer</a>
+    <a class="btn btn-primary" href="index.html">{html.escape(pages_i18n.t(locale, "not_found_home"))}</a>
+    <a class="btn" href="docs/index.html">{html.escape(pages_i18n.t(locale, "home_cta_docs"))}</a>
+    <a class="btn" href="errors/index.html">{html.escape(pages_i18n.t(locale, "home_cta_errors"))}</a>
   </div>
 </section>
 """
@@ -2435,208 +2556,288 @@ def build_site(
     )
 
     map_entries = build_repo_to_site_map(repo_root)
-    repo_to_site = {repo_rel: site_rel for repo_rel, site_rel, _category in map_entries}
-    display_titles: dict[str, str] = {}
-    for repo_rel, site_rel, _category in map_entries:
-        raw_md = (repo_root / repo_rel).read_text(encoding="utf-8")
-        if repo_rel == "README.md":
-            display_titles[site_rel] = "Project Overview"
-        elif repo_rel == "docs/README.md":
-            display_titles[site_rel] = "Documentation Hub"
-        elif repo_rel == "skills/gdpm/SKILL.md":
-            display_titles[site_rel] = "gdpm Skill"
-        else:
-            display_titles[site_rel] = extract_display_title(raw_md, Path(repo_rel).stem)
-
-    search_entries: list[dict[str, object]] = [
-        {
-            "title": "gdpm Portal Home",
-            "path": "index.html",
-            "category": "Portal",
-            "summary": "Archival portal, verified invariant ledger, and entrypoint surface matrix.",
-            "headings": ["One core, every entrypoint", "Reading index by role"],
-            "keywords": ["godot", "gdpm", "gdx", "mcp", "cas"],
-        },
-        {
-            "title": "WASM Playground",
-            "path": "playground/index.html",
-            "category": "Portal",
-            "summary": "Interactive browser sandbox running real C++20 libgdpm_core WASM with mounted VFS + OPFS persistence.",
-            "headings": ["WASM Playground"],
-            "keywords": ["wasm", "vfs", "opfs", "playground", "sandbox", "memfs", "browser", "emscripten"],
-        },
-        {
-            "title": "Canonical Error Explorer",
-            "path": "errors/index.html",
-            "category": "Portal",
-            "summary": "Interactive filterable catalog of all 23 ERR_* codes with permalinks.",
-            "headings": ["Canonical Error Explorer"],
-            "keywords": ["error", "remediation", "exit_code"],
-        },
-        {
-            "title": "JSON Schema Browser",
-            "path": "schemas/index.html",
-            "category": "Portal",
-            "summary": "All 7 Draft 2020-12 JSON Schemas with inline viewer and downloads.",
-            "headings": ["JSON Schema Browser"],
-            "keywords": ["schema", "draft-2020-12", "validation"],
-        },
+    sitemap_base_paths = ["index.html", "playground/index.html", "errors/index.html", "schemas/index.html"] + [
+        base_site_rel for _repo_rel, base_site_rel, _category in map_entries
     ]
+    raw_docs_cache: dict[str, str] = {}
+    for repo_rel, _base_site_rel, _category in map_entries:
+        raw_docs_cache[repo_rel] = (repo_root / repo_rel).read_text(encoding="utf-8")
 
-    sitemap_paths = ["index.html", "playground/index.html", "errors/index.html", "schemas/index.html"]
+    for locale in pages_i18n.LOCALES:
+        repo_to_site = {
+            repo_rel: locale_site_path(base_site_rel, locale)
+            for repo_rel, base_site_rel, _category in map_entries
+        }
+        display_titles: dict[str, str] = {}
+        for repo_rel, base_site_rel, _category in map_entries:
+            fallback = extract_display_title(raw_docs_cache[repo_rel], Path(repo_rel).stem)
+            display_titles[base_site_rel] = pages_i18n.doc_title(locale, repo_rel, fallback)
 
-    index_html = render_page_shell(
-        title="Home",
-        body_html=render_landing_body(ssot),
-        site_rel_path="index.html",
-        base_url=normalized_base,
-        map_entries=map_entries,
-        display_titles=display_titles,
-        full_width=True,
-    )
-    (out_dir / "index.html").write_text(index_html, encoding="utf-8", newline="\n")
-
-    not_found_html = render_page_shell(
-        title="404 Not Found",
-        body_html=render_404_body(),
-        site_rel_path="404.html",
-        base_url=normalized_base,
-        map_entries=map_entries,
-        display_titles=display_titles,
-        full_width=True,
-    )
-    (out_dir / "404.html").write_text(not_found_html, encoding="utf-8", newline="\n")
-
-    errors_html = render_page_shell(
-        title="Error Explorer",
-        body_html=render_errors_body(ssot),
-        site_rel_path="errors/index.html",
-        base_url=normalized_base,
-        map_entries=map_entries,
-        display_titles=display_titles,
-        full_width=True,
-    )
-    (out_dir / "errors" / "index.html").write_text(errors_html, encoding="utf-8", newline="\n")
-
-    schemas_html = render_page_shell(
-        title="Schema Browser",
-        body_html=render_schemas_body(ssot, repo_root),
-        site_rel_path="schemas/index.html",
-        base_url=normalized_base,
-        map_entries=map_entries,
-        display_titles=display_titles,
-        full_width=True,
-    )
-    (out_dir / "schemas" / "index.html").write_text(schemas_html, encoding="utf-8", newline="\n")
-
-    playground_html = render_page_shell(
-        title="WASM Playground",
-        body_html=render_playground_body(ssot),
-        site_rel_path="playground/index.html",
-        base_url=normalized_base,
-        map_entries=map_entries,
-        display_titles=display_titles,
-        description="Interactive browser playground running real C++20 libgdpm_core compiled to WebAssembly.",
-        full_width=True,
-        extra_head_html='<link rel="stylesheet" href="playground.css">',
-        extra_scripts_html='<script src="playground.js" defer></script>',
-    )
-    (out_dir / "playground" / "index.html").write_text(playground_html, encoding="utf-8", newline="\n")
-
-    for idx, (repo_rel, site_rel, category) in enumerate(map_entries):
-        source_md = repo_root / repo_rel
-        raw_md = source_md.read_text(encoding="utf-8")
-        title, content_html, toc, summary = convert_markdown_to_html(
-            raw_md, source_md, site_rel, repo_root, repo_to_site
-        )
-        prev_page = None
-        if idx > 0:
-            prev_site = map_entries[idx - 1][1]
-            prev_page = (display_titles[prev_site], prev_site)
-        next_page = None
-        if idx + 1 < len(map_entries):
-            next_site = map_entries[idx + 1][1]
-            next_page = (display_titles[next_site], next_site)
-        page_html = render_page_shell(
-            title=title,
-            body_html=content_html,
-            site_rel_path=site_rel,
-            base_url=normalized_base,
-            map_entries=map_entries,
-            display_titles=display_titles,
-            toc=toc,
-            description=summary,
-            full_width=False,
-            category=category,
-            source_repo_rel=repo_rel,
-            reading_minutes=estimate_reading_minutes(raw_md),
-            prev_page=prev_page,
-            next_page=next_page,
-        )
-        target_path = out_dir / site_rel
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(page_html, encoding="utf-8", newline="\n")
-        sitemap_paths.append(site_rel)
-        search_entries.append(
+        search_entries: list[dict[str, object]] = [
             {
-                "title": title,
-                "path": site_rel,
-                "category": category,
-                "summary": summary,
-                "headings": [item[1] for item in toc],
-                "keywords": [Path(repo_rel).stem],
-            }
+                "title": pages_i18n.t(locale, "search_home_title"),
+                "path": locale_site_path("index.html", locale),
+                "category": "Portal",
+                "category_label": pages_i18n.cat_label(locale, "Portal"),
+                "summary": pages_i18n.t(locale, "search_home_summary"),
+                "headings": [pages_i18n.t(locale, "matrix_title"), pages_i18n.t(locale, "roles_title")],
+                "keywords": ["godot", "gdpm", "gdx", "mcp", "cas"],
+            },
+            {
+                "title": pages_i18n.t(locale, "search_pg_title"),
+                "path": locale_site_path("playground/index.html", locale),
+                "category": "Portal",
+                "category_label": pages_i18n.cat_label(locale, "Portal"),
+                "summary": pages_i18n.t(locale, "search_pg_summary"),
+                "headings": [pages_i18n.t(locale, "pg_title")],
+                "keywords": ["wasm", "vfs", "opfs", "playground", "sandbox", "memfs", "browser", "演练场"],
+            },
+            {
+                "title": pages_i18n.t(locale, "search_err_title"),
+                "path": locale_site_path("errors/index.html", locale),
+                "category": "Portal",
+                "category_label": pages_i18n.cat_label(locale, "Portal"),
+                "summary": pages_i18n.t(locale, "search_err_summary"),
+                "headings": [pages_i18n.t(locale, "errors_title")],
+                "keywords": ["error", "remediation", "exit_code", "错误码"],
+            },
+            {
+                "title": pages_i18n.t(locale, "search_schema_title"),
+                "path": locale_site_path("schemas/index.html", locale),
+                "category": "Portal",
+                "category_label": pages_i18n.cat_label(locale, "Portal"),
+                "summary": pages_i18n.t(locale, "search_schema_summary"),
+                "headings": [pages_i18n.t(locale, "schemas_title")],
+                "keywords": ["schema", "draft-2020-12", "validation", "契约"],
+            },
+        ]
+
+        def write_page(base_rel: str, content: str) -> None:
+            loc_rel = locale_site_path(base_rel, locale)
+            dest = out_dir / loc_rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8", newline="\n")
+
+        write_page(
+            "index.html",
+            render_page_shell(
+                title=pages_i18n.t(locale, "home_title"),
+                body_html=render_landing_body(ssot, locale),
+                site_rel_path=locale_site_path("index.html", locale),
+                base_url=normalized_base,
+                map_entries=map_entries,
+                display_titles=display_titles,
+                full_width=True,
+                locale=locale,
+                base_rel_path="index.html",
+            ),
+        )
+        write_page(
+            "404.html",
+            render_page_shell(
+                title="404",
+                body_html=render_404_body(locale),
+                site_rel_path=locale_site_path("404.html", locale),
+                base_url=normalized_base,
+                map_entries=map_entries,
+                display_titles=display_titles,
+                full_width=True,
+                locale=locale,
+                base_rel_path="404.html",
+            ),
+        )
+        write_page(
+            "errors/index.html",
+            render_page_shell(
+                title=pages_i18n.t(locale, "errors_title"),
+                body_html=render_errors_body(ssot, locale),
+                site_rel_path=locale_site_path("errors/index.html", locale),
+                base_url=normalized_base,
+                map_entries=map_entries,
+                display_titles=display_titles,
+                full_width=True,
+                locale=locale,
+                base_rel_path="errors/index.html",
+            ),
+        )
+        schemas_loc_rel = locale_site_path("schemas/index.html", locale)
+        write_page(
+            "schemas/index.html",
+            render_page_shell(
+                title=pages_i18n.t(locale, "schemas_title"),
+                body_html=render_schemas_body(ssot, repo_root, locale, prefix=root_prefix_for(schemas_loc_rel)),
+                site_rel_path=schemas_loc_rel,
+                base_url=normalized_base,
+                map_entries=map_entries,
+                display_titles=display_titles,
+                full_width=True,
+                locale=locale,
+                base_rel_path="schemas/index.html",
+            ),
+        )
+        pg_loc_rel = locale_site_path("playground/index.html", locale)
+        pg_prefix = root_prefix_for(pg_loc_rel)
+        write_page(
+            "playground/index.html",
+            render_page_shell(
+                title=pages_i18n.t(locale, "pg_title"),
+                body_html=render_playground_body(ssot, locale, prefix=pg_prefix),
+                site_rel_path=pg_loc_rel,
+                base_url=normalized_base,
+                map_entries=map_entries,
+                display_titles=display_titles,
+                description=pages_i18n.t(locale, "pg_desc"),
+                full_width=True,
+                extra_head_html=f'<link rel="stylesheet" href="{pg_prefix}playground/playground.css">',
+                extra_scripts_html=f'<script src="{pg_prefix}playground/playground.js" defer></script>',
+                locale=locale,
+                base_rel_path="playground/index.html",
+            ),
         )
 
-    for err_entry in ssot["error_codes"]:
-        code = str(err_entry["code"])
-        search_entries.append(
-            {
-                "title": code,
-                "path": f"errors/index.html#{code}",
-                "category": "Error Code",
-                "summary": str(err_entry["description"]),
-                "headings": [],
-                "keywords": [str(err_entry["action"]), str(err_entry["command"])],
-            }
-        )
-    for cmd_entry in ssot["cli_commands"]:
-        primary = str(cmd_entry["primary"])
-        search_entries.append(
-            {
-                "title": f"gdpm {primary}",
-                "path": "docs/reference-matrix.html",
-                "category": "CLI Command",
-                "summary": str(cmd_entry["summary"]),
-                "headings": [],
-                "keywords": [str(cmd_entry["usage"])],
-            }
-        )
-    for tool_name in ssot["mcp"]["tools"]:
-        search_entries.append(
-            {
-                "title": str(tool_name),
-                "path": "docs/reference-matrix.html",
-                "category": "MCP Tool",
-                "summary": "Built-in gdpm MCP server tool.",
-                "headings": [],
-                "keywords": ["mcp", str(tool_name)],
-            }
-        )
+        for idx, (repo_rel, base_site_rel, category) in enumerate(map_entries):
+            source_md = repo_root / repo_rel
+            raw_md = raw_docs_cache[repo_rel]
+            loc_site_rel = locale_site_path(base_site_rel, locale)
+            title, content_html, toc, summary = convert_markdown_to_html(
+                raw_md, source_md, loc_site_rel, repo_root, repo_to_site, locale
+            )
+            source_is_zh = doc_is_primarily_chinese(raw_md)
+            if locale == "en" and source_is_zh:
+                alt_href = posixpath.relpath(locale_site_path(base_site_rel, "zh-CN"), posixpath.dirname(loc_site_rel) or ".")
+                notice_html = (
+                    '<div class="source-lang-notice">'
+                    f'<span>{html.escape(pages_i18n.t("en", "source_lang_notice_en"))}</span>'
+                    f'<a href="{html.escape(alt_href, quote=True)}">{html.escape(pages_i18n.t("en", "source_lang_link_zh"))}</a>'
+                    "</div>"
+                )
+                content_html = notice_html + content_html
+            elif locale == "zh-CN" and not source_is_zh:
+                alt_href = posixpath.relpath(locale_site_path(base_site_rel, "en"), posixpath.dirname(loc_site_rel) or ".")
+                notice_html = (
+                    '<div class="source-lang-notice">'
+                    f'<span>{html.escape(pages_i18n.t("zh-CN", "source_lang_notice_zh"))}</span>'
+                    f'<a href="{html.escape(alt_href, quote=True)}">{html.escape(pages_i18n.t("zh-CN", "source_lang_link_en"))}</a>'
+                    "</div>"
+                )
+                content_html = notice_html + content_html
 
-    (out_dir / "search-index.json").write_text(
-        json.dumps(search_entries, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+            prev_page = None
+            if idx > 0:
+                prev_base = map_entries[idx - 1][1]
+                prev_page = (display_titles[prev_base], locale_site_path(prev_base, locale))
+            next_page = None
+            if idx + 1 < len(map_entries):
+                next_base = map_entries[idx + 1][1]
+                next_page = (display_titles[next_base], locale_site_path(next_base, locale))
+            write_page(
+                base_site_rel,
+                render_page_shell(
+                    title=title,
+                    body_html=content_html,
+                    site_rel_path=loc_site_rel,
+                    base_url=normalized_base,
+                    map_entries=map_entries,
+                    display_titles=display_titles,
+                    toc=toc,
+                    description=summary,
+                    full_width=False,
+                    category=category,
+                    source_repo_rel=repo_rel,
+                    reading_minutes=estimate_reading_minutes(raw_md),
+                    prev_page=prev_page,
+                    next_page=next_page,
+                    locale=locale,
+                    base_rel_path=base_site_rel,
+                ),
+            )
+            search_entries.append(
+                {
+                    "title": display_titles[base_site_rel] if locale == "zh-CN" and not source_is_zh else title,
+                    "path": loc_site_rel,
+                    "category": category,
+                    "category_label": pages_i18n.cat_label(locale, category),
+                    "summary": summary,
+                    "headings": [item[1] for item in toc],
+                    "keywords": [Path(repo_rel).stem, title],
+                }
+            )
+
+        for err_entry in ssot["error_codes"]:
+            code = str(err_entry["code"])
+            err_summary = (
+                pages_i18n.ERROR_DESCRIPTIONS_ZH.get(code, str(err_entry["description"]))
+                if locale == "zh-CN"
+                else str(err_entry["description"])
+            )
+            search_entries.append(
+                {
+                    "title": code,
+                    "path": f"{locale_site_path('errors/index.html', locale)}#{code}",
+                    "category": "Error Code",
+                    "category_label": pages_i18n.cat_label(locale, "Error Code"),
+                    "summary": err_summary,
+                    "headings": [],
+                    "keywords": [str(err_entry["action"]), str(err_entry["command"])],
+                }
+            )
+        for cmd_entry in ssot["cli_commands"]:
+            primary = str(cmd_entry["primary"])
+            search_entries.append(
+                {
+                    "title": f"gdpm {primary}",
+                    "path": locale_site_path("docs/reference-matrix.html", locale),
+                    "category": "CLI Command",
+                    "category_label": pages_i18n.cat_label(locale, "CLI Command"),
+                    "summary": str(cmd_entry["summary"]),
+                    "headings": [],
+                    "keywords": [str(cmd_entry["usage"])],
+                }
+            )
+        for tool_name in ssot["mcp"]["tools"]:
+            search_entries.append(
+                {
+                    "title": str(tool_name),
+                    "path": locale_site_path("docs/reference-matrix.html", locale),
+                    "category": "MCP Tool",
+                    "category_label": pages_i18n.cat_label(locale, "MCP Tool"),
+                    "summary": pages_i18n.t(locale, "search_mcp_summary"),
+                    "headings": [],
+                    "keywords": ["mcp", str(tool_name)],
+                }
+            )
+
+        search_out = out_dir / locale_site_path("search-index.json", locale)
+        search_out.parent.mkdir(parents=True, exist_ok=True)
+        search_out.write_text(
+            json.dumps(search_entries, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
 
     sitemap_urls = []
-    for rel_path in sorted(set(sitemap_paths)):
-        loc_path = "" if rel_path == "index.html" else rel_path
-        sitemap_urls.append(f"  <url><loc>{html.escape(normalized_base + '/' + loc_path)}</loc></url>")
+    for base_rel in sorted(set(sitemap_base_paths)):
+        en_rel = "" if base_rel == "index.html" else base_rel
+        zh_rel = locale_site_path(base_rel, "zh-CN")
+        en_loc = html.escape(f"{normalized_base}/{en_rel}")
+        zh_loc = html.escape(f"{normalized_base}/{zh_rel}")
+        sitemap_urls.append(
+            "  <url>"
+            f"<loc>{en_loc}</loc>"
+            f'<xhtml:link rel="alternate" hreflang="en" href="{en_loc}"/>'
+            f'<xhtml:link rel="alternate" hreflang="zh-CN" href="{zh_loc}"/>'
+            "</url>"
+        )
+        sitemap_urls.append(
+            "  <url>"
+            f"<loc>{zh_loc}</loc>"
+            f'<xhtml:link rel="alternate" hreflang="en" href="{en_loc}"/>'
+            f'<xhtml:link rel="alternate" hreflang="zh-CN" href="{zh_loc}"/>'
+            "</url>"
+        )
     sitemap_xml = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
-        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">\n'
         + "\n".join(sitemap_urls)
         + "\n</urlset>\n"
     )
@@ -2678,19 +2879,22 @@ def verify_built_site(out_dir: Path, repo_root: Path, require_wasm: bool = False
         elif copied.read_bytes() != schema_path.read_bytes():
             violations.append(f"mirrored schema drift: schemas/v1/{schema_path.name}")
 
-    search_index_path = out_dir / "search-index.json"
-    if search_index_path.is_file():
-        try:
-            search_data = json.loads(search_index_path.read_text(encoding="utf-8"))
-            if not isinstance(search_data, list) or not search_data:
-                violations.append("search-index.json must be a non-empty JSON array")
-        except json.JSONDecodeError as error:
-            violations.append(f"search-index.json invalid JSON: {error}")
+    for search_rel in ("search-index.json", "zh-CN/search-index.json"):
+        search_index_path = out_dir / search_rel
+        if search_index_path.is_file():
+            try:
+                search_data = json.loads(search_index_path.read_text(encoding="utf-8"))
+                if not isinstance(search_data, list) or not search_data:
+                    violations.append(f"{search_rel} must be a non-empty JSON array")
+            except json.JSONDecodeError as error:
+                violations.append(f"{search_rel} invalid JSON: {error}")
 
     ssot_path = out_dir / "api" / "ssot.json"
     if ssot_path.is_file():
         try:
             ssot_data = json.loads(ssot_path.read_text(encoding="utf-8"))
+            if ssot_data.get("locales") != list(pages_i18n.LOCALES):
+                violations.append(f"api/ssot.json locales={ssot_data.get('locales')!r} != {list(pages_i18n.LOCALES)!r}")
             invariants = ssot_data.get("invariants", {})
             expected_counts = {
                 "schemas": 7,
@@ -2714,6 +2918,12 @@ def verify_built_site(out_dir: Path, repo_root: Path, require_wasm: bool = False
     for html_path in html_files:
         rel_html = str(html_path.relative_to(out_dir))
         content = html_path.read_text(encoding="utf-8")
+        expected_lang = "zh-CN" if rel_html.startswith("zh-CN/") else "en"
+        if f'<html lang="{expected_lang}">' not in content:
+            violations.append(f"{rel_html}: missing expected <html lang=\"{expected_lang}\">")
+        for hreflang in ("en", "zh-CN", "x-default"):
+            if f'hreflang="{hreflang}"' not in content:
+                violations.append(f"{rel_html}: missing hreflang=\"{hreflang}\" alternate link")
         for ref in HTML_REF_PATTERN.findall(content):
             decoded_ref = html.unescape(ref).strip()
             if not decoded_ref or decoded_ref.startswith(("http://", "https://", "mailto:", "javascript:", "data:")):

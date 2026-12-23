@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reusable local verification lever for gdpm: static checks, Release build, ASan+UBSan build & T1-T83 suites."""
+"""Reusable local verification lever for gdpm: static checks, Release build, ASan+UBSan build & T1-T84 suites."""
 import argparse
 import json
 import os
@@ -209,10 +209,10 @@ def main():
     run([sys.executable, "tests/test_git_github_engineering.py"], env=clean_env, label="Run Release T61-T65")
     run([sys.executable, "tests/test_docs_engineering.py"], env=clean_env, label="Run Release T66-T70")
     run([sys.executable, "tests/test_agent_environment.py"], env=clean_env, label="Run Release T71-T78")
-    run([sys.executable, "tests/test_github_pages.py"], env=clean_env, label="Run Release T79-T83")
+    run([sys.executable, "tests/test_github_pages.py"], env=clean_env, label="Run Release T79-T84")
 
     if arguments.skip_asan:
-        print("\nRELEASE VERIFICATION GATES PASSED (Static + Release T1-T83).")
+        print("\nRELEASE VERIFICATION GATES PASSED (Static + Release T1-T84).")
         return
 
     asan_dir = Path("/tmp/gdpm_asan_verify")
@@ -243,9 +243,9 @@ def main():
     run([sys.executable, "tests/test_git_github_engineering.py"], env=asan_env, label="Run ASan+UBSan T61-T65")
     run([sys.executable, "tests/test_docs_engineering.py"], env=asan_env, label="Run ASan+UBSan T66-T70")
     run([sys.executable, "tests/test_agent_environment.py"], env=asan_env, label="Run ASan+UBSan T71-T78")
-    run([sys.executable, "tests/test_github_pages.py"], env=asan_env, label="Run ASan+UBSan T79-T83")
+    run([sys.executable, "tests/test_github_pages.py"], env=asan_env, label="Run ASan+UBSan T79-T84")
 
-    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T83 + ASan/UBSan T1-T83).")
+    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T84 + ASan/UBSan T1-T84).")
 
 
 if __name__ == "__main__":
