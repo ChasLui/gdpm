@@ -120,6 +120,7 @@
 | `test_completeness.py` | `10` | `T51–T60` |
 | `test_docs_engineering.py` | `5` | `T66–T70` |
 | `test_git_github_engineering.py` | `5` | `T61–T65` |
+| `test_github_pages.py` | `4` | `T79–T82` |
 | `test_roadmap_fullstack.py` | `8` | `T43–T50` |
 
 ## 7. Multi-Agent Harness & Environment Matrix

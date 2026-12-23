@@ -1,6 +1,7 @@
 # Build outputs & local caches
 build/
 dist/
+_site/
 .cache/
 .godot/
 .godot_pm/

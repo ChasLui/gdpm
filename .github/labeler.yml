@@ -60,6 +60,13 @@ documentation:
           - llms.txt
           - .markdownlint-cli2.jsonc
 
+pages:
+  - changed-files:
+      - any-glob-to-any-file:
+          - .github/workflows/pages.yml
+          - scripts/build_pages_site.py
+          - tests/test_github_pages.py
+
 tests:
   - changed-files:
       - any-glob-to-any-file:

@@ -24,6 +24,7 @@ REQUIRED_FILES = (
     ".github/ISSUE_TEMPLATE/bug_report.yml",
     ".github/ISSUE_TEMPLATE/feature_request.yml",
     ".github/ISSUE_TEMPLATE/config.yml",
+    ".github/workflows/pages.yml",
 )
 
 REQUIRED_HOOKS = (
@@ -150,6 +151,42 @@ def audit_workflow_file(workflow_path: Path, repo_root: Path) -> list[str]:
     return violations
 
 
+def audit_pages_workflow(workflow_path: Path, repo_root: Path) -> list[str]:
+    violations: list[str] = []
+    relative_name = str(workflow_path.relative_to(repo_root)) if workflow_path.is_relative_to(repo_root) else workflow_path.name
+    text_content = workflow_path.read_text(encoding="utf-8")
+
+    violations.extend(audit_workflow_file(workflow_path, repo_root))
+
+    top_section = text_content.split("\njobs:", 1)[0]
+    if re.search(r"^\s*pages:\s*write\b", top_section, re.MULTILINE):
+        violations.append(f"{relative_name}: top-level permissions must not grant 'pages: write'")
+    if not re.search(r"^permissions:\s*\n\s+contents:\s*read\b", top_section, re.MULTILINE):
+        violations.append(f"{relative_name}: top-level permissions must declare 'contents: read'")
+    if "cancel-in-progress: false" not in top_section:
+        violations.append(f"{relative_name}: Pages concurrency must set 'cancel-in-progress: false'")
+
+    if "actions/upload-pages-artifact@" not in text_content:
+        violations.append(f"{relative_name}: missing actions/upload-pages-artifact step")
+    if "actions/deploy-pages@" not in text_content:
+        violations.append(f"{relative_name}: missing actions/deploy-pages step")
+
+    jobs_split = text_content.split("\njobs:", 1)
+    if len(jobs_split) == 2:
+        deploy_match = re.search(r"(?m)^  deploy-pages:\s*$(.*?)(?=^  [A-Za-z0-9_-]+:\s*$|\Z)", jobs_split[1], re.DOTALL)
+        if not deploy_match:
+            violations.append(f"{relative_name}: missing deploy-pages job")
+        else:
+            deploy_block = deploy_match.group(1)
+            if "github.event_name != 'pull_request'" not in deploy_block:
+                violations.append(f"{relative_name}: deploy-pages job must guard against pull_request events")
+            if "pages: write" not in deploy_block or "id-token: write" not in deploy_block:
+                violations.append(f"{relative_name}: deploy-pages job must declare 'pages: write' and 'id-token: write'")
+            if not re.search(r"^\s*name:\s*github-pages\s*$", deploy_block, re.MULTILINE):
+                violations.append(f"{relative_name}: deploy-pages job must target environment 'github-pages'")
+    return violations
+
+
 def audit_repository(repo_root: Path) -> list[str]:
     violations: list[str] = []
 
@@ -172,7 +209,21 @@ def audit_repository(repo_root: Path) -> list[str]:
         if not workflow_files:
             violations.append("no workflow files found under .github/workflows")
         for workflow_path in workflow_files:
-            violations.extend(audit_workflow_file(workflow_path, repo_root))
+            if workflow_path.name == "pages.yml":
+                violations.extend(audit_pages_workflow(workflow_path, repo_root))
+            else:
+                violations.extend(audit_workflow_file(workflow_path, repo_root))
+
+    yaml_governance_files = [
+        repo_root / ".github" / "dependabot.yml",
+        *sorted((repo_root / ".github" / "ISSUE_TEMPLATE").glob("*.yml")),
+    ]
+    for yaml_path in yaml_governance_files:
+        if yaml_path.is_file():
+            violations.extend(
+                f"{yaml_path.relative_to(repo_root)}: {message}"
+                for message in try_parse_yaml(yaml_path, yaml_path.read_text(encoding="utf-8"))
+            )
 
     codeowners_path = repo_root / ".github" / "CODEOWNERS"
     if codeowners_path.is_file():
@@ -192,6 +243,12 @@ def audit_repository(repo_root: Path) -> list[str]:
     if labeler_path.is_file() and settings_path.is_file():
         try:
             settings_data = json.loads(settings_path.read_text(encoding="utf-8"))
+            homepage = settings_data.get("settings", {}).get("homepage", "")
+            if not isinstance(homepage, str) or not homepage.startswith("https://"):
+                violations.append(".github/repo-settings.json: settings.homepage must be an https:// URL")
+            pages_cfg = settings_data.get("pages", {})
+            if not isinstance(pages_cfg, dict) or pages_cfg.get("build_type") != "workflow":
+                violations.append(".github/repo-settings.json: pages.build_type must be 'workflow'")
             configured_labels = {entry["name"] for entry in settings_data.get("labels", []) if "name" in entry}
             for label_key in extract_labeler_keys(labeler_path.read_text(encoding="utf-8")):
                 if label_key not in configured_labels:

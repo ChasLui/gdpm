@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Reusable local verification lever for gdpm: static checks, Release build, ASan+UBSan build & T1-T78 suites."""
+"""Reusable local verification lever for gdpm: static checks, Release build, ASan+UBSan build & T1-T82 suites."""
 import argparse
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 SDK_PATH = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
 sys.path.insert(0, str(REPO / "scripts"))
+import build_pages_site  # noqa: E402
 import check_agent_environment  # noqa: E402
 import check_docs_engineering  # noqa: E402
 import check_github_hygiene  # noqa: E402
@@ -163,9 +165,15 @@ def static_audit():
     agent_env_violations = check_agent_environment.audit_repository(REPO)
     assert not agent_env_violations, "Multi-agent environment violations:\n" + "\n".join(agent_env_violations)
 
+    with tempfile.TemporaryDirectory(prefix="gdpm_pages_static_") as tmp_pages_dir:
+        pages_out = Path(tmp_pages_dir) / "site"
+        build_pages_site.build_site(REPO, pages_out, build_pages_site.DEFAULT_BASE_URL)
+        pages_violations = build_pages_site.verify_built_site(pages_out, REPO)
+        assert not pages_violations, "GitHub Pages site violations:\n" + "\n".join(pages_violations)
+
     print(
         f"[PASS] Static audit: {len(schemas)} schemas, {len(gd_files)} GDScript files, "
-        f"{len(c_funcs)} C ABI symbols, 23/23 ERR_* parity (core/catalog/skill), Agent env (8 harnesses), Docs SSOT, Git/GitHub hygiene & privacy clean"
+        f"{len(c_funcs)} C ABI symbols, 23/23 ERR_* parity (core/catalog/skill), Agent env (8 harnesses), Docs SSOT, GitHub Pages, Git/GitHub hygiene & privacy clean"
     )
 
 
@@ -201,9 +209,10 @@ def main():
     run([sys.executable, "tests/test_git_github_engineering.py"], env=clean_env, label="Run Release T61-T65")
     run([sys.executable, "tests/test_docs_engineering.py"], env=clean_env, label="Run Release T66-T70")
     run([sys.executable, "tests/test_agent_environment.py"], env=clean_env, label="Run Release T71-T78")
+    run([sys.executable, "tests/test_github_pages.py"], env=clean_env, label="Run Release T79-T82")
 
     if arguments.skip_asan:
-        print("\nRELEASE VERIFICATION GATES PASSED (Static + Release T1-T78).")
+        print("\nRELEASE VERIFICATION GATES PASSED (Static + Release T1-T82).")
         return
 
     asan_dir = Path("/tmp/gdpm_asan_verify")
@@ -234,8 +243,9 @@ def main():
     run([sys.executable, "tests/test_git_github_engineering.py"], env=asan_env, label="Run ASan+UBSan T61-T65")
     run([sys.executable, "tests/test_docs_engineering.py"], env=asan_env, label="Run ASan+UBSan T66-T70")
     run([sys.executable, "tests/test_agent_environment.py"], env=asan_env, label="Run ASan+UBSan T71-T78")
+    run([sys.executable, "tests/test_github_pages.py"], env=asan_env, label="Run ASan+UBSan T79-T82")
 
-    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T78 + ASan/UBSan T1-T78).")
+    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T82 + ASan/UBSan T1-T82).")
 
 
 if __name__ == "__main__":

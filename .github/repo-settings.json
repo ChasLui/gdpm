@@ -2,6 +2,7 @@
   "repo": "ChasLui/gdpm",
   "settings": {
     "description": "Zero-dependency C++20 native package manager (gdpm) and ephemeral tool runner (gdx) for Godot 4.7.2 — CAS deduplication, MCP server, GDScript fallback, and 5-language SDKs.",
+    "homepage": "https://chaslui.github.io/gdpm/",
     "has_issues": true,
     "has_wiki": false,
     "delete_branch_on_merge": true,
@@ -23,6 +24,9 @@
     "webassembly",
     "developer-tools"
   ],
+  "pages": {
+    "build_type": "workflow"
+  },
   "security": {
     "vulnerability_alerts": true,
     "automated_security_fixes": true,
@@ -38,6 +42,7 @@
     { "name": "docker", "color": "0db7ed", "description": "Dockerfiles and OCI container images" },
     { "name": "ci-github", "color": "c5def5", "description": "Git hooks, GitHub workflows, governance, and automation scripts" },
     { "name": "documentation", "color": "0075ca", "description": "Improvements or additions to documentation" },
+    { "name": "pages", "color": "7057ff", "description": "GitHub Pages documentation site and deployment workflow" },
     { "name": "tests", "color": "bfd4f2", "description": "Test suites and verification harness" },
     { "name": "security", "color": "b60205", "description": "Security boundaries, guards, scanning, and supply-chain hardening" },
     { "name": "performance", "color": "fbca04", "description": "Performance improvements and BM-01/BM-02 budgets" },
@@ -87,6 +92,7 @@
         "parameters": {
           "strict_required_status_checks_policy": false,
           "required_status_checks": [
+            { "context": "static-audit" },
             { "context": "build-and-test (ubuntu-latest)" },
             { "context": "build-and-test (macos-latest)" }
           ]
