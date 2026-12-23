@@ -65,6 +65,7 @@ pages:
       - any-glob-to-any-file:
           - .github/workflows/pages.yml
           - scripts/build_pages_site.py
+          - scripts/pages_i18n.py
           - scripts/build_wasm.py
           - web/playground/**
           - tests/test_github_pages.py

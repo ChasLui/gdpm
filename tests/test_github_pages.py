@@ -50,6 +50,11 @@ def test_t79_build_and_verify_pages_site():
             "playground/playground.js",
             "playground/opfs-vfs.js",
             "playground/worker.js",
+            "zh-CN/index.html",
+            "zh-CN/playground/index.html",
+            "zh-CN/errors/index.html",
+            "zh-CN/schemas/index.html",
+            "zh-CN/search-index.json",
             "docs/index.html",
             "docs/architecture.html",
             "skills/gdpm/index.html",
@@ -196,7 +201,7 @@ def test_t82_pages_determinism_and_ssot_parity():
         files_b = sorted(str(p.relative_to(dir_b)) for p in dir_b.rglob("*") if p.is_file())
         assert files_a == files_b, "T82 non-deterministic output file list"
 
-        for key_rel in ("api/ssot.json", "search-index.json", "sitemap.xml", "index.html", "assets/site.css", "assets/site.js"):
+        for key_rel in ("api/ssot.json", "search-index.json", "zh-CN/search-index.json", "sitemap.xml", "index.html", "zh-CN/index.html", "assets/site.css", "assets/site.js"):
             assert (dir_a / key_rel).read_bytes() == (dir_b / key_rel).read_bytes(), (
                 f"T82 non-deterministic content in {key_rel}"
             )
@@ -210,9 +215,9 @@ def test_t82_pages_determinism_and_ssot_parity():
         assert invariants["mcp_resources"] == 5
         assert invariants["mcp_prompts"] == 4
         assert invariants["harnesses"] == 8
-        assert invariants["tests"] == 83, f"T82 expected 83 tests in api/ssot.json, got {invariants['tests']}"
+        assert invariants["tests"] == 84, f"T82 expected 84 tests in api/ssot.json, got {invariants['tests']}"
 
-    print("[PASS] T82: GitHub Pages build determinism & SSOT API parity (83 tests, 8 harnesses)")
+    print("[PASS] T82: GitHub Pages build determinism & SSOT API parity (84 tests, 8 harnesses)")
 
 
 def test_t83_wasm_playground_assets_and_verifier():
@@ -284,13 +289,61 @@ def test_t83_wasm_playground_assets_and_verifier():
     print("[PASS] T83: WASM playground assets, verifier guards, workflow wiring & runtime check")
 
 
+def test_t84_pages_i18n_en_and_zh_cn():
+    import pages_i18n  # noqa: E402
+
+    with tempfile.TemporaryDirectory(prefix="gdpm_t84_") as tmp:
+        out_dir = Path(tmp) / "site"
+        build_pages_site.build_site(REPO, out_dir, BASE_URL)
+        violations = build_pages_site.verify_built_site(out_dir, REPO)
+        assert not violations, f"T84 verify_built_site failed:\n" + "\n".join(violations)
+
+        ssot = json.loads((out_dir / "api" / "ssot.json").read_text(encoding="utf-8"))
+        assert ssot.get("locales") == ["en", "zh-CN"]
+        for err_entry in ssot["error_codes"]:
+            code = str(err_entry["code"])
+            assert code in pages_i18n.ERROR_DESCRIPTIONS_ZH, f"T84 missing zh-CN error desc for {code}"
+        for schema_entry in ssot["schemas"]:
+            target = str(schema_entry["target"])
+            assert target in pages_i18n.SCHEMA_TITLES_ZH, f"T84 missing zh-CN schema title for {target}"
+
+        en_index = (out_dir / "index.html").read_text(encoding="utf-8")
+        zh_index = (out_dir / "zh-CN" / "index.html").read_text(encoding="utf-8")
+        assert '<html lang="en">' in en_index and 'href="zh-CN/index.html"' in en_index
+        assert '<html lang="zh-CN">' in zh_index and 'href="../index.html"' in zh_index
+        assert "一核十一端，统一入口" in zh_index
+
+        zh_pg = (out_dir / "zh-CN" / "playground" / "index.html").read_text(encoding="utf-8")
+        assert 'data-worker-url="../../playground/worker.js"' in zh_pg
+        assert 'href="../../playground/playground.css"' in zh_pg
+        assert 'src="../../playground/playground.js"' in zh_pg
+
+        zh_schemas = (out_dir / "zh-CN" / "schemas" / "index.html").read_text(encoding="utf-8")
+        assert 'href="../../schemas/v1/godot.schema.json"' in zh_schemas
+
+        zh_errors = (out_dir / "zh-CN" / "errors" / "index.html").read_text(encoding="utf-8")
+        assert "规范错误码浏览器" in zh_errors
+        assert pages_i18n.ERROR_DESCRIPTIONS_ZH["ERR_HASH_MISMATCH"] in zh_errors
+
+        zh_search = json.loads((out_dir / "zh-CN" / "search-index.json").read_text(encoding="utf-8"))
+        assert any(item["path"] == "zh-CN/playground/index.html" and "演练场" in item["title"] for item in zh_search)
+
+        sitemap = (out_dir / "sitemap.xml").read_text(encoding="utf-8")
+        assert 'xmlns:xhtml="http://www.w3.org/1999/xhtml"' in sitemap
+        assert f"{BASE_URL}/zh-CN/playground/index.html" in sitemap
+        assert 'hreflang="zh-CN"' in sitemap
+
+    print("[PASS] T84: Bilingual i18n (en + zh-CN) hreflang, switcher, schemas, errors, search & OPFS worker sharing")
+
+
 def main():
     test_t79_build_and_verify_pages_site()
     test_t80_pages_verifier_negative_fixtures()
     test_t81_pages_workflow_and_settings_governance()
     test_t82_pages_determinism_and_ssot_parity()
     test_t83_wasm_playground_assets_and_verifier()
-    print("ALL GITHUB PAGES TESTS PASSED (T79-T83).")
+    test_t84_pages_i18n_en_and_zh_cn()
+    print("ALL GITHUB PAGES TESTS PASSED (T79-T84).")
 
 
 if __name__ == "__main__":
