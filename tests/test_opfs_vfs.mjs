@@ -1,0 +1,291 @@
+#!/usr/bin/env node
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+
+const wasmDir = path.resolve(process.argv[2] || "build/wasm");
+const jsPath = path.join(wasmDir, "gdpm.js");
+const wasmPath = path.join(wasmDir, "gdpm.wasm");
+assert.ok(fs.existsSync(jsPath), `Missing ${jsPath}`);
+assert.ok(fs.existsSync(wasmPath), `Missing ${wasmPath}`);
+
+const require = createRequire(import.meta.url);
+const createGdpmModule = require(jsPath);
+const { createOpfsVfs } = require(path.resolve("web/playground/opfs-vfs.js"));
+const wasmBinary = fs.readFileSync(wasmPath);
+
+function createMockOpfsStorage() {
+  const rootNode = { kind: "directory", name: "", children: new Map() };
+  let openHandles = 0;
+
+  function makeNotFound(name) {
+    const err = new Error(`Not found: ${name}`);
+    err.name = "NotFoundError";
+    return err;
+  }
+
+  function makeFileHandle(node) {
+    return {
+      kind: "file",
+      name: node.name,
+      async getFile() {
+        const copy = new Uint8Array(node.data);
+        return {
+          size: copy.length,
+          async arrayBuffer() {
+            return copy.buffer;
+          },
+        };
+      },
+      async createSyncAccessHandle() {
+        if (node.locked) {
+          const err = new Error(`File locked: ${node.name}`);
+          err.name = "NoModificationAllowedError";
+          throw err;
+        }
+        node.locked = true;
+        openHandles += 1;
+        let closed = false;
+        return {
+          truncate(newSize) {
+            if (closed) throw new Error("Handle closed");
+            if (newSize === 0) {
+              node.data = new Uint8Array(0);
+            } else if (newSize < node.data.length) {
+              node.data = node.data.slice(0, newSize);
+            } else {
+              const expanded = new Uint8Array(newSize);
+              expanded.set(node.data);
+              node.data = expanded;
+            }
+          },
+          write(buffer, options) {
+            if (closed) throw new Error("Handle closed");
+            const offset = options && typeof options.at === "number" ? options.at : 0;
+            const src = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+            const needed = offset + src.length;
+            if (needed > node.data.length) {
+              const next = new Uint8Array(needed);
+              next.set(node.data);
+              node.data = next;
+            }
+            node.data.set(src, offset);
+            return src.length;
+          },
+          flush() {
+            if (closed) throw new Error("Handle closed");
+          },
+          close() {
+            if (!closed) {
+              closed = true;
+              node.locked = false;
+              openHandles -= 1;
+            }
+          },
+        };
+      },
+    };
+  }
+
+  function makeDirHandle(dirNode) {
+    return {
+      kind: "directory",
+      name: dirNode.name,
+      async getDirectoryHandle(name, options) {
+        let child = dirNode.children.get(name);
+        if (!child) {
+          if (options && options.create) {
+            child = { kind: "directory", name, children: new Map() };
+            dirNode.children.set(name, child);
+          } else {
+            throw makeNotFound(name);
+          }
+        }
+        if (child.kind !== "directory") throw new Error(`${name} is not a directory`);
+        return makeDirHandle(child);
+      },
+      async getFileHandle(name, options) {
+        let child = dirNode.children.get(name);
+        if (!child) {
+          if (options && options.create) {
+            child = { kind: "file", name, data: new Uint8Array(0), locked: false };
+            dirNode.children.set(name, child);
+          } else {
+            throw makeNotFound(name);
+          }
+        }
+        if (child.kind !== "file") throw new Error(`${name} is not a file`);
+        return makeFileHandle(child);
+      },
+      async removeEntry(name) {
+        if (!dirNode.children.has(name)) {
+          throw makeNotFound(name);
+        }
+        dirNode.children.delete(name);
+      },
+      async *entries() {
+        for (const [name, child] of dirNode.children.entries()) {
+          yield [name, child.kind === "directory" ? makeDirHandle(child) : makeFileHandle(child)];
+        }
+      },
+    };
+  }
+
+  function sumBytes(node) {
+    if (node.kind === "file") return node.data.length;
+    let total = 0;
+    for (const child of node.children.values()) total += sumBytes(child);
+    return total;
+  }
+
+  return {
+    rootNode,
+    getOpenHandles: () => openHandles,
+    storageApi: {
+      async getDirectory() {
+        return makeDirHandle(rootNode);
+      },
+      async estimate() {
+        return { usage: sumBytes(rootNode), quota: 1024 * 1024 * 1024 };
+      },
+    },
+  };
+}
+
+function execJson(Module, req, config = { host_engine_flavor: "standard", host_godot_version: "4.7.2" }) {
+  return JSON.parse(
+    Module.ccall("gdpm_wasm_exec_with_config", "string", ["string", "string"], [JSON.stringify(config), JSON.stringify(req)])
+  );
+}
+
+function seedRegistry(Module) {
+  const FS = Module.FS;
+  FS.mkdirTree("/registry/archives");
+  FS.mkdirTree("/registry_src/godot-ui");
+  FS.writeFile(
+    "/registry_src/godot-ui/godot.json",
+    JSON.stringify({
+      name: "godot-ui",
+      version: "2.1.0",
+      godot_version: ">=4.7.0 <4.8.0",
+      engine_flavor: "standard",
+    }, null, 2) + "\n"
+  );
+  FS.writeFile("/registry_src/godot-ui/plugin.gd", "extends EditorPlugin\n");
+  const packed = execJson(Module, { command: "pack", project: "/registry_src/godot-ui", out: "/registry/archives" });
+  assert.equal(packed.ok, true, JSON.stringify(packed));
+  FS.writeFile(
+    "/registry/index.json",
+    JSON.stringify({
+      index_version: 1,
+      name: "test-registry",
+      layout: "inline",
+      packages: { "godot-ui": { latest: "2.1.0" } },
+      package_details: {
+        "godot-ui": {
+          schema_version: 1,
+          name: "godot-ui",
+          versions: {
+            "2.1.0": {
+              godot_version: ">=4.7.0 <4.8.0",
+              engine_flavor: "standard",
+              download_url: "file:///registry/archives/godot-ui-2.1.0.zip",
+              archive_sha256: packed.data.archive_sha256,
+            },
+          },
+        },
+      },
+    }, null, 2) + "\n"
+  );
+}
+
+const mock = createMockOpfsStorage();
+
+const mod1 = await createGdpmModule({ wasmBinary });
+const vfs1 = createOpfsVfs(mod1.FS, { storageApi: mock.storageApi, namespace: "gdpm-test-v1" });
+const backend1 = await vfs1.init("opfs");
+assert.equal(backend1, "opfs-sync-handle");
+vfs1.mountPoint("/workspace", "workspace", 0o755);
+vfs1.mountPoint("/store", "store", 0o700);
+seedRegistry(mod1);
+
+mod1.FS.writeFile(
+  "/workspace/godot.json",
+  JSON.stringify({
+    name: "opfs-demo",
+    version: "0.1.0",
+    godot_version: ">=4.7.0 <5.0.0",
+    engine_flavor: "standard",
+    install_root: "res://addons",
+    registries: { default: "file:///registry/index.json" },
+    dependencies: { "godot-ui": { source: "registry", version: "^2.1.0" } },
+  }, null, 2) + "\n"
+);
+
+const install1 = execJson(mod1, { command: "install", project: "/workspace", store_dir: "/store" });
+assert.equal(install1.ok, true, JSON.stringify(install1));
+await vfs1.syncAll(false);
+assert.equal(mock.getOpenHandles(), 0, "OPFS sync handles leaked after install sync");
+
+const nsNode = mock.rootNode.children.get("gdpm-test-v1");
+assert.ok(nsNode, "Missing OPFS namespace dir");
+const wsNode = nsNode.children.get("workspace");
+const storeNode = nsNode.children.get("store");
+assert.ok(wsNode.children.has("godot-lock.json"), "godot-lock.json not persisted in OPFS");
+assert.ok(wsNode.children.has(".gdpm_opfs_meta.json"), "Missing workspace OPFS meta sidecar");
+assert.ok(storeNode.children.has(".gdpm_opfs_meta.json"), "Missing store OPFS meta sidecar");
+const storeMeta = JSON.parse(new TextDecoder().decode(storeNode.children.get(".gdpm_opfs_meta.json").data));
+const blobRelKeys = Object.keys(storeMeta.modes).filter((key) => key.startsWith("files/"));
+assert.ok(blobRelKeys.length > 0, "Expected persisted CAS blobs in store meta");
+assert.equal(storeMeta.modes[blobRelKeys[0]], 0o444, "Expected CAS blob mode 0o444 preserved");
+
+const mod2 = await createGdpmModule({ wasmBinary });
+const vfs2 = createOpfsVfs(mod2.FS, { storageApi: mock.storageApi, namespace: "gdpm-test-v1" });
+await vfs2.init("opfs");
+vfs2.mountPoint("/workspace", "workspace", 0o755);
+vfs2.mountPoint("/store", "store", 0o700);
+await vfs2.syncAll(true);
+const stats2 = await vfs2.getStats();
+assert.equal(stats2.hydratedFromOpfs, true, "Expected Instance 2 to hydrate from OPFS");
+assert.equal(mock.getOpenHandles(), 0, "OPFS sync handles leaked after populate");
+assert.throws(() => mod2.FS.stat("/store/.gdpm_opfs_meta.json"), "Meta sidecar must not leak into /store VFS");
+
+const ci2 = execJson(mod2, { command: "ci-install", project: "/workspace", store_dir: "/store", offline: true, frozen_lockfile: true });
+assert.equal(ci2.ok, true, JSON.stringify(ci2));
+const verify2 = execJson(mod2, { command: "store_verify", project: "/workspace", store_dir: "/store" });
+assert.equal(verify2.ok, true, JSON.stringify(verify2));
+
+const blobFullPath = "/store/" + blobRelKeys[0];
+const origBytes = mod2.FS.readFile(blobFullPath);
+const sameLenTamper = new Uint8Array(origBytes.length).fill(0x58);
+mod2.FS.chmod(blobFullPath, 0o644);
+mod2.FS.writeFile(blobFullPath, sameLenTamper);
+await vfs2.syncAll(false);
+const statsTamper = await vfs2.getStats();
+assert.ok(statsTamper.lastSyncDelta.updated >= 1, "Same-size overwrite must be detected by fnv1a32");
+
+const mod3 = await createGdpmModule({ wasmBinary });
+const vfs3 = createOpfsVfs(mod3.FS, { storageApi: mock.storageApi, namespace: "gdpm-test-v1" });
+await vfs3.init("opfs");
+vfs3.mountPoint("/workspace", "workspace", 0o755);
+vfs3.mountPoint("/store", "store", 0o700);
+await vfs3.syncAll(true);
+const verify3 = execJson(mod3, { command: "store_verify", project: "/workspace", store_dir: "/store" });
+assert.equal(verify3.ok, false, "Expected corrupted CAS blob to fail across reload");
+assert.equal(verify3.error.code, "ERR_HASH_MISMATCH", JSON.stringify(verify3));
+
+await vfs3.wipeOpfs();
+const wipedStats = await vfs3.getStats();
+assert.equal(wipedStats.opfsFiles, 0, "Expected OPFS files to be 0 after wipeOpfs");
+
+const modFallback = await createGdpmModule({ wasmBinary });
+const vfsFallback = createOpfsVfs(modFallback.FS, { storageApi: null });
+const fallbackBackend = await vfsFallback.init("opfs");
+assert.equal(fallbackBackend, "memfs");
+vfsFallback.mountPoint("/workspace", "workspace", 0o755);
+vfsFallback.mountPoint("/store", "store", 0o700);
+await vfsFallback.syncAll(false);
+
+assert.equal(mock.getOpenHandles(), 0, "All OPFS sync handles must be closed");
+console.log(`[PASS] OPFS VFS end-to-end tests passed (${blobRelKeys.length} CAS blobs persisted across reload, same-size tamper caught, fallback OK)`);

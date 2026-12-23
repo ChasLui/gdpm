@@ -31,10 +31,18 @@ REQUIRED_SITE_FILES = (
     "api/ssot.json",
     "errors/index.html",
     "schemas/index.html",
+    "playground/index.html",
+    "playground/playground.css",
+    "playground/playground.js",
+    "playground/opfs-vfs.js",
+    "playground/worker.js",
     "assets/site.css",
     "assets/site.js",
     "assets/favicon.svg",
 )
+
+PLAYGROUND_STATIC_FILES = ("playground.css", "playground.js", "opfs-vfs.js", "worker.js")
+WASM_MAGIC = b"\x00asm\x01\x00\x00\x00"
 
 STATIC_COPY_FILES = ("llms.txt", "LICENSE")
 
@@ -1767,6 +1775,7 @@ def build_sidebar_html(
     sections: dict[str, list[tuple[str, str]]] = {
         "Portal": [
             ("Home", "index.html"),
+            ("Playground", "playground/index.html"),
             ("Error Explorer", "errors/index.html"),
             ("Schema Browser", "schemas/index.html"),
         ]
@@ -1804,6 +1813,8 @@ def render_page_shell(
     reading_minutes: int = 0,
     prev_page: tuple[str, str] | None = None,
     next_page: tuple[str, str] | None = None,
+    extra_head_html: str = "",
+    extra_scripts_html: str = "",
 ) -> str:
     prefix = root_prefix_for(site_rel_path)
     canonical_path = "" if site_rel_path == "index.html" else site_rel_path
@@ -1812,6 +1823,7 @@ def render_page_shell(
     nav_items = (
         ("Overview", "overview.html"),
         ("Docs", "docs/index.html"),
+        ("Playground", "playground/index.html"),
         ("Errors", "errors/index.html"),
         ("Schemas", "schemas/index.html"),
         ("Skill", "skills/gdpm/index.html"),
@@ -1906,6 +1918,7 @@ def render_page_shell(
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Schibsted+Grotesk:wght@400;500;600;700;800&display=swap">
   <link rel="stylesheet" href="{prefix}assets/site.css">
+  {extra_head_html}
 </head>
 <body data-root-prefix="{prefix}">
   <a class="skip-link" href="#main-content">Skip to content</a>
@@ -1956,6 +1969,7 @@ def render_page_shell(
     </div>
   </div>
   <script src="{prefix}assets/site.js" defer></script>
+  {extra_scripts_html}
 </body>
 </html>
 """
@@ -2008,7 +2022,7 @@ def render_landing_body(ssot: dict[str, object]) -> str:
         ("go", "Go Module", "cgo + wazero dual backend (bindings/go/)", "go", 'client, err := gdpm.NewClient()\nplan, err := client.PlanInstall(".")'),
         ("csharp", "C# .NET 10", "P/Invoke bindings for Godot_mono", "csharp", 'using Gdpm.Bindings;\nusing var client = new GdpmClient();\nvar outJson = client.ExportPrepare(checkOnly: true);'),
         ("gdext", "GDExtension", "In-process C++20 addon bridge", "ini", '[configuration]\nentry_symbol = "gdpm_library_init"\ncompatibility_minimum = "4.7"'),
-        ("wasm", "WASM / WASI", "Browser & sandboxed core compilation target", "bash", "cmake -S core_cpp -B build-wasm -DGDPM_BUILD_WASM=ON\ncmake --build build-wasm"),
+        ("wasm", "WASM / WASI", "Browser & sandboxed core compilation target", "bash", "python3 scripts/build_wasm.py --out build/wasm\nnode tests/test_wasm_runtime.mjs build/wasm"),
         ("gdscript", "Pure GDScript", "Zero-binary Godot 4.7.2 fallback", "bash", "godot --headless --script addons/gdpm/cli/gdpm_cli.gd -- --help"),
         ("docker", "Docker OCI", "Non-root multi-stage slim & Godot CI images", "bash", "docker build -f docker/slim.Dockerfile -t gdpm:slim .\ndocker run --rm gdpm:slim --version"),
     ]
@@ -2033,7 +2047,8 @@ def render_landing_body(ssot: dict[str, object]) -> str:
     <h1>gdpm &amp; gdx</h1>
     <p class="masthead-lead">Zero-dependency C++20 native package manager, volume-sharded SHA-256 CAS deduplication engine, and ephemeral tool runner for Godot 4.7.2, unified across eleven runtime surfaces from one deterministic SSOT.</p>
     <div class="masthead-actions">
-      <a class="btn btn-primary" href="docs/index.html"><span>Documentation Hub</span>{svg_icon("arrow-right")}</a>
+      <a class="btn btn-primary" href="playground/index.html"><span>Try WASM Playground</span>{svg_icon("arrow-right")}</a>
+      <a class="btn" href="docs/index.html">Documentation Hub</a>
       <a class="btn" href="errors/index.html">Error Explorer</a>
       <a class="btn" href="schemas/index.html">Schema Browser</a>
     </div>
@@ -2213,6 +2228,146 @@ def render_schemas_body(ssot: dict[str, object], repo_root: Path) -> str:
 """
 
 
+def render_playground_body(ssot: dict[str, object]) -> str:
+    inv = ssot["invariants"]
+    assert isinstance(inv, dict)
+    return f"""
+<div class="pg-wrap">
+  <header class="pg-header">
+    <div>
+      <h1>WASM Playground</h1>
+      <p>Run the real C++20 <code>libgdpm_core</code> engine directly in your browser via single-threaded WebAssembly inside a Web Worker with a mounted <code>VFS + OPFS</code> filesystem that persists <code>/workspace</code> and <code>/store</code> CAS across reloads.</p>
+    </div>
+    <div class="pg-status-row">
+      <span class="pg-status-badge" id="pg-status" data-state="loading" role="status" aria-live="polite">
+        <span class="pg-status-dot" aria-hidden="true"></span>
+        <span id="pg-status-text">Initializing WASM…</span>
+      </span>
+      <span class="pg-status-badge" id="pg-vfs-status" data-state="loading">
+        <span class="pg-status-dot" aria-hidden="true"></span>
+        <span id="pg-vfs-status-text">Probing OPFS…</span>
+      </span>
+      <a class="btn btn-quiet" href="../errors/index.html">Error Explorer</a>
+    </div>
+  </header>
+
+  <div class="pg-toolbar">
+    <div class="pg-field">
+      <label for="pg-scenario">Scenario</label>
+      <select class="pg-select" id="pg-scenario"></select>
+    </div>
+    <div class="pg-field">
+      <label for="pg-host-godot">Host Godot</label>
+      <input class="pg-select" id="pg-host-godot" type="text" value="4.7.2" size="7" aria-label="Simulated host Godot version">
+    </div>
+    <div class="pg-field">
+      <label for="pg-host-flavor">Flavor</label>
+      <select class="pg-select" id="pg-host-flavor">
+        <option value="standard">standard</option>
+        <option value="mono">mono</option>
+      </select>
+    </div>
+    <div class="pg-field">
+      <label for="pg-vfs-backend">VFS</label>
+      <select class="pg-select" id="pg-vfs-backend">
+        <option value="opfs">OPFS (Persistent)</option>
+        <option value="memfs">MEMFS (Ephemeral)</option>
+      </select>
+    </div>
+    <div class="pg-toolbar-spacer"></div>
+    <button type="button" class="pg-mini-btn" id="pg-vfs-sync">Sync OPFS</button>
+    <button type="button" class="pg-mini-btn" id="pg-vfs-clear">Clear OPFS</button>
+    <button type="button" class="pg-mini-btn" id="pg-tamper-cas">Tamper CAS Blob</button>
+    <button type="button" class="pg-mini-btn" id="pg-share">Share URL</button>
+    <button type="button" class="pg-mini-btn" id="pg-reset">Reset</button>
+  </div>
+
+  <div class="pg-banner" id="pg-banner" role="alert"></div>
+
+  <section class="pg-grid" aria-label="Interactive WASM workbench">
+    <div class="pg-panel pg-files-panel">
+      <div class="pg-panel-head">
+        <p class="pg-panel-title">VFS Files</p>
+        <div class="pg-panel-actions">
+          <button type="button" class="pg-mini-btn" id="pg-new-file">New File</button>
+        </div>
+      </div>
+      <div class="pg-file-tree" id="pg-file-tree"></div>
+    </div>
+
+    <div class="pg-panel">
+      <div class="pg-panel-head">
+        <p class="pg-panel-title">File Editor</p>
+        <div class="pg-panel-actions">
+          <button type="button" class="pg-mini-btn" id="pg-save-file">Save</button>
+          <button type="button" class="pg-mini-btn" id="pg-delete-file">Delete</button>
+        </div>
+      </div>
+      <div class="pg-editor-meta">
+        <span id="pg-editor-path">/workspace/godot.json</span>
+        <span id="pg-editor-size">0B</span>
+      </div>
+      <textarea class="pg-textarea" id="pg-editor" spellcheck="false" aria-label="Virtual file editor"></textarea>
+    </div>
+
+    <div class="pg-panel">
+      <div class="pg-panel-head">
+        <p class="pg-panel-title">Output</p>
+        <div class="pg-tab-bar" role="tablist" aria-label="Output views">
+          <button type="button" class="pg-tab active" data-pg-tab="summary" role="tab" aria-selected="true">Summary</button>
+          <button type="button" class="pg-tab" data-pg-tab="json" role="tab" aria-selected="false">JSON</button>
+          <button type="button" class="pg-tab" data-pg-tab="history" role="tab" aria-selected="false">History</button>
+          <button type="button" class="pg-tab" data-pg-tab="vfs" role="tab" aria-selected="false">VFS / OPFS</button>
+        </div>
+      </div>
+      <div class="pg-output-meta" id="pg-output-meta">
+        <span class="badge">waiting</span>
+      </div>
+      <div class="pg-out-pane active" data-pg-pane="summary" id="pg-summary-output"></div>
+      <div class="pg-out-pane" data-pg-pane="json">
+        <div style="display:flex;justify-content:flex-end;margin-bottom:0.5rem">
+          <button type="button" class="pg-mini-btn" id="pg-copy-json">Copy JSON</button>
+        </div>
+        <pre class="pg-json-pre" id="pg-json-output"></pre>
+      </div>
+      <div class="pg-out-pane" data-pg-pane="history" id="pg-history-output"></div>
+      <div class="pg-out-pane" data-pg-pane="vfs" id="pg-vfs-output"></div>
+    </div>
+  </section>
+
+  <section class="pg-cmd-bar" aria-label="Command runner">
+    <div class="pg-cmd-row">
+      <input class="pg-cmd-input" id="pg-cmd-input" type="text" value="gdpm install" spellcheck="false" aria-label="gdpm or gdx command">
+      <button type="button" class="btn btn-primary" id="pg-run-btn">Run</button>
+      <button type="button" class="btn" id="pg-mode-toggle">Raw JSON</button>
+    </div>
+    <div class="pg-quick-cmds" id="pg-quick-cmds"></div>
+    <div class="pg-raw-wrap" id="pg-raw-wrap">
+      <textarea class="pg-raw-json" id="pg-raw-json" spellcheck="false" aria-label="Raw JSON request payload"></textarea>
+    </div>
+  </section>
+
+  <section class="pg-notes-section" aria-label="Sandbox notes">
+    <h2>How this sandbox works</h2>
+    <div class="pg-notes">
+      <div class="pg-note-item">
+        <h3>Real C++20 Kernel</h3>
+        <p>Compiled directly from <code>core_cpp/</code> with <code>{inv["schemas"]}</code> embedded Draft 2020-12 schemas, <code>{inv["error_codes"]}</code> canonical <code>ERR_*</code> codes, and <code>zip_guard.hpp</code>.</p>
+      </div>
+      <div class="pg-note-item">
+        <h3>Mounted VFS + OPFS</h3>
+        <p>Mounts <code>/workspace</code> and <code>/store</code> via <code>FS.mount</code> + <code>FS.syncfs</code> backed by <code>createSyncAccessHandle()</code> in a Web Worker — zero COOP/COEP headers required.</p>
+      </div>
+      <div class="pg-note-item">
+        <h3>Offline Virtual Registry</h3>
+        <p>On boot, <code>gdpm pack</code> builds real deterministic ZIP archives under <code>/registry/archives/</code> served via <code>file:///registry/index.json</code>. Direct HTTP(S) is disabled in-browser.</p>
+      </div>
+    </div>
+  </section>
+</div>
+"""
+
+
 def render_404_body() -> str:
     return f"""
 <section class="not-found">
@@ -2227,7 +2382,12 @@ def render_404_body() -> str:
 """
 
 
-def build_site(repo_root: Path, out_dir: Path, base_url: str) -> dict[str, object]:
+def build_site(
+    repo_root: Path,
+    out_dir: Path,
+    base_url: str,
+    wasm_dir: Path | None = None,
+) -> dict[str, object]:
     repo_root = repo_root.resolve()
     out_dir = out_dir.resolve()
     normalized_base = base_url.rstrip("/")
@@ -2239,11 +2399,25 @@ def build_site(repo_root: Path, out_dir: Path, base_url: str) -> dict[str, objec
     (out_dir / "api").mkdir(parents=True, exist_ok=True)
     (out_dir / "errors").mkdir(parents=True, exist_ok=True)
     (out_dir / "schemas" / "v1").mkdir(parents=True, exist_ok=True)
+    (out_dir / "playground").mkdir(parents=True, exist_ok=True)
 
     (out_dir / ".nojekyll").write_text("", encoding="utf-8", newline="\n")
     (out_dir / "assets" / "favicon.svg").write_text(FAVICON_SVG, encoding="utf-8", newline="\n")
     (out_dir / "assets" / "site.css").write_text(SITE_CSS, encoding="utf-8", newline="\n")
     (out_dir / "assets" / "site.js").write_text(SITE_JS, encoding="utf-8", newline="\n")
+
+    for pg_file in PLAYGROUND_STATIC_FILES:
+        src_pg = repo_root / "web" / "playground" / pg_file
+        shutil.copyfile(src_pg, out_dir / "playground" / pg_file)
+
+    if wasm_dir is not None:
+        resolved_wasm_dir = wasm_dir.resolve()
+        target_wasm_dir = out_dir / "playground" / "wasm"
+        target_wasm_dir.mkdir(parents=True, exist_ok=True)
+        for artifact_name in ("gdpm.js", "gdpm.wasm", "manifest.json"):
+            src_artifact = resolved_wasm_dir / artifact_name
+            if src_artifact.is_file():
+                shutil.copyfile(src_artifact, target_wasm_dir / artifact_name)
 
     for static_file in STATIC_COPY_FILES:
         src = repo_root / static_file
@@ -2284,6 +2458,14 @@ def build_site(repo_root: Path, out_dir: Path, base_url: str) -> dict[str, objec
             "keywords": ["godot", "gdpm", "gdx", "mcp", "cas"],
         },
         {
+            "title": "WASM Playground",
+            "path": "playground/index.html",
+            "category": "Portal",
+            "summary": "Interactive browser sandbox running real C++20 libgdpm_core WASM with mounted VFS + OPFS persistence.",
+            "headings": ["WASM Playground"],
+            "keywords": ["wasm", "vfs", "opfs", "playground", "sandbox", "memfs", "browser", "emscripten"],
+        },
+        {
             "title": "Canonical Error Explorer",
             "path": "errors/index.html",
             "category": "Portal",
@@ -2301,7 +2483,7 @@ def build_site(repo_root: Path, out_dir: Path, base_url: str) -> dict[str, objec
         },
     ]
 
-    sitemap_paths = ["index.html", "errors/index.html", "schemas/index.html"]
+    sitemap_paths = ["index.html", "playground/index.html", "errors/index.html", "schemas/index.html"]
 
     index_html = render_page_shell(
         title="Home",
@@ -2346,6 +2528,20 @@ def build_site(repo_root: Path, out_dir: Path, base_url: str) -> dict[str, objec
         full_width=True,
     )
     (out_dir / "schemas" / "index.html").write_text(schemas_html, encoding="utf-8", newline="\n")
+
+    playground_html = render_page_shell(
+        title="WASM Playground",
+        body_html=render_playground_body(ssot),
+        site_rel_path="playground/index.html",
+        base_url=normalized_base,
+        map_entries=map_entries,
+        display_titles=display_titles,
+        description="Interactive browser playground running real C++20 libgdpm_core compiled to WebAssembly.",
+        full_width=True,
+        extra_head_html='<link rel="stylesheet" href="playground.css">',
+        extra_scripts_html='<script src="playground.js" defer></script>',
+    )
+    (out_dir / "playground" / "index.html").write_text(playground_html, encoding="utf-8", newline="\n")
 
     for idx, (repo_rel, site_rel, category) in enumerate(map_entries):
         source_md = repo_root / repo_rel
@@ -2451,7 +2647,7 @@ def build_site(repo_root: Path, out_dir: Path, base_url: str) -> dict[str, objec
     return ssot
 
 
-def verify_built_site(out_dir: Path, repo_root: Path) -> list[str]:
+def verify_built_site(out_dir: Path, repo_root: Path, require_wasm: bool = False) -> list[str]:
     out_dir = out_dir.resolve()
     repo_root = repo_root.resolve()
     violations: list[str] = []
@@ -2459,6 +2655,18 @@ def verify_built_site(out_dir: Path, repo_root: Path) -> list[str]:
     for rel_file in REQUIRED_SITE_FILES:
         if not (out_dir / rel_file).is_file():
             violations.append(f"missing required site file: {rel_file}")
+
+    wasm_bin = out_dir / "playground" / "wasm" / "gdpm.wasm"
+    wasm_js = out_dir / "playground" / "wasm" / "gdpm.js"
+    if require_wasm or wasm_bin.exists() or wasm_js.exists():
+        if not wasm_bin.is_file():
+            violations.append("missing WASM binary: playground/wasm/gdpm.wasm")
+        else:
+            raw_wasm = wasm_bin.read_bytes()
+            if len(raw_wasm) < 32768 or raw_wasm[:8] != WASM_MAGIC:
+                violations.append("invalid WASM binary header or size: playground/wasm/gdpm.wasm")
+        if not wasm_js.is_file():
+            violations.append("missing WASM glue script: playground/wasm/gdpm.js")
 
     repo_schemas = sorted((repo_root / "schemas" / "v1").glob("*.schema.json"))
     if len(repo_schemas) != 7:
@@ -2556,6 +2764,8 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--repo", type=Path, default=repo_default, help="Repository root directory.")
     parser.add_argument("--out", type=Path, default=repo_default / "_site", help="Output directory.")
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="Canonical GitHub Pages base URL.")
+    parser.add_argument("--wasm-dir", type=Path, default=None, help="Directory containing built gdpm.js and gdpm.wasm.")
+    parser.add_argument("--require-wasm", action="store_true", help="Fail verification if WASM playground artifacts are missing.")
     parser.add_argument("--verify", action="store_true", help="Verify built site integrity after generation.")
     return parser.parse_args()
 
@@ -2564,9 +2774,9 @@ def main() -> int:
     arguments = parse_arguments()
     repo_root = arguments.repo.resolve()
     out_dir = arguments.out.resolve()
-    build_site(repo_root, out_dir, arguments.base_url)
+    build_site(repo_root, out_dir, arguments.base_url, wasm_dir=arguments.wasm_dir)
     if arguments.verify:
-        violations = verify_built_site(out_dir, repo_root)
+        violations = verify_built_site(out_dir, repo_root, require_wasm=arguments.require_wasm)
         if violations:
             for item in violations:
                 print(f"[pages] ERROR: {item}", file=sys.stderr)

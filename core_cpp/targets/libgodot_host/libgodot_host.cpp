@@ -1,7 +1,7 @@
 #include "libgodot_host.hpp"
 #include <atomic>
 #include <cstdlib>
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #include <dlfcn.h>
 #endif
 
@@ -32,7 +32,7 @@ bool LibGodotHost::probe_library(const std::string& path, std::string& err_out) 
         err_out = "Empty libgodot library path";
         return false;
     }
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
     void* handle = ::dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
     if (!handle) {
         const char* dl_err = ::dlerror();

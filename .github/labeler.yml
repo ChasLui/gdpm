@@ -65,7 +65,11 @@ pages:
       - any-glob-to-any-file:
           - .github/workflows/pages.yml
           - scripts/build_pages_site.py
+          - scripts/build_wasm.py
+          - web/playground/**
           - tests/test_github_pages.py
+          - tests/test_wasm_runtime.mjs
+          - tests/test_opfs_vfs.mjs
 
 tests:
   - changed-files:
