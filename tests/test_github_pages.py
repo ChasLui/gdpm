@@ -62,6 +62,27 @@ def test_t79_build_and_verify_pages_site():
                 f"T79 mirrored schema mismatch: {schema_path.name}"
             )
 
+        assert 'class="tok-' in (out_dir / "index.html").read_text(encoding="utf-8")
+        schemas_html = (out_dir / "schemas" / "index.html").read_text(encoding="utf-8")
+        assert 'class="tok-' in schemas_html
+        assert schemas_html.count('<details class="schema-viewer">') == 7
+
+        errors_html = (out_dir / "errors" / "index.html").read_text(encoding="utf-8")
+        ssot = json.loads((out_dir / "api" / "ssot.json").read_text(encoding="utf-8"))
+        for err_entry in ssot["error_codes"]:
+            err_code = err_entry["code"]
+            assert f'id="{err_code}"' in errors_html, f"T79 missing error permalink id={err_code}"
+
+        doc_html = (out_dir / "docs" / "architecture.html").read_text(encoding="utf-8")
+        assert 'id="read-progress"' in doc_html
+        assert 'class="pager"' in doc_html
+        assert 'class="heading-anchor"' in doc_html
+
+        css_text = (out_dir / "assets" / "site.css").read_text(encoding="utf-8")
+        for token in ("::selection", "tabular-nums", "prefers-reduced-motion"):
+            assert token in css_text, f"T79 missing craft CSS token: {token}"
+        assert "border-left: 4px" not in css_text, "T79 forbidden thick border-left found in site.css"
+
     print("[PASS] T79: GitHub Pages build & live integrity verification (33 HTML pages, 7 verbatim schemas)")
 
 
@@ -170,7 +191,7 @@ def test_t82_pages_determinism_and_ssot_parity():
         files_b = sorted(str(p.relative_to(dir_b)) for p in dir_b.rglob("*") if p.is_file())
         assert files_a == files_b, "T82 non-deterministic output file list"
 
-        for key_rel in ("api/ssot.json", "search-index.json", "sitemap.xml", "index.html"):
+        for key_rel in ("api/ssot.json", "search-index.json", "sitemap.xml", "index.html", "assets/site.css", "assets/site.js"):
             assert (dir_a / key_rel).read_bytes() == (dir_b / key_rel).read_bytes(), (
                 f"T82 non-deterministic content in {key_rel}"
             )
