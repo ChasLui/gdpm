@@ -29,6 +29,8 @@ jobs:
         run: python3 scripts/check_docs_engineering.py && python3 scripts/generate_docs.py --check
       - name: Run multi-agent environment audit
         run: python3 scripts/check_agent_environment.py && python3 scripts/doctor_agents.py --portable --json > /dev/null
+      - name: Verify GitHub Pages build integrity
+        run: python3 scripts/build_pages_site.py --out /tmp/gdpm_pages_check --base-url https://chaslui.github.io/gdpm --verify
 
   build-and-test:
     name: build-and-test (${{ matrix.os }})
@@ -46,7 +48,7 @@ jobs:
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build libcurl4-openssl-dev zlib1g-dev
-      - name: Run Full Verification Gate (Static + Release T1-T78 + ASan/UBSan T1-T78)
+      - name: Run Full Verification Gate (Static + Release T1-T82 + ASan/UBSan T1-T82)
         run: |
           set -o pipefail
           python3 scripts/verify_local.py 2>&1 | tee verify_output.log

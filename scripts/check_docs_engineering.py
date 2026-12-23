@@ -73,7 +73,7 @@ def collect_markdown_files(repo_root: Path) -> list[Path]:
     discovered: list[Path] = []
     for path in sorted(repo_root.rglob("*.md")):
         rel_parts = path.relative_to(repo_root).parts
-        if any(part in {".git", "build", ".godot", "node_modules", "__pycache__"} for part in rel_parts):
+        if any(part in {".git", "build", "_site", ".godot", "node_modules", "__pycache__"} for part in rel_parts):
             continue
         if path.is_file():
             discovered.append(path)

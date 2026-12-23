@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "scripts"))
+import build_pages_site  # noqa: E402
+import check_github_hygiene  # noqa: E402
+
+BASE_URL = "https://chaslui.github.io/gdpm"
+
+
+def test_t79_build_and_verify_pages_site():
+    with tempfile.TemporaryDirectory(prefix="gdpm_t79_") as tmp:
+        out_dir = Path(tmp) / "site"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO / "scripts" / "build_pages_site.py"),
+                "--repo",
+                str(REPO),
+                "--out",
+                str(out_dir),
+                "--base-url",
+                BASE_URL,
+                "--verify",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"T79 build_pages_site failed:\n{proc.stderr}\n{proc.stdout}"
+
+        for required_rel in (
+            ".nojekyll",
+            "index.html",
+            "404.html",
+            "robots.txt",
+            "sitemap.xml",
+            "llms.txt",
+            "search-index.json",
+            "api/ssot.json",
+            "errors/index.html",
+            "schemas/index.html",
+            "docs/index.html",
+            "docs/architecture.html",
+            "skills/gdpm/index.html",
+            "assets/site.css",
+            "assets/site.js",
+            "assets/favicon.svg",
+        ):
+            assert (out_dir / required_rel).is_file(), f"T79 missing output file: {required_rel}"
+
+        repo_schemas = sorted((REPO / "schemas" / "v1").glob("*.schema.json"))
+        assert len(repo_schemas) == 7
+        for schema_path in repo_schemas:
+            mirrored = out_dir / "schemas" / "v1" / schema_path.name
+            assert mirrored.is_file() and mirrored.read_bytes() == schema_path.read_bytes(), (
+                f"T79 mirrored schema mismatch: {schema_path.name}"
+            )
+
+    print("[PASS] T79: GitHub Pages build & live integrity verification (33 HTML pages, 7 verbatim schemas)")
+
+
+def test_t80_pages_verifier_negative_fixtures():
+    with tempfile.TemporaryDirectory(prefix="gdpm_t80_") as tmp:
+        base_dir = Path(tmp) / "base"
+        build_pages_site.build_site(REPO, base_dir, BASE_URL)
+        assert not build_pages_site.verify_built_site(base_dir, REPO)
+
+        broken_link_dir = Path(tmp) / "broken_link"
+        shutil.copytree(base_dir, broken_link_dir)
+        index_html = (broken_link_dir / "index.html").read_text(encoding="utf-8")
+        (broken_link_dir / "index.html").write_text(
+            index_html + '\n<a href="docs/does-not-exist.html">bad</a>\n',
+            encoding="utf-8",
+        )
+        errors = build_pages_site.verify_built_site(broken_link_dir, REPO)
+        assert any("broken relative link" in item for item in errors), f"T80 missed broken link: {errors}"
+
+        broken_anchor_dir = Path(tmp) / "broken_anchor"
+        shutil.copytree(base_dir, broken_anchor_dir)
+        (broken_anchor_dir / "index.html").write_text(
+            index_html + '\n<a href="docs/index.html#no-such-anchor">bad</a>\n',
+            encoding="utf-8",
+        )
+        errors = build_pages_site.verify_built_site(broken_anchor_dir, REPO)
+        assert any("broken fragment" in item for item in errors), f"T80 missed broken anchor: {errors}"
+
+        missing_nojekyll_dir = Path(tmp) / "no_nojekyll"
+        shutil.copytree(base_dir, missing_nojekyll_dir)
+        (missing_nojekyll_dir / ".nojekyll").unlink()
+        errors = build_pages_site.verify_built_site(missing_nojekyll_dir, REPO)
+        assert any(".nojekyll" in item for item in errors), f"T80 missed missing .nojekyll: {errors}"
+
+        schema_drift_dir = Path(tmp) / "schema_drift"
+        shutil.copytree(base_dir, schema_drift_dir)
+        (schema_drift_dir / "schemas" / "v1" / "godot.schema.json").write_text("{}\n", encoding="utf-8")
+        errors = build_pages_site.verify_built_site(schema_drift_dir, REPO)
+        assert any("mirrored schema drift" in item for item in errors), f"T80 missed schema drift: {errors}"
+
+        leaked_path_dir = Path(tmp) / "leaked_path"
+        shutil.copytree(base_dir, leaked_path_dir)
+        fake_path = "/" + "Users/" + "alice/private"
+        (leaked_path_dir / "index.html").write_text(
+            index_html + f"\n<!-- {fake_path} -->\n",
+            encoding="utf-8",
+        )
+        errors = build_pages_site.verify_built_site(leaked_path_dir, REPO)
+        assert any("personal path leaked" in item for item in errors), f"T80 missed personal path: {errors}"
+
+    print("[PASS] T80: GitHub Pages verifier negative fixtures (links/anchors/.nojekyll/schemas/privacy)")
+
+
+def test_t81_pages_workflow_and_settings_governance():
+    pages_workflow = REPO / ".github" / "workflows" / "pages.yml"
+    assert pages_workflow.is_file(), "T81 missing .github/workflows/pages.yml"
+    assert not check_github_hygiene.audit_pages_workflow(pages_workflow, REPO)
+
+    with tempfile.TemporaryDirectory(prefix="gdpm_t81_") as tmp:
+        bad_wf = Path(tmp) / "pages.yml"
+        upload_pin = "actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1"
+        deploy_pin = "actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1"
+        bad_wf.write_text(
+            "name: bad-pages\n"
+            "on:\n  pull_request:\n"
+            "permissions:\n  contents: read\n  pages: write\n"
+            "concurrency:\n  group: pages\n  cancel-in-progress: true\n"
+            "jobs:\n"
+            "  deploy-pages:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    timeout-minutes: 5\n"
+            "    steps:\n"
+            f"      - uses: {upload_pin}\n"
+            f"      - uses: {deploy_pin}\n",
+            encoding="utf-8",
+        )
+        errors = check_github_hygiene.audit_pages_workflow(bad_wf, Path(tmp))
+        assert any("pages: write" in item for item in errors), f"T81 missed top-level pages: write: {errors}"
+        assert any("cancel-in-progress: false" in item for item in errors), f"T81 missed cancel-in-progress: {errors}"
+        assert any("pull_request" in item for item in errors), f"T81 missed pull_request guard: {errors}"
+
+    settings = json.loads((REPO / ".github" / "repo-settings.json").read_text(encoding="utf-8"))
+    assert settings.get("settings", {}).get("homepage", "").startswith("https://")
+    assert settings.get("pages", {}).get("build_type") == "workflow"
+
+    sync_proc = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "sync_github_settings.py"), "--dry-run", "--apply-pages"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+    )
+    assert sync_proc.returncode == 0, f"T81 sync_github_settings dry-run failed: {sync_proc.stderr}"
+    assert "Pages: build_type=workflow" in sync_proc.stdout, f"T81 missing Pages plan in output: {sync_proc.stdout}"
+
+    print("[PASS] T81: Pages workflow hardening, repo-settings.json & sync dry-run governance")
+
+
+def test_t82_pages_determinism_and_ssot_parity():
+    with tempfile.TemporaryDirectory(prefix="gdpm_t82_") as tmp:
+        dir_a = Path(tmp) / "run_a"
+        dir_b = Path(tmp) / "run_b"
+        build_pages_site.build_site(REPO, dir_a, BASE_URL)
+        build_pages_site.build_site(REPO, dir_b, BASE_URL)
+
+        files_a = sorted(str(p.relative_to(dir_a)) for p in dir_a.rglob("*") if p.is_file())
+        files_b = sorted(str(p.relative_to(dir_b)) for p in dir_b.rglob("*") if p.is_file())
+        assert files_a == files_b, "T82 non-deterministic output file list"
+
+        for key_rel in ("api/ssot.json", "search-index.json", "sitemap.xml", "index.html"):
+            assert (dir_a / key_rel).read_bytes() == (dir_b / key_rel).read_bytes(), (
+                f"T82 non-deterministic content in {key_rel}"
+            )
+
+        ssot = json.loads((dir_a / "api" / "ssot.json").read_text(encoding="utf-8"))
+        invariants = ssot["invariants"]
+        assert invariants["schemas"] == 7
+        assert invariants["c_abi_exports"] == 7
+        assert invariants["error_codes"] == 23
+        assert invariants["mcp_tools"] == 10
+        assert invariants["mcp_resources"] == 5
+        assert invariants["mcp_prompts"] == 4
+        assert invariants["harnesses"] == 8
+        assert invariants["tests"] == 82, f"T82 expected 82 tests in api/ssot.json, got {invariants['tests']}"
+
+    print("[PASS] T82: GitHub Pages build determinism & SSOT API parity (82 tests, 8 harnesses)")
+
+
+def main():
+    test_t79_build_and_verify_pages_site()
+    test_t80_pages_verifier_negative_fixtures()
+    test_t81_pages_workflow_and_settings_governance()
+    test_t82_pages_determinism_and_ssot_parity()
+    print("ALL GITHUB PAGES TESTS PASSED (T79-T82).")
+
+
+if __name__ == "__main__":
+    main()

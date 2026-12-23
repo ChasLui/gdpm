@@ -13,6 +13,10 @@ updates:
       - dependencies
       - ci-github
     open-pull-requests-limit: 5
+    groups:
+      github-actions-all:
+        patterns:
+          - "*"
 
   - package-ecosystem: docker
     directory: /docker

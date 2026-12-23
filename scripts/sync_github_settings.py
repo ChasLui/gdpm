@@ -24,13 +24,16 @@ def load_spec(config_path: Path) -> dict[str, Any]:
     return json.loads(config_path.read_text(encoding="utf-8"))
 
 
-def print_dry_run_plan(spec: dict[str, Any], include_ruleset: bool) -> None:
+def print_dry_run_plan(spec: dict[str, Any], include_ruleset: bool, include_pages: bool = False) -> None:
     repo = spec["repo"]
     print(f"[dry-run] Target repository: {repo}")
     print(f"[dry-run] Settings keys: {sorted(spec.get('settings', {}).keys())}")
     print(f"[dry-run] Topics ({len(spec.get('topics', []))}): {', '.join(spec.get('topics', []))}")
     print(f"[dry-run] Security toggles: {json.dumps(spec.get('security', {}))}")
     print(f"[dry-run] Labels ({len(spec.get('labels', []))}): {', '.join(l['name'] for l in spec.get('labels', []))}")
+    if spec.get("pages"):
+        mode_tag = "" if include_pages else " (skipped unless --apply-pages)"
+        print(f"[dry-run] Pages{mode_tag}: build_type={spec['pages'].get('build_type')}")
     if include_ruleset and spec.get("ruleset"):
         print(f"[dry-run] Ruleset: {spec['ruleset'].get('name')} ({spec['ruleset'].get('enforcement')})")
     elif spec.get("ruleset"):
@@ -129,6 +132,22 @@ def apply_ruleset(repo: str, ruleset: dict[str, Any]) -> None:
         print(f"[apply] Created ruleset '{target_name}' (id={created_id})")
 
 
+def apply_pages_settings(repo: str, pages_cfg: dict[str, Any]) -> None:
+    build_type = str(pages_cfg.get("build_type", "workflow"))
+    payload = {"build_type": build_type}
+    code, _out, _err = run_gh_api(f"repos/{repo}/pages", method="GET")
+    if code == 0:
+        update_code, _update_out, update_err = run_gh_api(f"repos/{repo}/pages", method="PUT", payload=payload)
+        if update_code != 0:
+            raise RuntimeError(f"Failed to update GitHub Pages settings: {update_err.strip()}")
+        print(f"[apply] Updated GitHub Pages for {repo} (build_type={build_type})")
+    else:
+        create_code, _create_out, create_err = run_gh_api(f"repos/{repo}/pages", method="POST", payload=payload)
+        if create_code != 0:
+            raise RuntimeError(f"Failed to enable GitHub Pages: {create_err.strip()}")
+        print(f"[apply] Enabled GitHub Pages for {repo} (build_type={build_type})")
+
+
 def parse_arguments() -> argparse.Namespace:
     default_config = Path(__file__).resolve().parents[1] / ".github" / "repo-settings.json"
     parser = argparse.ArgumentParser(description="Sync declarative GitHub repository settings from JSON.")
@@ -136,6 +155,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="Print planned changes without calling mutating APIs.")
     parser.add_argument("--apply", action="store_true", help="Apply settings, topics, security toggles, and labels.")
     parser.add_argument("--apply-ruleset", action="store_true", help="Create or update the branch protection ruleset.")
+    parser.add_argument("--apply-pages", action="store_true", help="Enable or update GitHub Pages build_type.")
     return parser.parse_args()
 
 
@@ -144,12 +164,12 @@ def main() -> int:
     spec = load_spec(arguments.config.resolve())
     repo = spec["repo"]
 
-    if not arguments.apply and not arguments.apply_ruleset:
-        print_dry_run_plan(spec, include_ruleset=False)
+    if not arguments.apply and not arguments.apply_ruleset and not arguments.apply_pages:
+        print_dry_run_plan(spec, include_ruleset=False, include_pages=False)
         return 0
 
     if arguments.dry_run:
-        print_dry_run_plan(spec, include_ruleset=arguments.apply_ruleset)
+        print_dry_run_plan(spec, include_ruleset=arguments.apply_ruleset, include_pages=arguments.apply_pages)
         return 0
 
     if arguments.apply:
@@ -161,6 +181,9 @@ def main() -> int:
             apply_security_settings(repo, spec["security"])
         if spec.get("labels"):
             apply_labels(repo, spec["labels"])
+
+    if arguments.apply_pages and spec.get("pages"):
+        apply_pages_settings(repo, spec["pages"])
 
     if arguments.apply_ruleset and spec.get("ruleset"):
         apply_ruleset(repo, spec["ruleset"])

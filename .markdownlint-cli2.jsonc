@@ -27,6 +27,7 @@
   },
   "ignores": [
     "build/**",
+    "_site/**",
     ".git/**",
     "CLAUDE.md",
     ".github/PULL_REQUEST_TEMPLATE.md"

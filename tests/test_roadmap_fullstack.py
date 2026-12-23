@@ -71,16 +71,17 @@ def start_mock_http_server(state):
             if self.path == "/etag/index.json":
                 state["etag_hits"] += 1
                 inm = self.headers.get("If-None-Match")
-                if inm == state["etag_value"]:
+                safe_etag = str(state["etag_value"]).replace("\r", "").replace("\n", "")
+                if inm == safe_etag:
                     state["etag_304"] += 1
                     self.send_response(304)
-                    self.send_header("ETag", state["etag_value"])
+                    self.send_header("ETag", safe_etag)
                     self.end_headers()
                     return
                 body = json.dumps(state["etag_index"]).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("ETag", state["etag_value"])
+                self.send_header("ETag", safe_etag)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)

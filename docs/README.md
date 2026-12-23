@@ -1,6 +1,6 @@
 # gdpm Documentation Hub
 
-> Return to [Repository Overview](../README.md) · Auto-generated SSOT details: [Reference Matrix](./reference-matrix.md) · LLM index: [llms.txt](../llms.txt).
+> Return to [Repository Overview](../README.md) · Online portal: [GitHub Pages](https://chaslui.github.io/gdpm/) · Auto-generated SSOT details: [Reference Matrix](./reference-matrix.md) · LLM index: [llms.txt](../llms.txt).
 
 This hub organizes all specifications, Architecture Decision Records (ADRs), and machine-generated reference matrices for `gdpm` & `gdx` (Godot 4.7.2).
 
@@ -43,7 +43,7 @@ flowchart LR
 | MCP Resources | `core_cpp/src/engine.cpp` | `5` |
 | MCP Prompts | `core_cpp/src/engine.cpp` | `4` |
 | CLI Commands | `core_cpp/targets/cli_native/main.cpp` | `18` |
-| Verification Cases (`T1–T78`) | `tests/*.py` | `78` |
+| Verification Cases (`T1–T82`) | `tests/*.py` | `82` |
 <!-- END:GDPM_GENERATED:INVARIANT_SUMMARY -->
 
 ## Specification Catalog

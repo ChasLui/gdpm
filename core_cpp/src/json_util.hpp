@@ -274,10 +274,18 @@ inline void dump_json_impl(const JsonValue& v, std::string& out, int indent, int
         out.push_back('[');
         for (size_t i = 0; i < arr.size(); ++i) {
             if (i > 0) out.push_back(',');
-            if (indent > 0) { out.push_back('\n'); out.append((depth + 1) * indent, ' '); }
+            if (indent > 0 && depth >= 0) {
+                const size_t next_pad = static_cast<size_t>(depth + 1) * static_cast<size_t>(indent);
+                out.push_back('\n');
+                out.append(next_pad, ' ');
+            }
             dump_json_impl(arr[i], out, indent, depth + 1);
         }
-        if (indent > 0) { out.push_back('\n'); out.append(depth * indent, ' '); }
+        if (indent > 0 && depth >= 0) {
+            const size_t current_pad = static_cast<size_t>(depth) * static_cast<size_t>(indent);
+            out.push_back('\n');
+            out.append(current_pad, ' ');
+        }
         out.push_back(']');
         return;
     }
@@ -288,12 +296,20 @@ inline void dump_json_impl(const JsonValue& v, std::string& out, int indent, int
     for (const auto& [k, val] : obj) {
         if (!first) out.push_back(',');
         first = false;
-        if (indent > 0) { out.push_back('\n'); out.append((depth + 1) * indent, ' '); }
+        if (indent > 0 && depth >= 0) {
+            const size_t next_pad = static_cast<size_t>(depth + 1) * static_cast<size_t>(indent);
+            out.push_back('\n');
+            out.append(next_pad, ' ');
+        }
         escape_json_string(k, out);
         out += (indent > 0 ? ": " : ":");
         dump_json_impl(val, out, indent, depth + 1);
     }
-    if (indent > 0) { out.push_back('\n'); out.append(depth * indent, ' '); }
+    if (indent > 0 && depth >= 0) {
+        const size_t current_pad = static_cast<size_t>(depth) * static_cast<size_t>(indent);
+        out.push_back('\n');
+        out.append(current_pad, ' ');
+    }
     out.push_back('}');
 }
 
