@@ -64,6 +64,7 @@ UNORDERED_LIST_PATTERN = re.compile(r"^[-*+]\s+(.*)$")
 HR_PATTERN = re.compile(r"^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$")
 HTML_COMMENT_PATTERN = re.compile(r"<!--[^>]*-->")
 TABLE_SEP_PATTERN = re.compile(r"^:?-{3,}:?$")
+BADGE_ROW_PATTERN = re.compile(r"^(?:\[!\[[^\]]*\]\([^)]+\)\]\([^)]+\)\s*)+$")
 
 ICON_PATHS = {
     "search": '<circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3.5 3.5"/>',
@@ -1742,11 +1743,11 @@ def convert_markdown_to_html(
             para_lines.append(curr_stripped)
             idx += 1
         joined = " ".join(para_lines)
-        if not summary and joined and "shields.io" not in joined and "badge.svg" not in joined:
+        is_badge_row = bool(BADGE_ROW_PATTERN.fullmatch(joined))
+        if not summary and joined and not is_badge_row:
             clean_summary = re.sub(r"`([^`]*)`", r"\1", joined)
             clean_summary = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", clean_summary)
             summary = clean_summary[:180]
-        is_badge_row = "shields.io" in joined or "actions/workflows/" in joined
         cls_attr = ' class="badge-row"' if is_badge_row else ""
         blocks.append(
             f"<p{cls_attr}>"
