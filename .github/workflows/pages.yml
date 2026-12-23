@@ -17,18 +17,33 @@ jobs:
   build-pages:
     name: build-pages
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Set up Emscripten SDK
+        uses: emscripten-core/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984 # v16
+        with:
+          version: 7.0.5
+          actions-cache-folder: emsdk-cache
+
+      - name: Build gdpm.wasm for browser playground
+        run: python3 scripts/build_wasm.py --backend native --out build/wasm
+
+      - name: Test WASM runtime end-to-end
+        run: node tests/test_wasm_runtime.mjs build/wasm
+
+      - name: Test OPFS VFS persistence end-to-end
+        run: node tests/test_opfs_vfs.mjs build/wasm
+
       - name: Configure GitHub Pages
         if: github.event_name != 'pull_request'
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
-      - name: Build and verify static site
-        run: python3 scripts/build_pages_site.py --out _site --base-url https://chaslui.github.io/gdpm --verify
+      - name: Build and verify static site with WASM playground
+        run: python3 scripts/build_pages_site.py --out _site --base-url https://chaslui.github.io/gdpm --wasm-dir build/wasm --require-wasm --verify
 
       - name: Upload Pages artifact
         if: github.event_name != 'pull_request'

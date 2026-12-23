@@ -36,12 +36,15 @@ namespace gdpm {
 namespace fs = std::filesystem;
 
 class ScopedFileLock {
-#if !defined(_WIN32)
+#if defined(__EMSCRIPTEN__)
+    std::string path_;
+#elif !defined(_WIN32)
     int fd_ = -1;
+    std::string path_;
 #else
     HANDLE handle_ = INVALID_HANDLE_VALUE;
-#endif
     std::string path_;
+#endif
 public:
     ScopedFileLock() = default;
     ~ScopedFileLock() { unlock(); }
@@ -52,7 +55,10 @@ public:
         std::error_code ec;
         fs::create_directories(lock_path.parent_path(), ec);
         path_ = lock_path.string();
-#if !defined(_WIN32)
+#if defined(__EMSCRIPTEN__)
+        (void)err_out;
+        return true;
+#elif !defined(_WIN32)
         fd_ = ::open(path_.c_str(), O_CREAT | O_RDWR, 0600);
         if (fd_ < 0) { err_out = "Cannot open lock file: " + path_; return false; }
         if (::flock(fd_, LOCK_EX) != 0) {
@@ -86,7 +92,9 @@ public:
 #endif
     }
     void unlock() {
-#if !defined(_WIN32)
+#if defined(__EMSCRIPTEN__)
+        return;
+#elif !defined(_WIN32)
         if (fd_ >= 0) {
             ::flock(fd_, LOCK_UN);
             ::close(fd_);

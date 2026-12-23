@@ -9,9 +9,11 @@
 #include <map>
 #include <sstream>
 #include <string>
-#include <thread>
 #include <vector>
+#if !defined(__EMSCRIPTEN__)
 #include <curl/curl.h>
+#include <thread>
+#endif
 
 namespace gdpm {
 
@@ -50,6 +52,7 @@ inline std::string rewrite_mirror_url(
     return url;
 }
 
+#if !defined(__EMSCRIPTEN__)
 struct StreamCtx {
     std::ofstream* ofs = nullptr;
     Sha256* hasher = nullptr;
@@ -196,6 +199,7 @@ inline void write_http_cache_files(
         std::filesystem::remove(meta_tmp, ec);
     }
 }
+#endif
 
 inline HttpResponse http_get(
     const std::string& initial_url,
@@ -253,6 +257,15 @@ inline HttpResponse http_get(
         return resp;
     }
 
+#if defined(__EMSCRIPTEN__)
+    (void)timeout_sec;
+    (void)ca_bundle;
+    (void)max_retries;
+    (void)cache_dir;
+    resp.status_code = 0;
+    resp.error = "Direct HTTP(S) transport is disabled in browser WASM sandbox; use file:// virtual registry paths";
+    return resp;
+#else
     int retries_allowed = std::max(0, max_retries);
     int base_delay = retry_base_delay_ms();
 
@@ -445,6 +458,7 @@ inline HttpResponse http_get(
 
     resp.error = "Too many redirects (>5)";
     return resp;
+#endif
 }
 
 }

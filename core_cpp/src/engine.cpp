@@ -13,10 +13,14 @@
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#if !defined(__EMSCRIPTEN__)
 #include <mutex>
+#endif
 #include <set>
+#if !defined(__EMSCRIPTEN__)
 #include <thread>
-#if !defined(_WIN32)
+#endif
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #include <csignal>
 #include <sys/wait.h>
 #endif
@@ -39,6 +43,10 @@ std::string iso8601_now() {
 }
 
 int64_t read_live_editor_pid(const fs::path& project_root) {
+#if defined(__EMSCRIPTEN__)
+    (void)project_root;
+    return 0;
+#else
     std::string raw_pid;
     if (!read_file_text(project_root / ".godot_pm" / "editor.pid", raw_pid)) {
         return 0;
@@ -65,6 +73,7 @@ int64_t read_live_editor_pid(const fs::path& project_root) {
     return 0;
 #else
     return pid_value;
+#endif
 #endif
 }
 
@@ -826,6 +835,16 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb cb
             std::vector<std::string> bad_list;
             if (!fast && !blobs.empty()) {
                 emit_progress("verify", 0, static_cast<uint64_t>(blobs.size()));
+#if defined(__EMSCRIPTEN__)
+                for (const auto& bp : blobs) {
+                    std::string expected = bp.parent_path().filename().string() + bp.filename().string();
+                    bool ok_read = false;
+                    std::string actual = sha256_file(bp.string(), &ok_read);
+                    if (!ok_read || actual != expected) {
+                        bad_list.push_back(expected);
+                    }
+                }
+#else
                 unsigned int n_threads = std::min<unsigned int>(std::max<unsigned int>(1, std::thread::hardware_concurrency()), 8);
                 n_threads = std::min<unsigned int>(n_threads, static_cast<unsigned int>(blobs.size()));
                 std::atomic<size_t> next_idx{0};
@@ -848,6 +867,7 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb cb
                     });
                 }
                 for (auto& w : workers) w.join();
+#endif
                 emit_progress("verify", static_cast<uint64_t>(blobs.size()), static_cast<uint64_t>(blobs.size()));
             }
             if (!bad_list.empty()) {
@@ -2719,7 +2739,7 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb cb
         d.as_object_mut()["approved"] = true;
 
         if (should_execute && !entry_script.empty() && !godot_bin.empty()) {
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
             int out_pipe[2] = {-1, -1};
             int err_pipe[2] = {-1, -1};
             if (::pipe(out_pipe) == 0 && ::pipe(err_pipe) == 0) {
@@ -2778,6 +2798,17 @@ CommandResult Engine::execute_internal(const JsonValue& req, gdpm_progress_cb cb
                 d.as_object_mut()["tool_stdout"] = tool_stdout;
                 d.as_object_mut()["tool_stderr"] = tool_stderr;
             }
+#elif defined(__EMSCRIPTEN__)
+            if (!temp_ephemeral_dir.empty()) {
+                std::string cleanup_err;
+                safe_remove_path(temp_ephemeral_dir, cleanup_err);
+            }
+            return CommandResult::fail(
+                cmd,
+                4,
+                "ERR_UNSUPPORTED_OPERATION",
+                "Spawning external Godot binary is unsupported inside browser WASM sandbox"
+            );
 #endif
         }
 

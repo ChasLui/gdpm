@@ -27,13 +27,17 @@ GDPM_WASM_EXPORT void gdpm_wasm_free(void* ptr) {
     std::free(ptr);
 }
 
-GDPM_WASM_EXPORT const char* gdpm_wasm_exec(const char* req_json) {
+GDPM_WASM_EXPORT const char* gdpm_wasm_exec_with_config(const char* config_json, const char* req_json) {
     static thread_local gdpm_result_t last_res{0, nullptr, 0};
     gdpm_result_free(&last_res);
-    gdpm_ctx_t* ctx = gdpm_ctx_create("{\"host_engine_flavor\":\"standard\"}");
+    gdpm_ctx_t* ctx = gdpm_ctx_create(config_json ? config_json : "{}");
     last_res = gdpm_exec_command(ctx, req_json, nullptr, nullptr);
     gdpm_ctx_destroy(ctx);
     return last_res.json_envelope ? last_res.json_envelope : "{}";
+}
+
+GDPM_WASM_EXPORT const char* gdpm_wasm_exec(const char* req_json) {
+    return gdpm_wasm_exec_with_config("{\"host_engine_flavor\":\"standard\"}", req_json);
 }
 
 }

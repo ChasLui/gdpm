@@ -45,6 +45,11 @@ def test_t79_build_and_verify_pages_site():
             "api/ssot.json",
             "errors/index.html",
             "schemas/index.html",
+            "playground/index.html",
+            "playground/playground.css",
+            "playground/playground.js",
+            "playground/opfs-vfs.js",
+            "playground/worker.js",
             "docs/index.html",
             "docs/architecture.html",
             "skills/gdpm/index.html",
@@ -205,9 +210,78 @@ def test_t82_pages_determinism_and_ssot_parity():
         assert invariants["mcp_resources"] == 5
         assert invariants["mcp_prompts"] == 4
         assert invariants["harnesses"] == 8
-        assert invariants["tests"] == 82, f"T82 expected 82 tests in api/ssot.json, got {invariants['tests']}"
+        assert invariants["tests"] == 83, f"T82 expected 83 tests in api/ssot.json, got {invariants['tests']}"
 
-    print("[PASS] T82: GitHub Pages build determinism & SSOT API parity (82 tests, 8 harnesses)")
+    print("[PASS] T82: GitHub Pages build determinism & SSOT API parity (83 tests, 8 harnesses)")
+
+
+def test_t83_wasm_playground_assets_and_verifier():
+    with tempfile.TemporaryDirectory(prefix="gdpm_t83_") as tmp:
+        out_dir = Path(tmp) / "site"
+        build_pages_site.build_site(REPO, out_dir, BASE_URL)
+        pg_html = (out_dir / "playground" / "index.html").read_text(encoding="utf-8")
+        pg_css = (out_dir / "playground" / "playground.css").read_text(encoding="utf-8")
+        pg_js = (out_dir / "playground" / "playground.js").read_text(encoding="utf-8")
+        pg_opfs = (out_dir / "playground" / "opfs-vfs.js").read_text(encoding="utf-8")
+        pg_worker = (out_dir / "playground" / "worker.js").read_text(encoding="utf-8")
+
+        for id_token in (
+            'id="pg-status"',
+            'id="pg-vfs-status"',
+            'id="pg-vfs-backend"',
+            'id="pg-scenario"',
+            'id="pg-host-flavor"',
+            'id="pg-file-tree"',
+            'id="pg-editor"',
+            'id="pg-cmd-input"',
+        ):
+            assert id_token in pg_html, f"T83 missing playground element {id_token}"
+        assert "border-left: 4px" not in pg_css, "T83 forbidden thick border-left in playground.css"
+        assert "createSyncAccessHandle" in pg_opfs, "T83 opfs-vfs.js missing createSyncAccessHandle"
+        assert "createOpfsVfs" in pg_worker, "T83 worker missing createOpfsVfs integration"
+        assert "gdpm_wasm_exec_with_config" in pg_worker, "T83 worker missing gdpm_wasm_exec_with_config call"
+        assert "file:///registry/index.json" in pg_js, "T83 playground missing virtual registry URL"
+        assert "innerHTML" not in pg_js, "T83 playground.js must not use innerHTML"
+        assert "innerHTML" not in pg_opfs, "T83 opfs-vfs.js must not use innerHTML"
+
+        missing_errors = build_pages_site.verify_built_site(out_dir, REPO, require_wasm=True)
+        assert any("missing WASM binary" in item for item in missing_errors), f"T83 missed require_wasm check: {missing_errors}"
+
+        fake_wasm_dir = Path(tmp) / "fake_wasm"
+        fake_wasm_dir.mkdir(parents=True)
+        (fake_wasm_dir / "gdpm.js").write_text("var createGdpmModule = function() {};\n", encoding="utf-8")
+        (fake_wasm_dir / "gdpm.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00" + b"\x00" * 40000)
+
+        with_wasm_dir = Path(tmp) / "site_with_wasm"
+        build_pages_site.build_site(REPO, with_wasm_dir, BASE_URL, wasm_dir=fake_wasm_dir)
+        assert not build_pages_site.verify_built_site(with_wasm_dir, REPO, require_wasm=True)
+
+        (with_wasm_dir / "playground" / "wasm" / "gdpm.wasm").write_bytes(b"NOT_WASM")
+        corrupt_errors = build_pages_site.verify_built_site(with_wasm_dir, REPO, require_wasm=True)
+        assert any("invalid WASM binary header" in item for item in corrupt_errors), f"T83 missed corrupt WASM check: {corrupt_errors}"
+
+    pages_wf = (REPO / ".github" / "workflows" / "pages.yml").read_text(encoding="utf-8")
+    for required_snippet in (
+        "emscripten-core/setup-emsdk@",
+        "scripts/build_wasm.py",
+        "tests/test_wasm_runtime.mjs",
+        "tests/test_opfs_vfs.mjs",
+        "--require-wasm",
+    ):
+        assert required_snippet in pages_wf, f"T83 pages.yml missing '{required_snippet}'"
+
+    built_wasm = REPO / "build" / "wasm" / "gdpm.wasm"
+    if built_wasm.is_file():
+        for script_name in ("test_wasm_runtime.mjs", "test_opfs_vfs.mjs"):
+            runtime_proc = subprocess.run(
+                ["node", str(REPO / "tests" / script_name), str(REPO / "build" / "wasm")],
+                cwd=REPO,
+                capture_output=True,
+                text=True,
+            )
+            assert runtime_proc.returncode == 0, f"T83 {script_name} failed:\n{runtime_proc.stderr}\n{runtime_proc.stdout}"
+
+    print("[PASS] T83: WASM playground assets, verifier guards, workflow wiring & runtime check")
 
 
 def main():
@@ -215,7 +289,8 @@ def main():
     test_t80_pages_verifier_negative_fixtures()
     test_t81_pages_workflow_and_settings_governance()
     test_t82_pages_determinism_and_ssot_parity()
-    print("ALL GITHUB PAGES TESTS PASSED (T79-T82).")
+    test_t83_wasm_playground_assets_and_verifier()
+    print("ALL GITHUB PAGES TESTS PASSED (T79-T83).")
 
 
 if __name__ == "__main__":
