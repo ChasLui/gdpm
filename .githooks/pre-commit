@@ -6,13 +6,29 @@ import subprocess
 import sys
 from pathlib import Path
 
-CONFLICT_MARKER_PATTERN = re.compile(r"^(<<<<<<< |=======|>>>>>>> )", re.MULTILINE)
-SECRET_PATTERN = re.compile(
-    r"(ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|"
-    r"sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----)"
+BINARY_EXTENSIONS = (
+    ".zip",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".ico",
+    ".wasm",
+    ".pck",
+    ".tar.gz",
 )
-PERSONAL_PATH_PATTERN = re.compile("/" + "Users/(?!dev/)[A-Za-z0-9._-]+")
-ALLOWED_TEST_TOKENS = re.compile(r"^(ghp_x+|ghp_dummy_token_for_test)$")
+FALLBACK_CONFLICT_MARKER_PATTERN = re.compile(r"^(<<<<<<< |=======$|>>>>>>> )", re.MULTILINE)
+FALLBACK_SECRET_PATTERN = re.compile(
+    r"(?:ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|"
+    r"glpat-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|"
+    r"AKIA[0-9A-Z]{16}|-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----)"
+)
+FALLBACK_PERSONAL_PATH_PATTERN = re.compile(
+    r"(?:/Users/(?!dev/)[A-Za-z0-9._-]+(?:/|$)"
+    r"|/home/(?!runner/|dev/|gdpm/)[A-Za-z0-9._-]+(?:/|$)"
+    r"|[A-Za-z]:\\Users\\(?!runneradmin\\|dev\\)[A-Za-z0-9._-]+(?:\\|$))"
+)
+FALLBACK_ALLOWED_DUMMY = re.compile(r"^(?:ghp_x+|ghp_dummy_token_for_test)$")
 
 
 def resolve_repo_root() -> Path:
@@ -20,38 +36,64 @@ def resolve_repo_root() -> Path:
     return Path(output)
 
 
-def list_staged_files(repo_root: Path) -> list[str]:
+def _load_audit_common(repo_root: Path):
+    scripts_dir = repo_root / "scripts"
+    if (scripts_dir / "_audit_common.py").is_file():
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import _audit_common  # noqa: E402
+
+        return _audit_common
+    return None
+
+
+def list_staged_entries(repo_root: Path) -> list[tuple[str, str]]:
     output = subprocess.check_output(
-        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACM", "-z"],
+        ["git", "diff", "--cached", "--raw", "--diff-filter=ACM", "-z"],
         cwd=repo_root,
     )
     if not output:
         return []
-    return [entry.decode("utf-8", errors="surrogateescape") for entry in output.split(b"\x00") if entry]
+    parts = [entry.decode("utf-8", errors="surrogateescape") for entry in output.split(b"\x00") if entry]
+    entries: list[tuple[str, str]] = []
+    idx = 0
+    while idx + 1 < len(parts):
+        meta = parts[idx]
+        rel_path = parts[idx + 1]
+        idx += 2
+        fields = meta.lstrip(":").split()
+        new_mode = fields[1] if len(fields) >= 2 else ""
+        entries.append((new_mode, rel_path))
+    return entries
 
 
 def read_staged_blob(repo_root: Path, relative_path: str) -> bytes:
     return subprocess.check_output(["git", "show", f":{relative_path}"], cwd=repo_root)
 
 
-def check_staged_content(relative_path: str, raw_bytes: bytes) -> list[str]:
+def check_staged_content(relative_path: str, raw_bytes: bytes, audit_common=None) -> list[str]:
     errors: list[str] = []
+    if relative_path.lower().endswith(BINARY_EXTENSIONS):
+        return errors
     if b"\x00" in raw_bytes[:4096]:
         errors.append(f"{relative_path}: unexpected binary NUL byte in staged file")
         return errors
 
     text_content = raw_bytes.decode("utf-8", errors="replace")
-
-    if CONFLICT_MARKER_PATTERN.search(text_content):
+    conflict_pat = audit_common.CONFLICT_MARKER_PATTERN if audit_common else FALLBACK_CONFLICT_MARKER_PATTERN
+    if conflict_pat.search(text_content):
         errors.append(f"{relative_path}: unresolved merge conflict marker detected")
 
-    for line_number, line_text in enumerate(text_content.splitlines(), 1):
-        secret_match = SECRET_PATTERN.search(line_text)
-        if secret_match and not ALLOWED_TEST_TOKENS.fullmatch(secret_match.group(1)):
-            errors.append(f"{relative_path}:{line_number}: potential secret token detected")
-        path_match = PERSONAL_PATH_PATTERN.search(line_text)
-        if path_match:
-            errors.append(f"{relative_path}:{line_number}: personal path leaked ({path_match.group(0)})")
+    if audit_common is not None:
+        for issue in audit_common.scan_text_privacy(text_content, relative_path, allow_dummy_tokens=True):
+            errors.append(issue.replace("potential credential token leaked", "potential secret token detected"))
+    else:
+        for line_number, line_text in enumerate(text_content.splitlines(), 1):
+            for secret_match in FALLBACK_SECRET_PATTERN.finditer(line_text):
+                if not FALLBACK_ALLOWED_DUMMY.fullmatch(secret_match.group(0)):
+                    errors.append(f"{relative_path}:{line_number}: potential secret token detected")
+            for path_match in FALLBACK_PERSONAL_PATH_PATTERN.finditer(line_text):
+                errors.append(f"{relative_path}:{line_number}: personal path leaked ({path_match.group(0)})")
 
     if relative_path.endswith(".json"):
         try:
@@ -64,12 +106,14 @@ def check_staged_content(relative_path: str, raw_bytes: bytes) -> list[str]:
 
 def main() -> int:
     repo_root = resolve_repo_root()
-    staged_files = list_staged_files(repo_root)
+    audit_common = _load_audit_common(repo_root)
     violations: list[str] = []
 
-    for relative_path in staged_files:
+    for mode, relative_path in list_staged_entries(repo_root):
+        if mode == "160000":
+            continue
         raw_bytes = read_staged_blob(repo_root, relative_path)
-        violations.extend(check_staged_content(relative_path, raw_bytes))
+        violations.extend(check_staged_content(relative_path, raw_bytes, audit_common=audit_common))
 
     if violations:
         for violation in violations:

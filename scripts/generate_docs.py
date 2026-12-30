@@ -19,7 +19,7 @@ def parse_error_catalog(repo_root: Path) -> list[dict[str, object]]:
     if not catalog_match:
         raise RuntimeError("Could not locate canonical_error_catalog() kCatalog in agent_support.hpp")
     entry_pattern = re.compile(
-        r'\{"(ERR_[A-Z0-9_]+)",\s*(\d+),\s*"([^"]+)",\s*"([^"]+)",\s*"([^"]*)",\s*(true|false)\}'
+        r'\{"(ERR_[A-Z0-9_]+)",\s*(\d+),\s*"((?:\\.|[^"\\])+)",\s*"((?:\\.|[^"\\])+)",\s*"((?:\\.|[^"\\])*)",\s*(true|false)\}'
     )
     entries: list[dict[str, object]] = []
     for match in entry_pattern.finditer(catalog_match.group(1)):
@@ -27,9 +27,9 @@ def parse_error_catalog(repo_root: Path) -> list[dict[str, object]]:
             {
                 "code": match.group(1),
                 "exit_code": int(match.group(2)),
-                "action": match.group(3),
-                "description": match.group(4),
-                "command": match.group(5),
+                "action": match.group(3).replace('\\"', '"'),
+                "description": match.group(4).replace('\\"', '"'),
+                "command": match.group(5).replace('\\"', '"'),
                 "safe_auto": match.group(6) == "true",
             }
         )
@@ -69,17 +69,19 @@ def parse_cli_commands(repo_root: Path) -> list[dict[str, str]]:
     main_text = (repo_root / "core_cpp" / "targets" / "cli_native" / "main.cpp").read_text(encoding="utf-8")
     help_match = re.search(r"Commands:\\n\"(.*?)Agent & Automation Options:", main_text, re.DOTALL)
     if not help_match:
-        return []
+        raise RuntimeError("Could not locate Commands section in core_cpp/targets/cli_native/main.cpp")
     commands: list[dict[str, str]] = []
     line_pattern = re.compile(r'<<\s*"\s{2}([^"]+)\\n"')
     for match in line_pattern.finditer(help_match.group(1)):
-        raw_entry = match.group(1).strip()
+        raw_entry = match.group(1).replace("\\n", " ").strip()
         parts = re.split(r"\s{2,}", raw_entry, maxsplit=1)
         if len(parts) == 2:
             usage = parts[0].strip()
             summary = parts[1].strip()
             primary = usage.split()[0].rstrip(",")
             commands.append({"primary": primary, "usage": usage, "summary": summary})
+    if not commands:
+        raise RuntimeError("Parsed 0 CLI commands from core_cpp/targets/cli_native/main.cpp")
     return commands
 
 
@@ -123,6 +125,8 @@ def extract_test_suites(repo_root: Path) -> list[dict[str, object]]:
     tests_dir = repo_root / "tests"
     suites: list[dict[str, object]] = []
     for test_path in sorted(tests_dir.glob("*.py")):
+        if test_path.name.startswith("_"):
+            continue
         text = test_path.read_text(encoding="utf-8")
         case_ids = sorted(
             {int(num) for num in re.findall(r"\[PASS\]\s+T(\d+)", text)},
@@ -197,7 +201,8 @@ def build_adr_index_block(repo_root: Path) -> str:
                     title = line[2:].strip()
                 elif line.startswith("- **Status**:"):
                     status = line.split(":", 1)[1].strip()
-            rows.append(f"| [{adr_path.name}](./adr/{adr_path.name}) | {title} | {status.replace('|', '\\|')} |")
+            escaped_status = status.replace("|", "\\|")
+            rows.append(f"| [{adr_path.name}](./adr/{adr_path.name}) | {title} | {escaped_status} |")
     return "\n".join(rows)
 
 
@@ -313,6 +318,21 @@ def render_reference_matrix(repo_root: Path) -> str:
     for suite in test_suites:
         lines.append(f"| `{suite['filename']}` | `{suite['count']}` | `{suite['range']}` |")
 
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import doctor_agents  # noqa: E402
+
+    harness_meta = {
+        "agy": ("Antigravity (`agy`)", "`--read-only`", "`scripts/agent_guard_hook.py --harness agy`"),
+        "claude": ("Claude Code (`claude`)", "`--read-only`", "`permissions` + `scripts/agent_guard_hook.py --harness claude`"),
+        "codex": ("OpenAI Codex (`codex`)", "`--read-only`", "`sandbox_mode = \"workspace-write\"`, `network_access = false`, `PreToolUse` hook"),
+        "gemini": ("Gemini CLI (`gemini`)", "`--read-only`", "`trust: false` MCP + `BeforeTool` hook + scoped subagents"),
+        "omp": ("Oh My Pi (`omp`)", "`--read-only`", "`task.isolation.enabled: true` + `bash.patterns` deny + `tool_call` extension"),
+        "pi": ("Pi (`pi`)", "`--read-only`", "`codemode` + `tool_call` guard extension + project-trust safe settings"),
+        "dsh": ("DeepSeek Harness (`dsh`)", "`--read-only`", "Cordis patch overlays + `read-only` permission preset (audit overlay)"),
+        "devcontainer": ("Dev Container", "-", "Non-root `vscode` + `GDPM_NON_INTERACTIVE=1`"),
+    }
     lines.extend(
         [
             "",
@@ -320,16 +340,17 @@ def render_reference_matrix(repo_root: Path) -> str:
             "",
             "| Harness | Config Paths | MCP Default | Safety / Sandbox Layer |",
             "| --- | --- | :---: | --- |",
-            "| Antigravity (`agy`) | `.agents/skills.json`, `.agents/plugins.json`, `.agents/hooks.json`, `.agents/rules/`, `.agents/plugins/gdpm-dev/` | `--read-only` | `scripts/agent_guard_hook.py --harness agy` |",
-            "| Claude Code (`claude`) | `CLAUDE.md`, `.mcp.json`, `.claude/settings.json`, `.claude/rules/`, `.claude/agents/`, `.claude/commands/` | `--read-only` | `permissions` + `scripts/agent_guard_hook.py --harness claude` |",
-            "| OpenAI Codex (`codex`) | `.codex/config.toml`, `.codex/hooks.json`, `.codex/agents/*.toml` | `--read-only` | `sandbox_mode = \"workspace-write\"`, `network_access = false`, `PreToolUse` hook |",
-            "| Gemini CLI (`gemini`) | `GEMINI.md`, `.gemini/settings.json`, `.gemini/agents/*.md`, `.gemini/commands/*.toml` | `--read-only` | `trust: false` MCP + `BeforeTool` hook + scoped subagents |",
-            "| Oh My Pi (`omp`) | `.omp/config.yml`, `.omp/mcp.json`, `.omp/rules/`, `.omp/agents/`, `.omp/extensions/gdpm-guard.ts` | `--read-only` | `task.isolation.enabled: true` + `bash.patterns` deny + `tool_call` extension |",
-            "| Pi (`pi`) | `.pi/settings.json`, `.pi/mcp.json`, `.pi/APPEND_SYSTEM.md`, `.pi/prompts/*.md`, `.pi/extensions/gdpm-guard.ts` | `--read-only` | `codemode` + `tool_call` guard extension + project-trust safe settings |",
-            "| DeepSeek Harness (`dsh`) | `.dsh/gdpm.cordis.yml`, `.dsh/gdpm-audit.cordis.yml` | `--read-only` | Cordis patch overlays + `read-only` permission preset (audit overlay) |",
-            "| Dev Container | `.devcontainer/devcontainer.json` | - | Non-root `vscode` + `GDPM_NON_INTERACTIVE=1` |",
         ]
     )
+    for key, spec_files in doctor_agents.HARNESS_SPECS.items():
+        label, mcp_mode, safety = harness_meta.get(key, (key, "-", "-"))
+        roots = []
+        for rel in spec_files:
+            top = rel.split("/", 1)[0]
+            display = f"`{top}/`" if "/" in rel else f"`{rel}`"
+            if display not in roots:
+                roots.append(display)
+        lines.append(f"| {label} | {', '.join(roots)} | {mcp_mode} | {safety} |")
 
     return "\n".join(lines) + "\n"
 

@@ -31,6 +31,7 @@ coverage.xml
 *.lcov
 __pycache__/
 *.pyc
+.ruff_cache/
 node_modules/
 bindings/csharp/bin/
 bindings/csharp/obj/

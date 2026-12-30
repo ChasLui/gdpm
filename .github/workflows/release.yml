@@ -11,11 +11,6 @@ on:
         required: false
         default: v0.0.0-dryrun
         type: string
-      dry_run:
-        description: Build and package artifacts without publishing
-        required: false
-        default: true
-        type: boolean
 
 permissions:
   contents: read

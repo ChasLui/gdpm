@@ -84,12 +84,16 @@ HARNESS_SPECS = {
 
 
 def check_git_hooks_configured(repo_root: Path) -> bool:
-    proc = subprocess.run(
-        ["git", "config", "--local", "--get", "core.hooksPath"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "config", "--local", "--get", "core.hooksPath"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
     return proc.returncode == 0 and proc.stdout.strip() == ".githooks"
 
 

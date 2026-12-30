@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import os
 import re
+import shlex
 import stat
 import sys
 import tomllib
 from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import _audit_common  # noqa: E402
 
 EXECUTABLE_SCRIPTS = (
     "scripts/gdpm_mcp_launcher.py",
@@ -93,21 +100,7 @@ FORBIDDEN_PI_PROJECT_KEYS = (
 ALLOWED_CODEX_SANDBOX_MODES = {"read-only", "workspace-write"}
 ALLOWED_CODEX_APPROVAL_POLICIES = {"on-request", "never"}
 ALLOWED_PI_EXPOSURES = {"codemode", "deferred", "direct", "hidden"}
-PERSONAL_PATH_PATTERN = re.compile("/" + "Users/(?!dev/)[A-Za-z0-9._-]+")
-SECRET_PATTERN = re.compile(
-    "("
-    + "|".join(
-        [
-            "ghp" + r"_[A-Za-z0-9]{16,}",
-            "gho" + r"_[A-Za-z0-9]{16,}",
-            "github" + r"_pat_[A-Za-z0-9_]{16,}",
-            "sk" + r"-[A-Za-z0-9]{20,}",
-            "AK" + r"IA[0-9A-Z]{16}",
-        ]
-    )
-    + ")"
-)
-ALLOWED_DUMMY_TOKENS = re.compile(r"^(?:ghp_x+|ghp_dummy_token_for_test)$")
+HARNESS_SCAN_DIRS = (".agents", ".claude", ".codex", ".gemini", ".omp", ".pi", ".dsh", ".devcontainer")
 
 
 def parse_frontmatter(text: str) -> dict[str, object] | None:
@@ -378,7 +371,10 @@ def audit_omp_config(omp_cfg_path: Path, repo_root: Path) -> list[str]:
 
 
 def extract_script_ref(command_string: str) -> str | None:
-    parts = command_string.split()
+    try:
+        parts = shlex.split(command_string)
+    except ValueError:
+        parts = command_string.split()
     for part in parts:
         if part.endswith(".py"):
             return part
@@ -386,15 +382,10 @@ def extract_script_ref(command_string: str) -> str | None:
 
 
 def scan_privacy(rel_path: str, text: str) -> list[str]:
-    violations: list[str] = []
-    for line_no, line in enumerate(text.splitlines(), 1):
-        path_match = PERSONAL_PATH_PATTERN.search(line)
-        if path_match:
-            violations.append(f"{rel_path}:{line_no}: personal path leaked ({path_match.group(0)})")
-        secret_match = SECRET_PATTERN.search(line)
-        if secret_match and not ALLOWED_DUMMY_TOKENS.fullmatch(secret_match.group(1)):
-            violations.append(f"{rel_path}:{line_no}: potential credential token detected")
-    return violations
+    return [
+        issue.replace("potential credential token leaked", "potential credential token detected")
+        for issue in _audit_common.scan_text_privacy(text, rel_path, allow_dummy_tokens=True)
+    ]
 
 
 def load_json_checked(file_path: Path, repo_root: Path, violations: list[str]) -> dict[str, object] | None:
@@ -460,13 +451,22 @@ def audit_repository(repo_root: Path) -> list[str]:
         script_path = repo_root / script_rel
         if not script_path.is_file():
             violations.append(f"missing shared agent script: {script_rel}")
-        elif not (script_path.stat().st_mode & stat.S_IXUSR):
+        elif os.name != "nt" and not (script_path.stat().st_mode & stat.S_IXUSR):
             violations.append(f"shared agent script is not executable: {script_rel}")
 
+    scanned_paths: set[Path] = set()
     for rel_path in REQUIRED_FILES:
         full_path = repo_root / rel_path
         if full_path.is_file():
+            scanned_paths.add(full_path.resolve())
             violations.extend(scan_privacy(rel_path, full_path.read_text(encoding="utf-8")))
+    for scan_dir in HARNESS_SCAN_DIRS:
+        root = repo_root / scan_dir
+        if root.is_dir():
+            for candidate in sorted(root.rglob("*")):
+                if candidate.is_file() and candidate.resolve() not in scanned_paths:
+                    rel_cand = candidate.relative_to(repo_root).as_posix()
+                    violations.extend(scan_privacy(rel_cand, candidate.read_text(encoding="utf-8", errors="replace")))
 
     skills_cfg_path = repo_root / ".agents/skills.json"
     if skills_cfg_path.is_file():

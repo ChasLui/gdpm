@@ -8,16 +8,28 @@ from pathlib import Path
 from typing import Any
 
 
-def run_gh_api(endpoint: str, method: str = "GET", payload: Any = None, accept: str | None = None) -> tuple[int, str, str]:
-    command = ["gh", "api", "-X", method, endpoint]
+def run_gh_api(
+    endpoint: str,
+    method: str = "GET",
+    payload: Any = None,
+    accept: str | None = None,
+    paginate: bool = False,
+) -> tuple[int, str, str]:
+    command = ["gh", "api", "-X", method]
+    if paginate:
+        command += ["--paginate", "--slurp"]
+    command.append(endpoint)
     if accept:
         command += ["-H", f"Accept: {accept}"]
     input_data: str | None = None
     if payload is not None:
         command += ["--input", "-"]
         input_data = json.dumps(payload)
-    result = subprocess.run(command, input=input_data, text=True, capture_output=True)
-    return result.returncode, result.stdout, result.stderr
+    try:
+        result = subprocess.run(command, input=input_data, text=True, capture_output=True, timeout=30)
+        return result.returncode, result.stdout, result.stderr
+    except (FileNotFoundError, subprocess.TimeoutExpired) as error:
+        return 1, "", str(error)
 
 
 def load_spec(config_path: Path) -> dict[str, Any]:
@@ -30,7 +42,7 @@ def print_dry_run_plan(spec: dict[str, Any], include_ruleset: bool, include_page
     print(f"[dry-run] Settings keys: {sorted(spec.get('settings', {}).keys())}")
     print(f"[dry-run] Topics ({len(spec.get('topics', []))}): {', '.join(spec.get('topics', []))}")
     print(f"[dry-run] Security toggles: {json.dumps(spec.get('security', {}))}")
-    print(f"[dry-run] Labels ({len(spec.get('labels', []))}): {', '.join(l['name'] for l in spec.get('labels', []))}")
+    print(f"[dry-run] Labels ({len(spec.get('labels', []))}): {', '.join(label['name'] for label in spec.get('labels', []))}")
     if spec.get("pages"):
         mode_tag = "" if include_pages else " (skipped unless --apply-pages)"
         print(f"[dry-run] Pages{mode_tag}: build_type={spec['pages'].get('build_type')}")
@@ -81,10 +93,11 @@ def apply_security_settings(repo: str, security: dict[str, bool]) -> None:
 
 
 def apply_labels(repo: str, labels: list[dict[str, str]]) -> None:
-    code, out, err = run_gh_api(f"repos/{repo}/labels?per_page=100", method="GET")
+    code, out, err = run_gh_api(f"repos/{repo}/labels?per_page=100", method="GET", paginate=True)
     if code != 0:
         raise RuntimeError(f"Failed to list existing labels: {err.strip()}")
-    existing_names = {entry["name"] for entry in json.loads(out)}
+    pages = json.loads(out)
+    existing_names = {entry["name"] for page in pages for entry in page}
     created_count = 0
     updated_count = 0
 

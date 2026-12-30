@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import os
 import re
 import stat
 import sys
@@ -39,8 +40,14 @@ UNTRUSTED_INTERPOLATION_TERMS = (
     "github.event.issue.body",
     "github.event.pull_request.title",
     "github.event.pull_request.body",
+    "github.event.pull_request.head.ref",
+    "github.event.pull_request.head.label",
     "github.event.comment.body",
     "github.event.review.body",
+    "github.event.discussion.title",
+    "github.event.discussion.body",
+    "github.event.commits",
+    "github.event.head_commit.message",
     "github.head_ref",
 )
 
@@ -108,10 +115,16 @@ def audit_workflow_file(workflow_path: Path, repo_root: Path) -> list[str]:
         uses_match = re.match(r"^\s*(?:-\s*)?uses:\s*(.+?)\s*$", raw_line)
         if uses_match:
             action_ref = uses_match.group(1).strip()
-            if action_ref.startswith(("./", "docker://")):
-                continue
             if action_ref.startswith(('"', "'")):
                 action_ref = action_ref.strip("\"'")
+            if action_ref.startswith("./"):
+                continue
+            if action_ref.startswith("docker://"):
+                if "@sha256:" not in action_ref:
+                    violations.append(
+                        f"{relative_name}:{line_number}: docker action not pinned to @sha256 digest: {action_ref}"
+                    )
+                continue
             if not PINNED_ACTION_PATTERN.match(action_ref):
                 violations.append(
                     f"{relative_name}:{line_number}: action not pinned to 40-char SHA with version comment: {action_ref}"
@@ -198,7 +211,7 @@ def audit_repository(repo_root: Path) -> list[str]:
         hook_path = repo_root / hook_rel
         if not hook_path.is_file():
             violations.append(f"missing required git hook: {hook_rel}")
-        elif not (hook_path.stat().st_mode & stat.S_IXUSR):
+        elif os.name != "nt" and not (hook_path.stat().st_mode & stat.S_IXUSR):
             violations.append(f"git hook is not executable: {hook_rel}")
 
     workflows_dir = repo_root / ".github" / "workflows"

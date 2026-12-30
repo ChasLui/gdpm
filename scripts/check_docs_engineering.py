@@ -7,11 +7,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+import _audit_common  # noqa: E402
 import generate_docs  # noqa: E402
 
 H1_OPTIONAL_FILES = {
@@ -37,10 +39,11 @@ STALE_PHRASES = (
     "编码启动后",
     "设计文档阶段",
     "暂未进入代码实现",
+    "暂未落盘",
+    "尚未落盘",
+    "编码启动就绪状态",
     "非实际源码",
 )
-CONFLICT_MARKER_PATTERN = re.compile(r"^(<<<<<<< |=======|>>>>>>> )", re.MULTILINE)
-FENCE_OPEN_PATTERN = re.compile(r"^(\s*)(?:>\s*)*(`{3,}|~{3,})(.*)$")
 SCHEMA_TAG_PATTERN = re.compile(r"<!--\s*gdpm:schema=([a-z0-9-]+)\s*-->")
 RAW_HTML_TAG_PATTERN = re.compile(r"</?[A-Za-z][^>]*>")
 BARE_URL_PATTERN = re.compile(r"(?<![(\[<\"'`])https?://[^\s)>\]\"']+")
@@ -48,7 +51,6 @@ INLINE_LINK_PATTERN = re.compile(r"(?<!!)\[([^\]]*)\]\(([^)]+)\)")
 IMAGE_LINK_PATTERN = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 HEADING_PATTERN = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")
 BULLET_ASTERISK_PATTERN = re.compile(r"^(?:>\s*)*\s*\*\s+")
-LIST_ITEM_PATTERN = re.compile(r"^(?:>\s*)*\s*(?:[-*+]|\d+\.)\s+")
 EXPECTED_SCHEMA_TARGETS = (
     "godot",
     "lock",
@@ -156,6 +158,7 @@ def validate_json_block_with_gdpm(
             [str(gdpm_bin), "validate", "--schema", schema_target, str(temp_path), "--json"],
             capture_output=True,
             text=True,
+            timeout=30,
         )
         if proc.returncode != 0:
             detail = proc.stdout.strip() or proc.stderr.strip()
@@ -212,7 +215,7 @@ def audit_markdown_file(
     violations: list[str] = []
     repo_root = repo_root.resolve()
     file_path = file_path.resolve()
-    rel_path = str(file_path.relative_to(repo_root))
+    rel_path = file_path.relative_to(repo_root).as_posix()
     raw_bytes = file_path.read_bytes()
     if b"\r\n" in raw_bytes:
         violations.append(f"{rel_path}: CRLF line endings detected (use LF)")
@@ -223,7 +226,7 @@ def audit_markdown_file(
 
     if text and not text.endswith("\n"):
         violations.append(f"{rel_path}: missing trailing newline")
-    if CONFLICT_MARKER_PATTERN.search(text):
+    if _audit_common.CONFLICT_MARKER_PATTERN.search(text):
         violations.append(f"{rel_path}: unresolved merge conflict marker detected")
 
     lines = text.splitlines()
@@ -239,11 +242,9 @@ def audit_markdown_file(
     heading_stack: list[tuple[int, str]] = []
     siblings_seen: dict[tuple[tuple[int, str], ...], set[str]] = {}
     table_cols: int | None = None
-    prev_was_blockquote = False
-    prev_line_blank = True
 
     for index, raw_line in enumerate(lines, 1):
-        is_bq, body = strip_blockquote_prefix(raw_line)
+        _is_bq, body = strip_blockquote_prefix(raw_line)
         fence_match = re.match(r"^\s*(`{3,}|~{3,})(.*)$", body)
         if fence_match:
             marker = fence_match.group(1)
@@ -291,7 +292,6 @@ def audit_markdown_file(
                                     )
                 else:
                     pending_schema_tag = None
-            prev_line_blank = False
             continue
 
         if in_fence:
@@ -308,16 +308,8 @@ def audit_markdown_file(
                     violations.append(f"{rel_path}:{index}: stale pre-implementation text '{phrase}'")
 
         if not body.strip():
-            if is_bq and prev_was_blockquote:
-                pass
-            prev_line_blank = True
-            prev_was_blockquote = is_bq
             table_cols = None
             continue
-
-        if not is_bq and prev_was_blockquote and prev_line_blank:
-            pass
-        prev_was_blockquote = is_bq
 
         heading_match = HEADING_PATTERN.match(body)
         if heading_match:
@@ -340,7 +332,6 @@ def audit_markdown_file(
             seen.add(norm_title)
             heading_stack.append((level, norm_title))
             table_cols = None
-            prev_line_blank = False
             continue
 
         stripped_body = body.strip()
@@ -373,7 +364,7 @@ def audit_markdown_file(
                 if not path_part:
                     target_path = file_path.resolve()
                 else:
-                    target_path = (file_path.parent / path_part).resolve()
+                    target_path = (file_path.parent / urllib.parse.unquote(path_part)).resolve()
                     if not target_path.exists():
                         violations.append(f"{rel_path}:{index}: broken link target '{raw_target}'")
                         continue
@@ -382,13 +373,15 @@ def audit_markdown_file(
                         slug_cache[target_path] = extract_heading_slugs(
                             target_path.read_text(encoding="utf-8")
                         )
-                    if fragment not in slug_cache[target_path]:
-                        target_rel = str(target_path.relative_to(repo_root))
+                    decoded_frag = urllib.parse.unquote(fragment)
+                    if decoded_frag not in slug_cache[target_path]:
+                        try:
+                            target_rel = target_path.relative_to(repo_root).as_posix()
+                        except ValueError:
+                            target_rel = str(target_path)
                         violations.append(
-                            f"{rel_path}:{index}: broken anchor '#{fragment}' in {target_rel}"
+                            f"{rel_path}:{index}: broken anchor '#{decoded_frag}' in {target_rel}"
                         )
-
-        prev_line_blank = False
 
     if in_fence:
         violations.append(f"{rel_path}:{fence_start}: unclosed fenced code block")
@@ -405,9 +398,19 @@ def collect_local_links(file_path: Path, repo_root: Path) -> set[Path]:
         return links
     text = file_path.read_text(encoding="utf-8")
     in_fence = False
+    fence_char = ""
+    fence_len = 0
     for line in text.splitlines():
-        if re.match(r"^\s*(`{3,}|~{3,})", line):
-            in_fence = not in_fence
+        fence_match = re.match(r"^\s*(`{3,}|~{3,})(.*)$", line)
+        if fence_match:
+            marker = fence_match.group(1)
+            info = fence_match.group(2).strip()
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and not info:
+                in_fence = False
             continue
         if in_fence:
             continue
@@ -419,7 +422,7 @@ def collect_local_links(file_path: Path, repo_root: Path) -> set[Path]:
             path_part = raw_target.partition("#")[0]
             if not path_part:
                 continue
-            resolved = (file_path.parent / path_part).resolve()
+            resolved = (file_path.parent / urllib.parse.unquote(path_part)).resolve()
             if resolved.exists():
                 links.add(resolved)
     return links
@@ -549,7 +552,7 @@ def run_mermaid_cli_check(repo_root: Path, md_files: list[Path]) -> list[str]:
             targets.append(str(path.relative_to(repo_root)))
     if not targets:
         return []
-    proc = subprocess.run([mermaid_bin, *targets], cwd=repo_root, capture_output=True, text=True)
+    proc = subprocess.run([mermaid_bin, *targets], cwd=repo_root, capture_output=True, text=True, timeout=30)
     if proc.returncode != 0:
         output = (proc.stdout + "\n" + proc.stderr).strip()
         return [f"mermaid-lint failed:\n{output}"]
@@ -568,7 +571,7 @@ def audit_repository(
     schema_targets_seen: set[str] = set()
 
     for md_path in md_files:
-        rel_path = str(md_path.relative_to(repo_root))
+        rel_path = md_path.relative_to(repo_root).as_posix()
         check_stale = rel_path == "README.md" or rel_path.startswith("docs/")
         violations.extend(
             audit_markdown_file(

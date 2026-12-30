@@ -1,4 +1,3 @@
-# Multi-stage minimal OCI image (non-root UID 10001, includes libcurl4 + zlib1g runtime deps)
 FROM debian:bookworm-slim AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake ninja-build g++ libcurl4-openssl-dev zlib1g-dev ca-certificates && rm -rf /var/lib/apt/lists/*
@@ -13,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /src/build/gdpm /usr/local/bin/gdpm
 COPY --from=builder /src/build/gdx /usr/local/bin/gdx
 COPY --from=builder /src/build/libgdpm_core.so /usr/local/lib/libgdpm_core.so
+COPY --from=builder /src/core_cpp/include/gdpm_c_api.h /usr/local/include/gdpm_c_api.h
 RUN ldconfig
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/gdpm"]
