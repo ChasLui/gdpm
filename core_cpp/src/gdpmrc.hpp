@@ -1,6 +1,7 @@
 #pragma once
-#include "cas_linker.hpp"
+#include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -12,8 +13,7 @@ struct GdpmRcConfig {
     std::string github_token;
     std::map<std::string, std::string> registry_tokens;
     std::map<std::string, std::string> registry_ca_bundles;
-    std::map<std::string, std::string> mirrors; // prefix (must end with '/') -> target prefix
-    int max_concurrency = 4;
+    std::map<std::string, std::string> mirrors;
     long request_timeout_sec = 30;
     int max_retries = 3;
 
@@ -30,7 +30,7 @@ struct GdpmRcConfig {
         return s;
     }
 
-    void load_file(const fs::path& path) {
+    void load_file(const std::filesystem::path& path) {
         std::ifstream f(path);
         if (!f) return;
         std::string line, section, reg_alias;
@@ -63,28 +63,25 @@ struct GdpmRcConfig {
                 }
             } else if (section == "network") {
                 try {
-                    if (k == "max_concurrency") max_concurrency = std::stoi(v);
-                    else if (k == "request_timeout_sec") request_timeout_sec = std::stol(v);
-                    else if (k == "max_retries") max_retries = std::stoi(v);
+                    if (k == "request_timeout_sec") request_timeout_sec = std::clamp(std::stol(v), 1L, 600L);
+                    else if (k == "max_retries") max_retries = std::clamp(std::stoi(v), 0, 10);
                 } catch (...) {}
             }
         }
     }
 
-    static GdpmRcConfig load(const fs::path& project_root) {
+    static GdpmRcConfig load(const std::filesystem::path& project_root) {
         GdpmRcConfig cfg;
         if (const char* home = std::getenv("HOME"); home && *home) {
-            cfg.load_file(fs::path(home) / ".gdpmrc");
+            cfg.load_file(std::filesystem::path(home) / ".gdpmrc");
         } else if (const char* user_profile = std::getenv("USERPROFILE"); user_profile && *user_profile) {
-            cfg.load_file(fs::path(user_profile) / ".gdpmrc");
+            cfg.load_file(std::filesystem::path(user_profile) / ".gdpmrc");
         }
-        // Higher precedence: project local .gdpmrc
         cfg.load_file(project_root / ".gdpmrc");
-        // Highest precedence: environment variables
         if (const char* gt = std::getenv("GITHUB_TOKEN"); gt && *gt) cfg.github_token = gt;
         else if (const char* ght = std::getenv("GH_TOKEN"); ght && *ght) cfg.github_token = ght;
         return cfg;
     }
 };
 
-} // namespace gdpm
+}

@@ -56,6 +56,15 @@ inline const std::array<ErrorCatalogEntry, 23>& canonical_error_catalog() {
     return kCatalog;
 }
 
+inline int32_t default_exit_code_for_code(const std::string& error_code) {
+    for (const auto& entry : canonical_error_catalog()) {
+        if (error_code == entry.code) {
+            return entry.exit_code;
+        }
+    }
+    return 1;
+}
+
 inline JsonValue default_remediation_for_code(const std::string& error_code) {
     JsonValue remediation_list = JsonValue::array();
     for (const auto& entry : canonical_error_catalog()) {
@@ -141,23 +150,10 @@ inline bool is_sensitive_query_key(const std::string& raw_key) {
     return false;
 }
 
-inline bool is_auth_scheme(const std::string& text, size_t offset, size_t& out_len) {
-    static constexpr std::array<const char*, 4> kSchemes = {{"bearer", "basic", "token", "digest"}};
-    for (const char* scheme : kSchemes) {
-        std::string_view scheme_view(scheme);
-        if (match_ci_prefix(text, offset, scheme_view)) {
-            size_t end_pos = offset + scheme_view.size();
-            if (end_pos < text.size() && (text[end_pos] == ' ' || text[end_pos] == '\t')) {
-                out_len = scheme_view.size();
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 inline std::string redact_header_values(const std::string& input) {
-    static constexpr std::array<const char*, 3> kHeaders = {{"authorization:", "set-cookie:", "cookie:"}};
+    static constexpr std::array<const char*, 6> kHeaders = {{
+        "proxy-authorization:", "authorization:", "set-cookie:", "cookie:", "x-api-key:", "private-token:"
+    }};
     std::string output;
     output.reserve(input.size());
     size_t pos = 0;
@@ -181,14 +177,42 @@ inline std::string redact_header_values(const std::string& input) {
                             ++pos;
                         }
                     };
-                    if (header_view == "authorization:") {
-                        size_t scheme_len = 0;
-                        if (is_auth_scheme(input, pos, scheme_len)) {
-                            pos += scheme_len;
-                            while (pos < input.size() && (input[pos] == ' ' || input[pos] == '\t')) {
-                                ++pos;
+                    if (header_view == "authorization:" || header_view == "proxy-authorization:") {
+                        size_t first_start = pos;
+                        skip_value_token();
+                        size_t first_end = pos;
+                        size_t ws_end = pos;
+                        while (ws_end < input.size() && (input[ws_end] == ' ' || input[ws_end] == '\t')) {
+                            ++ws_end;
+                        }
+                        if (ws_end > pos && ws_end < input.size() &&
+                            input[ws_end] != '\r' && input[ws_end] != '\n' &&
+                            input[ws_end] != '"' && input[ws_end] != '\'' && input[ws_end] != ',') {
+                            size_t next_end = ws_end;
+                            while (next_end < input.size() &&
+                                   input[next_end] != ' ' && input[next_end] != '\t' &&
+                                   input[next_end] != '\r' && input[next_end] != '\n' &&
+                                   input[next_end] != ';' && input[next_end] != '"' && input[next_end] != '\'') {
+                                ++next_end;
+                            }
+                            bool first_looks_like_scheme = (first_end > first_start) && (input[first_end - 1] != ':');
+                            bool next_is_header = (next_end > ws_end && input[next_end - 1] == ':');
+                            bool next_is_url = (input.compare(ws_end, 8, "https://") == 0 || input.compare(ws_end, 7, "http://") == 0);
+                            bool next_is_known_token = (
+                                input.compare(ws_end, 4, "ghp_") == 0 ||
+                                input.compare(ws_end, 4, "gho_") == 0 ||
+                                input.compare(ws_end, 4, "ghu_") == 0 ||
+                                input.compare(ws_end, 4, "ghs_") == 0 ||
+                                input.compare(ws_end, 4, "ghr_") == 0 ||
+                                input.compare(ws_end, 11, "github_pat_") == 0 ||
+                                input.compare(ws_end, 6, "glpat-") == 0 ||
+                                input.compare(ws_end, 3, "sk-") == 0
+                            );
+                            if (first_looks_like_scheme && !next_is_header && !next_is_url && !next_is_known_token) {
+                                pos = next_end;
                             }
                         }
+                    } else if (header_view == "x-api-key:" || header_view == "private-token:") {
                         skip_value_token();
                     } else {
                         skip_value_token();
@@ -244,8 +268,8 @@ inline std::string redact_url_userinfo(const std::string& input) {
             }
             ++authority_end;
         }
-        size_t at_pos = input.find('@', authority_start);
-        if (at_pos != std::string::npos && at_pos < authority_end) {
+        size_t at_pos = input.rfind('@', authority_end - 1);
+        if (at_pos != std::string::npos && at_pos >= authority_start && at_pos < authority_end) {
             output += "[REDACTED]@";
             output.append(input, at_pos + 1, authority_end - (at_pos + 1));
         } else {
@@ -334,14 +358,125 @@ inline std::string redact_known_tokens(const std::string& input) {
     return output;
 }
 
+inline std::string redact_pem_blocks(const std::string& input) {
+    static constexpr std::string_view kBegin = "-----BEGIN ";
+    static constexpr std::string_view kEndSuffix = "PRIVATE KEY-----";
+    std::string output;
+    output.reserve(input.size());
+    size_t pos = 0;
+    while (pos < input.size()) {
+        size_t start = input.find(kBegin, pos);
+        if (start == std::string::npos) {
+            output.append(input, pos, input.size() - pos);
+            break;
+        }
+        size_t hdr_end = input.find("-----", start + kBegin.size());
+        if (hdr_end == std::string::npos) {
+            output.append(input, pos, input.size() - pos);
+            break;
+        }
+        std::string_view label(input.data() + start + kBegin.size(), hdr_end - (start + kBegin.size()));
+        if (label.find("PRIVATE KEY") == std::string_view::npos) {
+            output.append(input, pos, hdr_end + 5 - pos);
+            pos = hdr_end + 5;
+            continue;
+        }
+        output.append(input, pos, start - pos);
+        output += "[REDACTED_PRIVATE_KEY]";
+        size_t end_marker = input.find(kEndSuffix, hdr_end + 5);
+        if (end_marker == std::string::npos) {
+            break;
+        }
+        pos = end_marker + kEndSuffix.size();
+    }
+    return output;
+}
+
+inline bool is_sensitive_json_key(const std::string& raw_key) {
+    std::string lower_key;
+    lower_key.reserve(raw_key.size());
+    for (char ch : raw_key) {
+        lower_key.push_back(lower_ascii_char(ch));
+    }
+    static constexpr std::array<const char*, 9> kSensitive = {{
+        "token", "secret", "password", "passwd", "authorization",
+        "api_key", "apikey", "cookie", "private_key"
+    }};
+    for (const char* name : kSensitive) {
+        if (lower_key == name) return true;
+    }
+    return false;
+}
+
+inline std::string redact_embedded_json_kv(const std::string& input) {
+    std::string output;
+    output.reserve(input.size());
+    size_t pos = 0;
+    while (pos < input.size()) {
+        if (input[pos] == '"') {
+            size_t key_start = pos + 1;
+            size_t key_end = key_start;
+            while (key_end < input.size() && input[key_end] != '"') {
+                if (input[key_end] == '\\' && key_end + 1 < input.size()) {
+                    key_end += 2;
+                    continue;
+                }
+                ++key_end;
+            }
+            if (key_end < input.size() && input[key_end] == '"') {
+                std::string key = input.substr(key_start, key_end - key_start);
+                size_t cursor = key_end + 1;
+                while (cursor < input.size() && (input[cursor] == ' ' || input[cursor] == '\t')) {
+                    ++cursor;
+                }
+                if (cursor < input.size() && input[cursor] == ':' && is_sensitive_json_key(key)) {
+                    ++cursor;
+                    while (cursor < input.size() && (input[cursor] == ' ' || input[cursor] == '\t')) {
+                        ++cursor;
+                    }
+                    if (cursor < input.size() && input[cursor] == '"') {
+                        size_t val_start = cursor + 1;
+                        size_t val_end = val_start;
+                        while (val_end < input.size() && input[val_end] != '"') {
+                            if (input[val_end] == '\\' && val_end + 1 < input.size()) {
+                                val_end += 2;
+                                continue;
+                            }
+                            ++val_end;
+                        }
+                        if (val_end < input.size() && input[val_end] == '"') {
+                            std::string_view val_view(input.data() + val_start, val_end - val_start);
+                            output.append(input, pos, val_start - pos);
+                            if (!val_view.empty() && val_view != "[REDACTED]" &&
+                                val_view != "[REDACTED_TOKEN]" && val_view != "[REDACTED_PRIVATE_KEY]") {
+                                output += "[REDACTED]";
+                            } else {
+                                output.append(val_view);
+                            }
+                            output.push_back('"');
+                            pos = val_end + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        output.push_back(input[pos]);
+        ++pos;
+    }
+    return output;
+}
+
 inline std::string redact_secrets(const std::string& input) {
     if (input.empty()) {
         return input;
     }
-    std::string step_one = redact_header_values(input);
+    std::string step_zero = redact_pem_blocks(input);
+    std::string step_one = redact_header_values(step_zero);
     std::string step_two = redact_url_userinfo(step_one);
     std::string step_three = redact_query_parameters(step_two);
-    return redact_known_tokens(step_three);
+    std::string step_four = redact_embedded_json_kv(step_three);
+    return redact_known_tokens(step_four);
 }
 
 inline void redact_json_value(JsonValue& value) {
@@ -357,7 +492,14 @@ inline void redact_json_value(JsonValue& value) {
     }
     if (value.is_object()) {
         for (auto& [key, element] : value.as_object_mut()) {
-            (void)key;
+            if (element.is_string() && is_sensitive_json_key(key)) {
+                const std::string& val_str = element.as_string();
+                if (!val_str.empty() && val_str != "[REDACTED]" && val_str != "[REDACTED_TOKEN]" &&
+                    val_str != "[REDACTED_PRIVATE_KEY]") {
+                    element = JsonValue(std::string("[REDACTED]"));
+                    continue;
+                }
+            }
             redact_json_value(element);
         }
     }

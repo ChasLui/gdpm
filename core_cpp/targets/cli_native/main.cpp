@@ -1,5 +1,5 @@
-#include "../../src/engine.hpp"
-#include "../../include/gdpm_c_api.h"
+#include "engine.hpp"
+#include "gdpm_c_api.h"
 #include <iostream>
 #include <string>
 #include <vector>
@@ -25,13 +25,98 @@ static void print_help() {
               << "  validate [file]        Offline Draft 2020-12 JSON Schema validation\n"
               << "  schema                 Export JSON Schema / TS .d.ts / Python .pyi\n"
               << "  mcp                    Start built-in MCP stdio server\n"
-              << "  exec / dlx <tool>      Run ephemeral Godot tool (gdx)\n\n"
-              << "Agent & Automation Options:\n"
+              << "  exec / dlx <tool>      Run ephemeral Godot tool (gdx)\n"
+              << "\nAgent & Automation Options:\n"
               << "  --json                 Emit a single JSON envelope to stdout\n"
               << "  --dry-run              Preview operations and plan_hash without disk writes\n"
               << "  --fields <csv>         Project dotted data fields (e.g. plan_hash,risk_summary.tool_scripts)\n"
               << "  --limit <n>            Cap list/search/outdated result count (default 50)\n"
               << "  --cursor <n>           Offset cursor for paginated list/search/outdated results\n";
+}
+
+namespace {
+
+enum class FlagKind { Bool, String, NonNegInt, DiscardValue };
+
+struct FlagSpec {
+    const char* flag;
+    const char* json_key;
+    FlagKind kind;
+};
+
+constexpr FlagSpec kFlagSpecs[] = {
+    {"--store-dir", "store_dir", FlagKind::String},
+    {"--cache-dir", "cache_dir", FlagKind::String},
+    {"--package", "package", FlagKind::String},
+    {"--import-method", "import_method", FlagKind::String},
+    {"--format", "format", FlagKind::String},
+    {"--target", "target", FlagKind::String},
+    {"--godot-bin", "godot_bin", FlagKind::String},
+    {"--out", "out", FlagKind::String},
+    {"--schema", "schema", FlagKind::String},
+    {"--name", "name", FlagKind::String},
+    {"--template", "template", FlagKind::String},
+    {"--platform", "platform", FlagKind::String},
+    {"--max-age", "max_age_days", FlagKind::NonNegInt},
+    {"--registry", "registry", FlagKind::String},
+    {"--subfolder", "subfolder", FlagKind::String},
+    {"--local", "local", FlagKind::String},
+    {"--limit", "limit", FlagKind::NonNegInt},
+    {"--cursor", "cursor", FlagKind::NonNegInt},
+    {"--fields", "fields", FlagKind::String},
+    {"--transport", "", FlagKind::DiscardValue},
+    {"--dev", "dev", FlagKind::Bool},
+    {"--link", "link", FlagKind::Bool},
+    {"--exact", "exact", FlagKind::Bool},
+    {"--write-git-config", "write_git_config", FlagKind::Bool},
+    {"--quarantine", "quarantine", FlagKind::Bool},
+    {"--repair", "repair", FlagKind::Bool},
+    {"--check-only", "check_only", FlagKind::Bool},
+    {"--no-cache", "no_cache", FlagKind::Bool},
+    {"--run", "execute", FlagKind::Bool},
+    {"--verbose", "verbose", FlagKind::Bool},
+    {"--quiet", "quiet", FlagKind::Bool},
+    {"--no-color", "no_color", FlagKind::Bool},
+    {"--dry-run", "dry_run", FlagKind::Bool},
+    {"--offline", "offline", FlagKind::Bool},
+    {"--production", "production", FlagKind::Bool},
+    {"--force", "force", FlagKind::Bool},
+    {"--fast", "fast", FlagKind::Bool},
+    {"--strict", "strict", FlagKind::Bool},
+    {"--dereference", "dereference", FlagKind::Bool},
+    {"--restore", "restore", FlagKind::Bool},
+    {"--remove", "remove", FlagKind::Bool},
+    {"--yes", "yes", FlagKind::Bool},
+    {"-y", "yes", FlagKind::Bool},
+    {"--frozen-lockfile", "frozen_lockfile", FlagKind::Bool},
+};
+
+const FlagSpec* find_flag_spec(const std::string& arg) {
+    for (const auto& spec : kFlagSpecs) {
+        if (arg == spec.flag) return &spec;
+    }
+    return nullptr;
+}
+
+bool parse_nonneg_int(const std::string& val, int64_t& out) {
+    if (val.empty()) return false;
+    try {
+        size_t pos = 0;
+        long long n = std::stoll(val, &pos, 10);
+        if (pos != val.size() || n < 0) return false;
+        out = int64_t(n);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void emit_cli_error(const std::string& cmd, bool json_mode, const std::string& msg) {
+    auto cr = gdpm::CommandResult::fail(cmd, 2, "ERR_INVALID_ARGS", msg);
+    if (json_mode) std::cout << gdpm::dump_json_compact(cr.to_envelope(0)) << "\n";
+    else std::cerr << "[gdpm ERROR] ERR_INVALID_ARGS: " << msg << "\n";
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -54,6 +139,10 @@ int main(int argc, char** argv) {
     std::string project = ".";
     bool read_only = false;
     bool json_mode = false;
+    for (const auto& a : args) {
+        if (a == "--") break;
+        if (a == "--json") json_mode = true;
+    }
     gdpm::JsonValue req = gdpm::JsonValue::object();
 
     size_t idx = 1;
@@ -61,11 +150,7 @@ int main(int argc, char** argv) {
         if (idx < args.size() && args[idx].rfind("-", 0) != 0) {
             cmd = "store_" + args[idx++];
         } else {
-            bool jm = false;
-            for (size_t k = idx; k < args.size(); ++k) if (args[k] == "--json") jm = true;
-            auto cr = gdpm::CommandResult::fail("store", 2, "ERR_INVALID_ARGS", "Usage: gdpm store <status|verify|prune>");
-            if (jm) std::cout << gdpm::dump_json_compact(cr.to_envelope(0)) << "\n";
-            else std::cerr << "[gdpm ERROR] ERR_INVALID_ARGS: Usage: gdpm store <status|verify|prune>\n";
+            emit_cli_error("store", json_mode, "Usage: gdpm store <status|verify|prune>");
             return 2;
         }
     } else if (cmd == "export-prepare") {
@@ -74,18 +159,6 @@ int main(int argc, char** argv) {
 
     req.as_object_mut()["command"] = cmd;
     req.as_object_mut()["is_tty"] = gdpm::is_interactive_stdin();
-
-    auto parse_nonneg_int = [&](const std::string& val, int64_t& out) -> bool {
-        try {
-            size_t pos = 0;
-            long long n = std::stoll(val, &pos, 10);
-            if (pos != val.size() || n < 0) return false;
-            out = int64_t(n);
-            return true;
-        } catch (...) {
-            return false;
-        }
-    };
 
     std::string arg_parse_error;
     std::vector<std::string> positionals;
@@ -101,72 +174,45 @@ int main(int argc, char** argv) {
             after_dashdash = true;
             continue;
         }
-        if (a == "--project" && idx + 1 < args.size()) { project = args[++idx]; }
-        else if (a == "--store-dir" && idx + 1 < args.size()) { req.as_object_mut()["store_dir"] = args[++idx]; }
-        else if (a == "--cache-dir" && idx + 1 < args.size()) { req.as_object_mut()["cache_dir"] = args[++idx]; }
-        else if (a == "--package" && idx + 1 < args.size()) { req.as_object_mut()["package"] = args[++idx]; }
-        else if (a == "--import-method" && idx + 1 < args.size()) { req.as_object_mut()["import_method"] = args[++idx]; }
-        else if (a == "--format" && idx + 1 < args.size()) { req.as_object_mut()["format"] = args[++idx]; }
-        else if (a == "--target" && idx + 1 < args.size()) { req.as_object_mut()["target"] = args[++idx]; }
-        else if (a == "--godot-bin" && idx + 1 < args.size()) { req.as_object_mut()["godot_bin"] = args[++idx]; }
-        else if (a == "--out" && idx + 1 < args.size()) { req.as_object_mut()["out"] = args[++idx]; }
-        else if (a == "--schema" && idx + 1 < args.size()) { req.as_object_mut()["schema"] = args[++idx]; }
-        else if (a == "--name" && idx + 1 < args.size()) { req.as_object_mut()["name"] = args[++idx]; }
-        else if (a == "--template" && idx + 1 < args.size()) { req.as_object_mut()["template"] = args[++idx]; }
-        else if (a == "--platform" && idx + 1 < args.size()) { req.as_object_mut()["platform"] = args[++idx]; }
-        else if (a == "--max-age" && idx + 1 < args.size()) {
-            int64_t v = 0;
-            if (!parse_nonneg_int(args[++idx], v)) { arg_parse_error = "Invalid integer for --max-age: " + args[idx]; }
-            else req.as_object_mut()["max_age_days"] = v;
+        if (a == "--json") { json_mode = true; continue; }
+        if (a == "--read-only") { read_only = true; continue; }
+        if (a == "--project") {
+            if (idx + 1 >= args.size()) { arg_parse_error = "Missing value for flag --project"; break; }
+            project = args[++idx];
+            continue;
         }
-        else if (a == "--registry" && idx + 1 < args.size()) { req.as_object_mut()["registry"] = args[++idx]; }
-        else if (a == "--subfolder" && idx + 1 < args.size()) { req.as_object_mut()["subfolder"] = args[++idx]; }
-        else if (a == "--local" && idx + 1 < args.size()) { req.as_object_mut()["local"] = args[++idx]; }
-        else if (a == "--limit" && idx + 1 < args.size()) {
-            int64_t v = 0;
-            if (!parse_nonneg_int(args[++idx], v)) { arg_parse_error = "Invalid integer for --limit: " + args[idx]; }
-            else req.as_object_mut()["limit"] = v;
+        if (const FlagSpec* spec = find_flag_spec(a)) {
+            if (spec->kind == FlagKind::Bool) {
+                req.as_object_mut()[spec->json_key] = true;
+            } else {
+                if (idx + 1 >= args.size()) {
+                    arg_parse_error = std::string("Missing value for flag ") + spec->flag;
+                    break;
+                }
+                const std::string& val = args[++idx];
+                if (spec->kind == FlagKind::String) {
+                    req.as_object_mut()[spec->json_key] = val;
+                } else if (spec->kind == FlagKind::NonNegInt) {
+                    int64_t parsed = 0;
+                    if (!parse_nonneg_int(val, parsed)) {
+                        arg_parse_error = std::string("Invalid integer for ") + spec->flag + ": " + val;
+                        break;
+                    }
+                    req.as_object_mut()[spec->json_key] = parsed;
+                }
+            }
+            continue;
         }
-        else if (a == "--cursor" && idx + 1 < args.size()) {
-            int64_t v = 0;
-            if (!parse_nonneg_int(args[++idx], v)) { arg_parse_error = "Invalid integer for --cursor: " + args[idx]; }
-            else req.as_object_mut()["cursor"] = v;
+        if (a.size() >= 2 && a[0] == '-' && a[1] == '-') {
+            arg_parse_error = "Unknown option: " + a;
+            break;
         }
-        else if (a == "--fields" && idx + 1 < args.size()) { req.as_object_mut()["fields"] = args[++idx]; }
-        else if (a == "--dev") { req.as_object_mut()["dev"] = true; }
-        else if (a == "--link") { req.as_object_mut()["link"] = true; }
-        else if (a == "--exact") { req.as_object_mut()["exact"] = true; }
-        else if (a == "--write-git-config") { req.as_object_mut()["write_git_config"] = true; }
-        else if (a == "--quarantine") { req.as_object_mut()["quarantine"] = true; }
-        else if (a == "--repair") { req.as_object_mut()["repair"] = true; }
-        else if (a == "--check-only") { req.as_object_mut()["check_only"] = true; }
-        else if (a == "--no-cache") { req.as_object_mut()["no_cache"] = true; }
-        else if (a == "--run") { req.as_object_mut()["execute"] = true; }
-        else if (a == "--verbose") { req.as_object_mut()["verbose"] = true; }
-        else if (a == "--quiet") { req.as_object_mut()["quiet"] = true; }
-        else if (a == "--no-color") { req.as_object_mut()["no_color"] = true; }
-        else if (a == "--json") { json_mode = true; }
-        else if (a == "--dry-run") { req.as_object_mut()["dry_run"] = true; }
-        else if (a == "--offline") { req.as_object_mut()["offline"] = true; }
-        else if (a == "--production") { req.as_object_mut()["production"] = true; }
-        else if (a == "--force") { req.as_object_mut()["force"] = true; }
-        else if (a == "--fast") { req.as_object_mut()["fast"] = true; }
-        else if (a == "--strict") { req.as_object_mut()["strict"] = true; }
-        else if (a == "--dereference") { req.as_object_mut()["dereference"] = true; }
-        else if (a == "--restore") { req.as_object_mut()["restore"] = true; }
-        else if (a == "--remove") { req.as_object_mut()["remove"] = true; }
-        else if (a == "--yes" || a == "-y") { req.as_object_mut()["yes"] = true; }
-        else if (a == "--read-only") { read_only = true; }
-        else if (a == "--frozen-lockfile") { req.as_object_mut()["frozen_lockfile"] = true; }
-        else if (a == "--transport" && idx + 1 < args.size()) { ++idx; }
-        else { positionals.push_back(a); }
+        positionals.push_back(a);
     }
     req.as_object_mut()["project"] = project;
 
     if (!arg_parse_error.empty()) {
-        auto cr = gdpm::CommandResult::fail(cmd, 2, "ERR_INVALID_ARGS", arg_parse_error);
-        if (json_mode) std::cout << gdpm::dump_json_compact(cr.to_envelope(0)) << "\n";
-        else std::cerr << "[gdpm ERROR] ERR_INVALID_ARGS: " << arg_parse_error << "\n";
+        emit_cli_error(cmd, json_mode, arg_parse_error);
         return 2;
     }
 
@@ -205,8 +251,18 @@ int main(int argc, char** argv) {
     }
 
     gdpm_ctx_t* ctx = gdpm_ctx_create("{}");
+    if (!ctx) {
+        emit_cli_error(cmd, json_mode, "Failed to allocate gdpm context");
+        return 1;
+    }
     std::string req_str = gdpm::dump_json_compact(req);
     gdpm_result_t res = gdpm_exec_command(ctx, req_str.c_str(), nullptr, nullptr);
+
+    if (!res.json_envelope) {
+        emit_cli_error(cmd, json_mode, "Native core returned empty response");
+        gdpm_ctx_destroy(ctx);
+        return res.exit_code != 0 ? res.exit_code : 1;
+    }
 
     if (json_mode) {
         std::cout << res.json_envelope << "\n";

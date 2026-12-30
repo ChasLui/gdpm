@@ -123,28 +123,24 @@ inline std::string sha256_file(const std::string& path, bool* ok = nullptr) {
     std::ifstream f(path, std::ios::binary);
     if (!f) { if (ok) *ok = false; return ""; }
     Sha256 h;
-    std::vector<uint8_t> buf(65536);
+    std::array<uint8_t, 65536> buf{};
     while (f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size())) || f.gcount() > 0) {
         h.update(buf.data(), static_cast<size_t>(f.gcount()));
     }
+    if (f.bad()) { if (ok) *ok = false; return ""; }
     if (ok) *ok = true;
     return h.hex();
 }
 
-// Godot 4.x ResourceUID::id_to_text compatible deterministic UID synthesis
-// Uses SHA-256("<pkg_id>/<rel_path>") first 8 bytes big-endian clamped to 63-bit positive int (>= 1)
-// Encoded with Godot's base-34 alphabet (0-9, a-z excluding i,l,o,u -> 32? Godot uses 34 chars:
-// "0123456789abcdefghjkmnpqrstuvwxy" / standard 34-char alphabet from Godot resource_uid.cpp)
 inline std::string synthesize_godot_uid(const std::string& pkg_id, const std::string& rel_path) {
     Sha256 h;
     h.update(pkg_id + "/" + rel_path);
     auto d = h.digest();
     uint64_t id = 0;
     for (int i = 0; i < 8; ++i) id = (id << 8) | d[i];
-    id &= 0x7FFFFFFFFFFFFFFFULL; // 63-bit positive integer
+    id &= 0x7FFFFFFFFFFFFFFFULL;
     if (id == 0) id = 1;
-    // Godot 4.x resource_uid.cpp base-34 character set (uuid_characters)
-    static constexpr char kGodotUidChars[] = "0123456789abcdefghjklmnpqrstuvwxyz"; // 34 chars (no 'i','o')
+    static constexpr char kGodotUidChars[] = "0123456789abcdefghjklmnpqrstuvwxyz";
     constexpr uint64_t kBase = 34;
     std::string encoded;
     while (id > 0) {
@@ -154,4 +150,4 @@ inline std::string synthesize_godot_uid(const std::string& pkg_id, const std::st
     return "uid://" + encoded;
 }
 
-} // namespace gdpm
+}

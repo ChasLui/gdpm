@@ -2,20 +2,20 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-WASM_MAGIC = b"\x00asm\x01\x00\x00\x00"
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import _audit_common  # noqa: E402
+
 DEFAULT_DOCKER_IMAGE = "emscripten/emsdk:7.0.5"
-SOURCE_FILES = (
-    "core_cpp/src/engine.cpp",
-    "core_cpp/src/c_api.cpp",
-    "core_cpp/targets/libgodot_host/libgodot_host.cpp",
-    "core_cpp/targets/wasm/wasm_entry.cpp",
-)
+REPO_ROOT = Path(__file__).resolve().parents[1]
 EXPORTED_FUNCTIONS = (
     "_gdpm_wasm_abi_version",
     "_gdpm_wasm_core_version",
@@ -32,7 +32,27 @@ EXPORTED_RUNTIME_METHODS = (
     "stringToUTF8",
     "lengthBytesUTF8",
 )
-PERSONAL_PATH_PATTERN = re.compile("/" + "Users/(?!dev/)[A-Za-z0-9._-]+")
+
+
+def parse_core_sources(repo_root: Path = REPO_ROOT) -> tuple[str, ...]:
+    cmake_text = (repo_root / "core_cpp" / "CMakeLists.txt").read_text(encoding="utf-8")
+    match = re.search(r"set\(GDPM_CORE_SOURCES\s+([^)]+)\)", cmake_text, re.DOTALL)
+    if not match:
+        raise RuntimeError("Could not parse GDPM_CORE_SOURCES from core_cpp/CMakeLists.txt")
+    sources = [f"core_cpp/{item.strip()}" for item in match.group(1).split() if item.strip()]
+    sources.append("core_cpp/targets/wasm/wasm_entry.cpp")
+    return tuple(sources)
+
+
+def parse_core_version(repo_root: Path = REPO_ROOT) -> str:
+    header_text = (repo_root / "core_cpp" / "src" / "engine.hpp").read_text(encoding="utf-8")
+    match = re.search(r'kGdpmVersion\s*=\s*"([^"]+)"', header_text)
+    if not match:
+        raise RuntimeError("Could not parse kGdpmVersion from core_cpp/src/engine.hpp")
+    return match.group(1)
+
+
+SOURCE_FILES = parse_core_sources(REPO_ROOT)
 
 
 def compute_sha256(file_path: Path) -> str:
@@ -56,6 +76,7 @@ def build_emxx_arguments(out_js_arg: str) -> list[str]:
         "-Werror",
         "-Icore_cpp/include",
         "-Icore_cpp/src",
+        "-Icore_cpp/targets/libgodot_host",
         "-fwasm-exceptions",
         "-sUSE_ZLIB=1",
         "-sMODULARIZE=1",
@@ -88,15 +109,15 @@ def verify_output(out_dir: Path) -> dict[str, object]:
     if not wasm_path.is_file() or not js_path.is_file():
         raise RuntimeError(f"Expected gdpm.wasm and gdpm.js in {out_dir}")
     wasm_bytes = wasm_path.read_bytes()
-    if len(wasm_bytes) < 32768 or wasm_bytes[:8] != WASM_MAGIC:
+    if len(wasm_bytes) < 32768 or wasm_bytes[:8] != _audit_common.WASM_MAGIC:
         raise RuntimeError(f"Invalid WASM artifact at {wasm_path}")
     js_text = js_path.read_text(encoding="utf-8", errors="replace")
-    path_hit = PERSONAL_PATH_PATTERN.search(js_text)
+    path_hit = _audit_common.PERSONAL_PATH_PATTERN.search(js_text)
     if path_hit:
         raise RuntimeError(f"Personal path leaked in generated gdpm.js: {path_hit.group(0)}")
     manifest: dict[str, object] = {
         "abi_version": 1,
-        "core_version": "0.1.0",
+        "core_version": parse_core_version(REPO_ROOT),
         "wasm_file": "gdpm.wasm",
         "js_file": "gdpm.js",
         "wasm_bytes": len(wasm_bytes),
@@ -121,7 +142,7 @@ def run_build(repo_root: Path, out_dir: Path, backend: str, docker_image: str) -
     selected_backend = resolve_backend(backend)
     if selected_backend == "native":
         cmd = build_emxx_arguments(str(out_dir / "gdpm.js"))
-        proc = subprocess.run(cmd, cwd=repo_root)
+        proc = subprocess.run(cmd, cwd=repo_root, timeout=600)
     else:
         try:
             rel_out = out_dir.relative_to(repo_root)
@@ -130,10 +151,14 @@ def run_build(repo_root: Path, out_dir: Path, backend: str, docker_image: str) -
         except ValueError:
             out_js_in_container = "/out/gdpm.js"
             extra_mounts = ["-v", f"{out_dir}:/out"]
+        user_args: list[str] = []
+        if hasattr(os, "getuid") and hasattr(os, "getgid"):
+            user_args = ["-u", f"{os.getuid()}:{os.getgid()}"]
         cmd = [
             "docker",
             "run",
             "--rm",
+            *user_args,
             "-v",
             f"{repo_root}:/work",
             *extra_mounts,
@@ -142,7 +167,7 @@ def run_build(repo_root: Path, out_dir: Path, backend: str, docker_image: str) -
             docker_image,
             *build_emxx_arguments(out_js_in_container),
         ]
-        proc = subprocess.run(cmd, cwd=repo_root)
+        proc = subprocess.run(cmd, cwd=repo_root, timeout=600)
     if proc.returncode != 0:
         raise RuntimeError(f"WASM build failed with exit code {proc.returncode}")
     return verify_output(out_dir)

@@ -16,6 +16,26 @@ struct SchemaViolation {
     std::string message;
 };
 
+inline std::string json_pointer_escape(const std::string& segment) {
+    std::string out;
+    out.reserve(segment.size());
+    for (char ch : segment) {
+        if (ch == '~') out += "~0";
+        else if (ch == '/') out += "~1";
+        else out.push_back(ch);
+    }
+    return out;
+}
+
+inline bool is_safe_res_install_root(const std::string& install_root) {
+    if (install_root.rfind("res://", 0) != 0) return false;
+    std::string rest = install_root.substr(6);
+    if (rest.empty()) return false;
+    if (rest[0] == '/' || rest[0] == '\\') return false;
+    std::string err;
+    return validate_safe_rel_path(rest, err);
+}
+
 inline bool is_valid_pkg_id(const std::string& text) {
     if (text.empty() || text.size() > 64) return false;
     if (!((text[0] >= 'a' && text[0] <= 'z') || (text[0] >= '0' && text[0] <= '9'))) return false;
@@ -249,9 +269,8 @@ inline std::vector<SchemaViolation> validate_godot_manifest(const JsonValue& doc
             violations.push_back({"/install_root", "type", "install_root must be a string"});
         } else {
             auto install_root = doc.get_string("install_root");
-            if (install_root.rfind("res://", 0) != 0 || install_root.find("..") != std::string::npos ||
-                install_root.find('\\') != std::string::npos) {
-                violations.push_back({"/install_root", "pattern", "install_root must be a safe res:// path"});
+            if (!is_safe_res_install_root(install_root)) {
+                violations.push_back({"/install_root", "pattern", "install_root must be a safe relative res:// path"});
             }
         }
     }
@@ -479,7 +498,7 @@ inline std::vector<SchemaViolation> validate_godot_lockfile(const JsonValue& doc
                         violations.push_back({ptr + "/files", "type", "files must be an object"});
                     } else {
                         for (const auto& [rel_path, meta] : files.as_object()) {
-                            std::string fptr = ptr + "/files/" + rel_path;
+                            std::string fptr = ptr + "/files/" + json_pointer_escape(rel_path);
                             std::string path_err;
                             if (!validate_safe_rel_path(rel_path, path_err)) {
                                 violations.push_back({fptr, "pattern", path_err});
@@ -631,10 +650,16 @@ inline std::vector<SchemaViolation> validate_cli_envelope(const JsonValue& doc) 
     }
     if (doc.at_or_null("ok").is_bool()) {
         if (doc.get_bool("ok")) {
+            if (doc.get_int("exit_code", -1) != 0) {
+                violations.push_back({"/exit_code", "const", "exit_code must be 0 when ok is true"});
+            }
             if (!doc.at_or_null("error").is_null()) {
                 violations.push_back({"/error", "type", "error must be null when ok is true"});
             }
         } else {
+            if (doc.get_int("exit_code", 0) == 0) {
+                violations.push_back({"/exit_code", "not", "exit_code must be non-zero when ok is false"});
+            }
             if (!doc.at_or_null("data").is_null()) {
                 violations.push_back({"/data", "type", "data must be null when ok is false"});
             }
@@ -652,6 +677,15 @@ inline std::vector<SchemaViolation> validate_cli_envelope(const JsonValue& doc) 
                 }
                 if (!known_code) {
                     violations.push_back({"/error/code", "enum", "Unknown canonical error code '" + code + "'"});
+                }
+                if (!err_obj.contains("message") || !err_obj.at_or_null("message").is_string()) {
+                    violations.push_back({"/error/message", "required", "error.message must be a string"});
+                }
+                if (!err_obj.contains("context") || !err_obj.at_or_null("context").is_object()) {
+                    violations.push_back({"/error/context", "required", "error.context must be an object"});
+                }
+                if (!err_obj.contains("remediation") || !err_obj.at_or_null("remediation").is_array()) {
+                    violations.push_back({"/error/remediation", "required", "error.remediation must be an array"});
                 }
             }
         }
@@ -758,7 +792,7 @@ inline std::vector<SchemaViolation> validate_by_schema_kind(
 ) {
     known_kind = true;
     if (kind == "godot") return validate_godot_manifest(doc);
-    if (kind == "lock") return validate_godot_lockfile(doc);
+    if (kind == "lock" || kind == "godot-lock") return validate_godot_lockfile(doc);
     if (kind == "registry-index") return validate_registry_index(doc);
     if (kind == "registry-package") return validate_registry_package(doc);
     if (kind == "cli-envelope") return validate_cli_envelope(doc);

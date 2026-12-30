@@ -69,7 +69,9 @@ struct CommandResult {
             JsonValue safe_context = error_context;
             redact_json_value(safe_context);
             eo["context"] = std::move(safe_context);
-            eo["remediation"] = remediation;
+            JsonValue safe_remediation = remediation;
+            redact_json_value(safe_remediation);
+            eo["remediation"] = std::move(safe_remediation);
             o["error"] = std::move(err);
         }
         return env;
@@ -86,7 +88,10 @@ class Engine {
 public:
     explicit Engine(const JsonValue& config = JsonValue::object());
     void cancel() { cancelled_.store(true); }
+    void reset_cancel() { cancelled_.store(false); }
     bool is_cancelled() const { return cancelled_.load(); }
+    const std::string& host_godot_version() const { return host_godot_version_; }
+    const std::string& host_engine_flavor() const { return host_engine_flavor_; }
     CommandResult execute(const JsonValue& req, gdpm_progress_cb cb = nullptr, void* ud = nullptr);
     int run_mcp_stdio(const std::string& project_dir, bool read_only);
 };

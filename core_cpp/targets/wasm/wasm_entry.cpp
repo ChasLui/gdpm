@@ -1,4 +1,4 @@
-#include "../../include/gdpm_c_api.h"
+#include "gdpm_c_api.h"
 #include <cstddef>
 #include <cstdlib>
 
@@ -8,6 +8,13 @@
 #else
 #define GDPM_WASM_EXPORT
 #endif
+
+namespace {
+struct WasmResultGuard {
+    gdpm_result_t value{0, nullptr, 0};
+    ~WasmResultGuard() { gdpm_result_free(&value); }
+};
+}
 
 extern "C" {
 
@@ -28,12 +35,12 @@ GDPM_WASM_EXPORT void gdpm_wasm_free(void* ptr) {
 }
 
 GDPM_WASM_EXPORT const char* gdpm_wasm_exec_with_config(const char* config_json, const char* req_json) {
-    static thread_local gdpm_result_t last_res{0, nullptr, 0};
-    gdpm_result_free(&last_res);
+    static thread_local WasmResultGuard last_res;
+    gdpm_result_free(&last_res.value);
     gdpm_ctx_t* ctx = gdpm_ctx_create(config_json ? config_json : "{}");
-    last_res = gdpm_exec_command(ctx, req_json, nullptr, nullptr);
+    last_res.value = gdpm_exec_command(ctx, req_json, nullptr, nullptr);
     gdpm_ctx_destroy(ctx);
-    return last_res.json_envelope ? last_res.json_envelope : "{}";
+    return last_res.value.json_envelope ? last_res.value.json_envelope : "{}";
 }
 
 GDPM_WASM_EXPORT const char* gdpm_wasm_exec(const char* req_json) {

@@ -1,15 +1,26 @@
 #pragma once
 #include "sha256.hpp"
 #include <algorithm>
-#include <chrono>
+#include <array>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
+#if !defined(_WIN32)
+#include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #if !defined(__EMSCRIPTEN__)
 #include <curl/curl.h>
 #include <thread>
@@ -27,12 +38,95 @@ struct HttpResponse {
     bool from_cache = false;
 };
 
+inline std::string http_lower_ascii(std::string value) {
+    for (char& ch : value) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return value;
+}
+
+inline std::string extract_scheme_lower(const std::string& url) {
+    auto scheme_end = url.find("://");
+    if (scheme_end == std::string::npos) return "";
+    return http_lower_ascii(url.substr(0, scheme_end));
+}
+
 inline std::string extract_host_port(const std::string& url) {
     auto scheme_end = url.find("://");
     if (scheme_end == std::string::npos) return "";
+    std::string scheme = http_lower_ascii(url.substr(0, scheme_end));
     size_t start = scheme_end + 3;
-    size_t end = url.find('/', start);
-    return end == std::string::npos ? url.substr(start) : url.substr(start, end - start);
+    size_t end = url.find_first_of("/?#", start);
+    std::string authority = (end == std::string::npos) ? url.substr(start) : url.substr(start, end - start);
+    size_t at_pos = authority.rfind('@');
+    if (at_pos != std::string::npos) authority = authority.substr(at_pos + 1);
+    authority = http_lower_ascii(std::move(authority));
+    if (scheme == "http" && authority.size() > 3 && authority.compare(authority.size() - 3, 3, ":80") == 0) {
+        authority.erase(authority.size() - 3);
+    } else if (scheme == "https" && authority.size() > 4 && authority.compare(authority.size() - 4, 4, ":443") == 0) {
+        authority.erase(authority.size() - 4);
+    }
+    return authority;
+}
+
+inline void strip_sensitive_headers(std::map<std::string, std::string>& headers) {
+    for (auto it = headers.begin(); it != headers.end(); ) {
+        std::string key = http_lower_ascii(it->first);
+        if (key == "authorization" || key == "proxy-authorization" || key == "cookie") {
+            it = headers.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+inline std::string percent_decode_url_path(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+    auto hex_val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '%' && i + 2 < input.size()) {
+            int hi = hex_val(input[i + 1]);
+            int lo = hex_val(input[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                char decoded = static_cast<char>((hi << 4) | lo);
+                if (decoded != '\0') out.push_back(decoded);
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(input[i]);
+    }
+    return out;
+}
+
+inline std::string resolve_redirect_url(const std::string& current_url, const std::string& location) {
+    if (location.find("://") != std::string::npos) return location;
+    auto sc = current_url.find("://");
+    if (sc == std::string::npos) return location;
+    std::string scheme = http_lower_ascii(current_url.substr(0, sc));
+    if (location.rfind("//", 0) == 0) return scheme + ":" + location;
+    size_t auth_end = current_url.find_first_of("/?#", sc + 3);
+    std::string origin = (auth_end == std::string::npos) ? current_url : current_url.substr(0, auth_end);
+    if (!location.empty() && location.front() == '/') return origin + location;
+    std::string path_part = (auth_end == std::string::npos) ? "/" : current_url.substr(auth_end);
+    size_t q = path_part.find_first_of("?#");
+    if (q != std::string::npos) path_part = path_part.substr(0, q);
+    size_t last_slash = path_part.rfind('/');
+    std::string base_dir = (last_slash == std::string::npos) ? "/" : path_part.substr(0, last_slash + 1);
+    return origin + base_dir + location;
+}
+
+inline int compute_backoff_ms(int base_delay_ms, int attempt) {
+    if (base_delay_ms <= 0) return 0;
+    int clamped = std::clamp(attempt, 0, 10);
+    uint64_t delay = static_cast<uint64_t>(base_delay_ms) << static_cast<unsigned>(clamped);
+    return static_cast<int>(std::min<uint64_t>(delay, 4000ULL));
 }
 
 inline std::string rewrite_mirror_url(
@@ -45,7 +139,8 @@ inline std::string rewrite_mirror_url(
         if (prefix.empty() || prefix.back() != '/') continue;
         if (url.rfind(prefix, 0) == 0) {
             std::string rewritten = target + url.substr(prefix.size());
-            crossed_host = (extract_host_port(url) != extract_host_port(rewritten));
+            crossed_host = (extract_host_port(url) != extract_host_port(rewritten)) ||
+                           (extract_scheme_lower(url) != extract_scheme_lower(rewritten));
             return rewritten;
         }
     }
@@ -161,6 +256,11 @@ inline bool read_http_cache_files(
     return !out_etag.empty() || !out_last_modified.empty();
 }
 
+inline void ensure_curl_global_init() {
+    static std::once_flag init_flag;
+    std::call_once(init_flag, []() { ::curl_global_init(CURL_GLOBAL_DEFAULT); });
+}
+
 inline void write_http_cache_files(
     const std::filesystem::path& cache_root,
     const std::string& cache_key,
@@ -168,20 +268,31 @@ inline void write_http_cache_files(
     const std::string& last_modified,
     const std::string& body
 ) {
+    static std::atomic<uint64_t> cache_seq{0};
+    unsigned long pid =
+#if !defined(_WIN32)
+        static_cast<unsigned long>(::getpid());
+#else
+        static_cast<unsigned long>(::GetCurrentProcessId());
+#endif
+    std::string suffix = ".tmp." + std::to_string(pid) + "." + std::to_string(cache_seq.fetch_add(1, std::memory_order_relaxed));
     std::error_code ec;
     std::filesystem::create_directories(cache_root, ec);
     if (ec) return;
     std::filesystem::path meta_path = cache_root / (cache_key + ".meta");
     std::filesystem::path body_path = cache_root / (cache_key + ".body");
     std::filesystem::path meta_tmp = meta_path;
-    meta_tmp += ".tmp";
+    meta_tmp += suffix;
     std::filesystem::path body_tmp = body_path;
-    body_tmp += ".tmp";
+    body_tmp += suffix;
     {
         std::ofstream body_out(body_tmp, std::ios::binary | std::ios::trunc);
         if (!body_out) return;
         body_out.write(body.data(), static_cast<std::streamsize>(body.size()));
-        if (!body_out) return;
+        body_out.flush();
+        if (!body_out) { std::filesystem::remove(body_tmp, ec); return; }
+        body_out.close();
+        if (body_out.fail()) { std::filesystem::remove(body_tmp, ec); return; }
     }
     std::filesystem::rename(body_tmp, body_path, ec);
     if (ec) {
@@ -192,7 +303,10 @@ inline void write_http_cache_files(
         std::ofstream meta_out(meta_tmp, std::ios::binary | std::ios::trunc);
         if (!meta_out) return;
         meta_out << etag << "\n" << last_modified << "\n";
-        if (!meta_out) return;
+        meta_out.flush();
+        if (!meta_out) { std::filesystem::remove(meta_tmp, ec); return; }
+        meta_out.close();
+        if (meta_out.fail()) { std::filesystem::remove(meta_tmp, ec); return; }
     }
     std::filesystem::rename(meta_tmp, meta_path, ec);
     if (ec) {
@@ -216,16 +330,28 @@ inline HttpResponse http_get(
     std::string current_url = rewrite_mirror_url(initial_url, mirrors, mirror_crossed);
     auto base_headers = initial_headers;
     if (mirror_crossed) {
-        base_headers.erase("Authorization");
-        base_headers.erase("authorization");
-        base_headers.erase("Cookie");
-        base_headers.erase("cookie");
+        strip_sensitive_headers(base_headers);
     }
 
-    if (current_url.rfind("file://", 0) == 0) {
+    if (extract_scheme_lower(current_url) == "file") {
         std::string local_path = current_url.substr(7);
-        auto qpos = local_path.find('?');
+        auto qpos = local_path.find_first_of("?#");
         if (qpos != std::string::npos) local_path = local_path.substr(0, qpos);
+        local_path = percent_decode_url_path(local_path);
+#if defined(_WIN32)
+        if (local_path.size() >= 3 && local_path[0] == '/' &&
+            std::isalpha(static_cast<unsigned char>(local_path[1])) && local_path[2] == ':') {
+            local_path.erase(local_path.begin());
+        }
+#endif
+        std::error_code ec;
+        auto st = std::filesystem::status(local_path, ec);
+        if (ec || !std::filesystem::is_regular_file(st)) {
+            resp.status_code = 404;
+            resp.error = "Local file not found: " + local_path;
+            return resp;
+        }
+        uint64_t max_bytes = download_file_path.empty() ? (32ULL * 1024 * 1024) : (512ULL * 1024 * 1024);
         std::ifstream ifs(local_path, std::ios::binary);
         if (!ifs) {
             resp.status_code = 404;
@@ -236,22 +362,52 @@ inline HttpResponse http_get(
         if (!download_file_path.empty()) {
             std::ofstream ofs(download_file_path, std::ios::binary | std::ios::trunc);
             if (!ofs) {
+                resp.status_code = 0;
                 resp.error = "Cannot open destination file: " + download_file_path;
                 return resp;
             }
             Sha256 hasher;
-            std::vector<uint8_t> buf(65536);
+            std::array<uint8_t, 65536> buf{};
             while (ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size())) || ifs.gcount() > 0) {
                 auto n = static_cast<size_t>(ifs.gcount());
+                if (resp.bytes_written + n > max_bytes) {
+                    resp.status_code = 0;
+                    resp.error = "Response exceeded maximum allowed size";
+                    return resp;
+                }
                 ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(n));
+                if (!ofs) {
+                    resp.status_code = 0;
+                    resp.error = "Failed writing destination file: " + download_file_path;
+                    return resp;
+                }
                 hasher.update(buf.data(), n);
                 resp.bytes_written += n;
             }
+            ofs.flush();
+            ofs.close();
+            if (ifs.bad() || ofs.fail()) {
+                resp.status_code = 0;
+                resp.error = "Local file transfer I/O error";
+                return resp;
+            }
             resp.file_sha256 = hasher.hex();
         } else {
-            std::ostringstream ss;
-            ss << ifs.rdbuf();
-            resp.body = ss.str();
+            std::array<char, 65536> buf{};
+            while (ifs.read(buf.data(), static_cast<std::streamsize>(buf.size())) || ifs.gcount() > 0) {
+                auto n = static_cast<size_t>(ifs.gcount());
+                if (resp.body.size() + n > max_bytes) {
+                    resp.status_code = 0;
+                    resp.error = "Response exceeded maximum allowed size";
+                    return resp;
+                }
+                resp.body.append(buf.data(), n);
+            }
+            if (ifs.bad()) {
+                resp.status_code = 0;
+                resp.error = "Failed reading local file: " + local_path;
+                return resp;
+            }
             resp.bytes_written = resp.body.size();
         }
         return resp;
@@ -266,12 +422,14 @@ inline HttpResponse http_get(
     resp.error = "Direct HTTP(S) transport is disabled in browser WASM sandbox; use file:// virtual registry paths";
     return resp;
 #else
-    int retries_allowed = std::max(0, max_retries);
+    ensure_curl_global_init();
+    int retries_allowed = std::clamp(max_retries, 0, 10);
     int base_delay = retry_base_delay_ms();
 
     for (int hop = 0; hop < 6; ++hop) {
+        std::string current_scheme = extract_scheme_lower(current_url);
         bool use_cache = download_file_path.empty() && !cache_dir.empty() &&
-                         (current_url.rfind("http://", 0) == 0 || current_url.rfind("https://", 0) == 0);
+                         (current_scheme == "http" || current_scheme == "https");
         std::string cache_key;
         std::string cached_etag;
         std::string cached_last_modified;
@@ -326,6 +484,12 @@ inline HttpResponse http_get(
 
             struct curl_slist* hlist = nullptr;
             for (const auto& [k, v] : req_headers) {
+                if (k.find_first_of("\r\n") != std::string::npos || v.find_first_of("\r\n") != std::string::npos) {
+                    if (hlist) curl_slist_free_all(hlist);
+                    curl_easy_cleanup(curl);
+                    resp.error = "Security violation: CRLF forbidden in HTTP header";
+                    return resp;
+                }
                 hlist = curl_slist_append(hlist, (k + ": " + v).c_str());
             }
 
@@ -362,7 +526,7 @@ inline HttpResponse http_get(
             if (rc != CURLE_OK) {
                 resp.error = curl_easy_strerror(rc);
                 if (attempt < retries_allowed && is_retryable_curl_code(rc)) {
-                    int delay_ms = std::min(4000, base_delay << attempt);
+                    int delay_ms = compute_backoff_ms(base_delay, attempt);
                     if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
                     continue;
                 }
@@ -384,33 +548,18 @@ inline HttpResponse http_get(
                     resp.error = "Redirect without Location header";
                     return resp;
                 }
-                std::string next_url = it->second;
-                if (next_url.rfind("//", 0) == 0) {
-                    auto sc = current_url.find("://");
-                    if (sc != std::string::npos) next_url = current_url.substr(0, sc + 1) + next_url;
-                } else if (next_url.front() == '/') {
-                    auto sc = current_url.find("://");
-                    if (sc != std::string::npos) {
-                        auto host_end = current_url.find('/', sc + 3);
-                        std::string origin = (host_end == std::string::npos) ? current_url : current_url.substr(0, host_end);
-                        next_url = origin + next_url;
-                    }
-                }
-                bool is_http = (next_url.rfind("http://", 0) == 0);
-                bool is_https = (next_url.rfind("https://", 0) == 0);
-                if (!is_http && !is_https) {
+                std::string next_url = resolve_redirect_url(current_url, it->second);
+                std::string next_scheme = extract_scheme_lower(next_url);
+                if (next_scheme != "http" && next_scheme != "https") {
                     resp.error = "Security violation: redirect to forbidden scheme";
                     return resp;
                 }
-                if (current_url.rfind("https://", 0) == 0 && is_http) {
+                if (current_scheme == "https" && next_scheme == "http") {
                     resp.error = "Security violation: HTTPS to HTTP downgrade redirect forbidden";
                     return resp;
                 }
-                if (extract_host_port(next_url) != extract_host_port(current_url)) {
-                    base_headers.erase("Authorization");
-                    base_headers.erase("authorization");
-                    base_headers.erase("Cookie");
-                    base_headers.erase("cookie");
+                if (extract_host_port(next_url) != extract_host_port(current_url) || next_scheme != current_scheme) {
+                    strip_sensitive_headers(base_headers);
                 }
                 next_redirect_url = next_url;
                 follow_redirect = true;
@@ -428,7 +577,7 @@ inline HttpResponse http_get(
                         std::this_thread::sleep_for(std::chrono::seconds(retry_after_sec));
                     }
                 } else {
-                    int delay_ms = std::min(4000, base_delay << attempt);
+                    int delay_ms = compute_backoff_ms(base_delay, attempt);
                     if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
                 }
                 continue;
