@@ -123,7 +123,7 @@ inline std::string sha256_file(const std::string& path, bool* ok = nullptr) {
     std::ifstream f(path, std::ios::binary);
     if (!f) { if (ok) *ok = false; return ""; }
     Sha256 h;
-    std::array<uint8_t, 65536> buf{};
+    std::vector<uint8_t> buf(65536);
     while (f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size())) || f.gcount() > 0) {
         h.update(buf.data(), static_cast<size_t>(f.gcount()));
     }

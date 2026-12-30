@@ -1,6 +1,5 @@
 #pragma once
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cctype>
 #include <cstdint>
@@ -263,7 +262,7 @@ inline bool read_and_audit_zip(
             if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
                 err_out = "zlib inflateInit2 failed"; return false;
             }
-            std::array<uint8_t, 65536> chunk{};
+            std::vector<uint8_t> chunk(65536);
             int ret = Z_OK;
             uint64_t max_allowed = std::min<uint64_t>(e.uncomp_size, limits.max_single_file_bytes);
             e.data.clear();

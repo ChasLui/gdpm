@@ -84,6 +84,7 @@ def build_emxx_arguments(out_js_arg: str) -> list[str]:
         "-sENVIRONMENT=web,worker,node",
         "-sALLOW_MEMORY_GROWTH=1",
         "-sINITIAL_MEMORY=33554432",
+        "-sSTACK_SIZE=524288",
         "-sFORCE_FILESYSTEM=1",
         "-sNO_EXIT_RUNTIME=1",
         f"-sEXPORTED_FUNCTIONS={exported_fns}",

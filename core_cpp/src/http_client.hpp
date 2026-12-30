@@ -1,7 +1,6 @@
 #pragma once
 #include "sha256.hpp"
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -367,7 +366,7 @@ inline HttpResponse http_get(
                 return resp;
             }
             Sha256 hasher;
-            std::array<uint8_t, 65536> buf{};
+            std::vector<uint8_t> buf(65536);
             while (ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size())) || ifs.gcount() > 0) {
                 auto n = static_cast<size_t>(ifs.gcount());
                 if (resp.bytes_written + n > max_bytes) {
@@ -393,7 +392,7 @@ inline HttpResponse http_get(
             }
             resp.file_sha256 = hasher.hex();
         } else {
-            std::array<char, 65536> buf{};
+            std::vector<char> buf(65536);
             while (ifs.read(buf.data(), static_cast<std::streamsize>(buf.size())) || ifs.gcount() > 0) {
                 auto n = static_cast<size_t>(ifs.gcount());
                 if (resp.body.size() + n > max_bytes) {
