@@ -28,7 +28,7 @@ Run the fast static gate during iteration:
 python3 scripts/verify_local.py --static-only
 ```
 
-Run the full verification gate (Static audit + Release `T1–T82` + ASan/UBSan `T1–T82`) before opening or updating any Pull Request:
+Run the full verification gate (Static audit + Release `T1–T92` + ASan/UBSan `T1–T92`) before opening or updating any Pull Request:
 
 ```bash
 python3 scripts/verify_local.py
@@ -40,7 +40,7 @@ python3 scripts/verify_local.py
 - Maintain **7 C ABI exports** in `core_cpp/include/gdpm_c_api.h`.
 - Maintain **23 canonical `ERR_*` codes** aligned across `core_cpp/src/agent_support.hpp`, C++ core emissions, `skills/gdpm/references/error-remediation.md`, and `addons/gdpm/core/gdpm_result.gd`.
 - Maintain **10 MCP tools** (5 read-only), **5 MCP resources**, **4 MCP prompts**.
-- Zero extra runtime dependencies in `core_cpp/`, compiled strictly with `-Wall -Wextra -Werror`.
+- Zero extra third-party runtime dependencies in `core_cpp/` (links only system `zlib`, `libcurl`, and `dl`), compiled strictly with `-Wall -Wextra -Werror`.
 - Pin all GitHub Actions references to verified 40-character commit SHAs running on Node 24.
 - Never commit secrets, credentials, or personal machine paths.
 

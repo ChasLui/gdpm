@@ -10,6 +10,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 import build_pages_site  # noqa: E402
 import check_github_hygiene  # noqa: E402
+import generate_docs  # noqa: E402
 
 BASE_URL = "https://chaslui.github.io/gdpm"
 
@@ -215,9 +216,13 @@ def test_t82_pages_determinism_and_ssot_parity():
         assert invariants["mcp_resources"] == 5
         assert invariants["mcp_prompts"] == 4
         assert invariants["harnesses"] == 8
-        assert invariants["tests"] == 84, f"T82 expected 84 tests in api/ssot.json, got {invariants['tests']}"
+        expected_tests = sum(int(suite["count"]) for suite in generate_docs.extract_test_suites(REPO))
+        assert expected_tests >= 92, f"T82 expected at least 92 tests, got {expected_tests}"
+        assert invariants["tests"] == expected_tests, (
+            f"T82 expected {expected_tests} tests in api/ssot.json, got {invariants['tests']}"
+        )
 
-    print("[PASS] T82: GitHub Pages build determinism & SSOT API parity (84 tests, 8 harnesses)")
+    print(f"[PASS] T82: GitHub Pages build determinism & SSOT API parity ({expected_tests} tests, 8 harnesses)")
 
 
 def test_t83_wasm_playground_assets_and_verifier():
@@ -296,7 +301,7 @@ def test_t84_pages_i18n_en_and_zh_cn():
         out_dir = Path(tmp) / "site"
         build_pages_site.build_site(REPO, out_dir, BASE_URL)
         violations = build_pages_site.verify_built_site(out_dir, REPO)
-        assert not violations, f"T84 verify_built_site failed:\n" + "\n".join(violations)
+        assert not violations, "T84 verify_built_site failed:\n" + "\n".join(violations)
 
         ssot = json.loads((out_dir / "api" / "ssot.json").read_text(encoding="utf-8"))
         assert ssot.get("locales") == ["en", "zh-CN"]

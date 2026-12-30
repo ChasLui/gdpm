@@ -17,7 +17,7 @@
 | **方式 A：一次性引导脚本 / Release ZIP（纯插件模式）** | 个人开发者、开源项目、联网开发机 | 操作轻量，无需把内核源码提交至业务仓库（自动优先加载 `gdpm.gdextension`，缺失时回退纯 GDScript） | 新成员首次拉库或无缓存 CI 需先执行一次引导拉取 |
 | **方式 B：将 `addons/gdpm/` 作为受控 Vendored 内核提交至 Git** | 企业离线构建、强确定性 CI | `git clone` 后立即可用，零外部下载引导 | 业务仓库承载轻量内核，升级时通过一次提交同步全员 |
 | **方式 C：多语言包管理器接入（Rust / Node.js / Python / Golang / C#）** | 已有 Cargo / npm / pip / Go / NuGet 工具链的团队与 DCC 管线 | 直接 `cargo install gdpm-cli`、`npx @gdpm/core`、`pip install gdpm`、`go get <org>/gdpm-go` 或引入 `Gdpm.Bindings` NuGet，底层共享同一 C ABI 内核 | 依赖团队既有的对应语言生态 |
-| **方式 D：Docker / OCI 容器镜像** | 云原生 CI（GitHub/GitLab/K8s）、零宿主污染构建机 | 直接 `docker run ghcr.io/<org>/gdpm:slim ci-install`（`< 15 MB`）或使用 `gdpm:godot-4.7.2` 一步容器化完成两步法流水线 | 需挂载同卷 CAS 缓存以获零拷贝性能 |
+| **方式 D：Docker / OCI 容器镜像** | 云原生 CI（GitHub/GitLab/K8s）、零宿主污染构建机 | 直接 `docker run ghcr.io/<org>/gdpm:slim ci-install` 或使用 `gdpm:godot-4.7.2` 复合 CI 镜像 | 需挂载同卷 CAS 缓存以获零拷贝性能 |
 
 ### 1.1 推荐初始化流程
 
@@ -85,7 +85,7 @@ Godot 引擎自身会解析并消耗诸如 `--headless`、`--fullscreen`、`--pa
 
 ### 2.3 基线核心命令 `[基线规范]`
 
-以下 9 组命令对应核心技术方案直接确立的能力边界：
+以下 10 组命令对应核心技术方案直接确立的能力边界：
 
 | 命令与别名 | 核心职责 | 常用选项 |
 | --- | --- | --- |
@@ -112,7 +112,8 @@ Godot 引擎自身会解析并消耗诸如 `--headless`、`--fullscreen`、`--pa
 | `list`（别名 `ls`） | 展示当前项目已安装的所有依赖、锁定版本、注册表来源、链接类型与插件启用状态 | `gdpm list [--tree] [--json]` |
 | `outdated` | 对比 `godot-lock.json` 与远端注册表最新兼容版及最新主版本，标注 `godot_version` 兼容性 | `gdpm outdated [--json]` |
 | `override <pkg> <ver>` | 在根 `godot.json` 中写入或移除 `overrides` 冲突裁决条目（配合 Agent 自修复与 CLI 裁决工作流） | `gdpm override shared_math 2.1.0 [--remove]` |
-| `mcp` | 启动内建零依赖 MCP Server（JSON-RPC 2.0，供 IDE / AI Agent 直连，详见 [AI Agent 规范](./agent-integration.md)） | `gdpm mcp [--transport stdio\|http] [--read-only]` |
+| `search <query>` | 在已配置注册表中按名称或描述检索可用包并支持分页输出 | `--limit <n>`、`--cursor <n>`、`--json` |
+| `mcp` | 启动内建零依赖 MCP Server（stdio JSON-RPC 2.0，供 IDE / AI Agent 直连，详见 [AI Agent 规范](./agent-integration.md)） | `gdpm mcp [--read-only]` |
 | `schema` | 导出内置权威 JSON Schema（Draft 2020-12）或派生 TypeScript/Python 类型存根（详见 [JSON Schema 规范](./json-schema.md)） | `gdpm schema [--target <name\|all>] --format <jsonschema\|ts\|pyi> [--out <dir>]` |
 | `validate` | 离线校验 `godot.json`、`godot-lock.json` 或静态注册表索引并输出 RFC 6901 JSON Pointer 诊断 | `gdpm validate [files...] [--json]` |
 
@@ -288,7 +289,7 @@ flowchart TD
 
 ### 4.3 GitHub Actions 参考模板
 
-> 注：以下 YAML 为设计文档中的流水线参考模板（当前仓库处于文档阶段，尚未落盘实际 workflow 文件）。
+> 注：实际仓库 CI 配置见 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)（SHA 固定 Node 24 动作，`ubuntu-latest` + `macos-latest` 双平台矩阵）；以下 YAML 为面向业务 Godot 项目的流水线参考模板。
 
 ```yaml
 name: Godot 4.7.2 CI (gdpm)
@@ -361,7 +362,7 @@ jobs:
 
 面向 Kubernetes / GitLab Runner / Docker BuildKit 环境，规划提供两类多架构（`linux/amd64`、`linux/arm64`）官方镜像变体：
 
-- **`ghcr.io/<org>/gdpm:slim`**（基于 `scratch`/`distroless`，体积 `< 15 MB`）：由于静态链接 C++ 核心直接调用 OS 系统调用且**零 `/bin/sh` 依赖**，可安全运行于无 Shell 的 `scratch` 镜像（内嵌 Mozilla CA 根证书包并支持 `SSL_CERT_FILE`），适合 CI Step 1 极速拉取依赖或作为 `--read-only` 沙箱化 MCP 容器运行。
+- **`ghcr.io/<org>/gdpm:slim`**（基于 `debian:bookworm-slim`，非 root `UID 10001`）：包含 `gdpm`、`gdx`、`libgdpm_core.so` 与 `gdpm_c_api.h`，链接系统 `libcurl4`/`zlib1g`，适合 CI Step 1 拉取依赖或作为 `--read-only` MCP 容器运行。
 - **`ghcr.io/<org>/gdpm:godot-4.7.2`**（及 `godot-4.7.2-mono` 变体）：预装 Godot 4.7.2 无头二进制与 `gdpm`（可选 `libgodot`），单容器即可依次完成两步法 `ci-install` → `godot --headless --import` → 自动化测试与导出。
 - **同卷 CAS 挂载、UID 对齐与安全约束**：推荐通过宿主命名卷或 BuildKit `--mount=type=cache,target=/cache/gdpm-store` 持久化 CAS；挂载宿主机目录时应使用 `--user $(id -u):$(id -g)` 对齐运行 UID（避免默认 `UID 10001` 与宿主机目录触发 `EACCES` 或 `ERR_STORE_PERMISSION_UNSAFE`）；若 `/workspace` 与 `/cache/gdpm-store` 处于不同挂载点或 OverlayFS 跨层边界，内核自动检测并安全降级为 `copy`；私有源凭据必须通过运行时环境变量或 BuildKit `--mount=type=secret` 注入，严禁写入镜像层。
 

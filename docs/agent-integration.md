@@ -16,7 +16,7 @@ flowchart TD
     Agent["AI Agent / 编排器 (IDE / CLI / CI / Cloud)"] --> ModeSelect{"按任务形态选择接入层"}
 
     ModeSelect -->|"单步终端操作"| AgentCLI["1. Agent-First CLI (--json / --dry-run / remediation)"]
-    ModeSelect -->|"工具协议直连"| MCPServer["2. 内建 MCP Server (gdpm mcp --transport stdio/http)"]
+    ModeSelect -->|"工具协议直连"| MCPServer["2. 内建 MCP Server (gdpm mcp --transport stdio)"]
     ModeSelect -->|"规范化工作流引导"| SkillPkg["3. 标准 Agent Skill (skills/gdpm/SKILL.md)"]
     ModeSelect -->|"多步复合筛选与批处理"| CodeMode["4. Code Mode (TS/Python/Rust SDK + gdpm schema + WASM 沙箱)"]
 
@@ -25,7 +25,7 @@ flowchart TD
     CodeMode --> CABI
     SkillPkg -.->|"指导精准调用"| AgentCLI
     SkillPkg -.->|"指导安全编排"| MCPServer
-    SkillPkg -.->|"指导零幻觉脚本"| CodeMode
+    SkillPkg -.->|"指导强类型脚本"| CodeMode
 
     CABI --> Guard["统一安全与事务闸口 (plan_hash 两阶段提交 / auto_enable:false / 凭据脱敏)"]
 ```
@@ -33,7 +33,7 @@ flowchart TD
 | 接入形态 | 适用场景 | Token 效率与延迟 | 核心能力 |
 | --- | --- | --- | --- |
 | **1. Agent-First CLI** | 任意具备 Shell 能力的 Agent | 中（依赖 `--fields`/`--limit` 裁剪） | 零交互挂起、单对象 `--json` 信封、全命令 `--dry-run`、结构化 `remediation` 自修复建议 |
-| **2. 内建 MCP Server** | 支持 Model Context Protocol 的 IDE / Agent | 高（按需拉取 Resources + 精简 10 工具） | 无运行时 C++ 二进制内建 `gdpm mcp`（冷启动 `< 10 ms`），支持 `--read-only` 与 `plan_hash` 两阶段提交 |
+| **2. 内建 MCP Server** | 支持 Model Context Protocol 的 IDE / Agent | 高（按需拉取 Resources + 精简 10 工具） | 无运行时 C++ 二进制内建 `gdpm mcp`（stdio JSON-RPC 2.0），支持 `--read-only` 与 `plan_hash` 两阶段提交 |
 | **3. Agent Skill（`SKILL.md`）** | 需要遵循团队最佳实践与避坑指南的通用 Agent | 极高（渐进式披露，正文 `< 200` 行） | 封装 Godot 4.7.2 已知 Issue 规避、扁平冲突解决、`overrides` 与两步无头 CI 标准流程 |
 | **4. Code Mode（编程式编排）** | 批量升级筛选、依赖审计、多仓库治理等复杂任务 | **最高（10+ 轮往返压缩为 1 次脚本执行）** | 通过 `gdpm schema` 导出 `.d.ts`/`.pyi`/JSON Schema，直接用 Python/TS/Rust/WASM SDK 编排并仅返回精简摘要 |
 
@@ -80,7 +80,7 @@ flowchart TD
 
 ## 3. 第二层：内建 MCP Server 规范（`gdpm mcp`）
 
-无运行时 C++ 二进制内建轻量 MCP（Model Context Protocol，JSON-RPC 2.0）服务端，无需安装 Node.js 或 Python 即可启动（冷启动 `< 10 ms`）：
+C++20 原生二进制内建 MCP（Model Context Protocol，JSON-RPC 2.0）stdio 服务端，无需安装 Node.js 或 Python 即可启动：
 
 ```bash
 # 本地 IDE / Agent 标准 stdio 模式
@@ -99,7 +99,7 @@ gdpm mcp --project /path/to/godot-project --read-only
 | `gdpm_inspect` | `readOnlyHint: true` | 单次调用返回项目 `godot.json`、锁文件对齐状态、宿主 Godot 版本/`engine_flavor`、已弹出包与 CAS 健康摘要 |
 | `gdpm_search` | `readOnlyHint: true` | 按关键词、`godot_version`、`engine_flavor` 分页检索已配置注册表 |
 | `gdpm_outdated` | `readOnlyHint: true` | 检查可升级的兼容版本与主版本变更 |
-| `gdpm_plan` | `readOnlyHint: true` | 针对 `install`/`add`/`update`/`remove` 执行求解、风险文件静态扫描（`@tool`/`EditorPlugin`/`.gdextension`/`executable_paths`）并返回唯一 `plan_hash` |
+| `gdpm_plan` | `readOnlyHint: true` | 针对 `install`/`update`/`remove` 执行求解、风险文件静态扫描（`@tool`/`EditorPlugin`/`.gdextension`/`executable_paths`）并返回唯一 `plan_hash` |
 | `gdpm_store_status` | `readOnlyHint: true` | 查看同卷 CAS 路径、去重率、活跃项目数与可回收估算 |
 | `gdpm_apply` | `idempotentHint: true` | **必须携带 `gdpm_plan` 返回的 `plan_hash`** 执行原子落盘（防规划到执行期间的 TOCTOU 漂移），默认保持 `auto_enable: false` |
 | `gdpm_eject` | `destructiveHint: false` | 解除指定包硬链接转为本地可写副本并写入 `.godot_pm/ejected.json` |
@@ -139,7 +139,7 @@ gdpm mcp --project /path/to/godot-project --read-only
 提供轻量只读资源 URI，避免 Agent 反复执行命令或整文件读取数千行锁文件：
 
 - `gdpm://project/manifest` — 规范化后的 `godot.json`
-- `gdpm://project/lockfile-summary` — 仅含包名、版本、来源与依赖边（**自动省略冗长 `files` 哈希表**，Token 节省 95%+）
+- `gdpm://project/lockfile-summary` — 仅含包名、版本、来源与依赖边（**自动省略冗长 `files` 哈希表**，显著缩减上下文体积）
 - `gdpm://project/health` — 锁漂移、缺失包、`ejected` 状态与引擎版本兼容性诊断
 - `gdpm://store/status` — 同卷 CAS 状态与链接能力探测结果
 - `gdpm://errors/catalog` — 23 个全局稳定错误码与修复映射表
@@ -148,7 +148,7 @@ gdpm mcp --project /path/to/godot-project --read-only
 
 ## 4. 第三层：标准 Agent Skill 规范（`skills/gdpm/`）
 
-仓库规划随 `gdpm` 分发一套跨平台标准 Agent Skill 包（兼容 Gemini / Claude Code / Cursor / OpenAI Agents Skills 规范），采用**渐进式披露（Progressive Disclosure）**结构：
+仓库随 `gdpm` 分发一套跨平台标准 Agent Skill 包（兼容 Antigravity / Claude Code / Codex / Gemini CLI / Oh My Pi / Pi），采用**渐进式披露（Progressive Disclosure）**结构：
 
 ```text
 skills/gdpm/
@@ -171,21 +171,20 @@ skills/gdpm/
 
 在批量依赖治理（例如“扫描 12 个依赖中所有仅补丁升级且不含新增 `@tool` 脚本的包并批量更新”）中，传统 Tool Calling 需要十余次 LLM 往返且中间结果会污染上下文。借助一核十一端架构的 **Python (`gdpm`) / Node.js-TS (`@gdpm/core`) / Rust (`gdpm-rs`) / Golang (`gdpm-go`) / WASM / Docker** 绑定与容器分发，`gdpm` 原生支持 **Code Mode**：
 
-1. **自描述类型契约（零幻觉代码生成）**：
-   - 提供 `gdpm schema --format <jsonschema|ts|pyi>` 命令，直接输出当前版本权威的 JSON Schema、TypeScript `.d.ts` 或 Python `.pyi` 类型存根，供 Agent 在编写编排脚本前一键注入精确类型定义。
+1. **自描述类型契约（强类型代码生成）**：
+   - 提供 `gdpm schema --format <jsonschema|ts|pyi>` 命令，直接输出当前版本权威的 JSON Schema、TypeScript `.d.ts` 或 Python `.pyi` 类型存根，供 Agent 在编写编排脚本前获取精确类型定义。
 2. **单脚本复合事务与本地过滤**：
    - Agent 在 1 段短脚本内直接调用强类型 SDK 完成“查询 → 过滤 → 规划 → 审计风险 → 按 `plan_hash` 应用 → 校验”，只向 LLM 返回精简的 JSON 汇总结果：
 
      ```python
-     # Code Mode 调用示例（完整可运行配方见 skills/gdpm/references/codemode-recipes.md）
-     import gdpm
-     ctx = gdpm.Context(project=".")
-     candidates = [p.name for p in ctx.outdated().data if p.is_patch_only]
-     plan = ctx.plan_update(candidates)
-     safe = [p.pkg_id for p in plan.packages if not p.risk_files]
-     if safe:
-         res = ctx.apply(ctx.plan_update(safe).plan_hash)
-         print(res.summary_json())  # 仅向 Agent 返回几十字节摘要
+     from gdpm import GdpmClient
+     with GdpmClient(project=".") as client:
+         res = client.plan_and_apply(
+             mode="update",
+             allow_tool_scripts=False,
+             allow_requires_editor=False,
+         )
+         print(res["ok"], res.get("exit_code"))
      ```
 
 3. **沙箱化 Code Mode 与容器化隔离（WASM / WASI & Docker）**：

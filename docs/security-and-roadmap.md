@@ -172,7 +172,7 @@ flowchart LR
 
 | 核心交付物 | 对应模块 | 关键技术要点 |
 | --- | --- | --- |
-| 多语言 SDK、嵌入式 `libgodot`、WASM 与 Docker 容器 | `bindings/*`, `targets/*`, `docker/` | 交付 Rust（`gdpm-rs`）、Node.js（`@gdpm/core` N-API）、Python（`gdpm` wheel）、Golang（`gdpm-go` `cgo`+`wazero`）绑定；`libgodot` 单实例进程内托管；`gdpm.wasm`（Web OPFS + WASI）；多架构 Docker OCI 镜像（`slim` + `godot-4.7.2`） |
+| 多语言 SDK、嵌入式 `libgodot`、WASM 与 Docker 容器 | `bindings/*`, `targets/*`, `docker/` | 交付 Rust（手工 C ABI `bindings/rust/`）、Node.js（CLI 桥接 `bindings/nodejs/`）、Python（`ctypes` `bindings/python/`）、Golang（`cgo` + `!cgo` 存根 `bindings/go/`）、C#（P/Invoke `bindings/csharp/`）；`libgodot` 符号探测；`gdpm.wasm`（Web OPFS 演练场）；非 root 多阶段 Docker 镜像（`debian:bookworm-slim` 与 Godot 4.7.2 无头 CI 镜像） |
 | 标准化两步法 CI/CD 与十一端一致性矩阵 | `cli`, CI 矩阵 | 固化 `ci-install` -> `godot --headless --import` -> test -> `export-prepare` -> `--export-release` 与容器化 CI 模板（规避 #123343），通过 11 端 Cross-Runtime Conformance 套件校验字节级一致 |
 | CAS 存储运维三件套与导出解引用 | `cas_store`, `linker`, `cli` | `store status`/`verify`/`prune`（Reflink+Hardlink 可达性 GC + 10 分钟保护窗口）；`gdpm export-prepare`（防 macOS #109075 与大小写 #119526） |
 | 官方生态兼容与桥接适配器 | `registry` | 上线旧版官方 Asset Library（`https://godotengine.org/asset-library/api`）存量兼容适配器；支持在 GitHub 静态索引中桥接新版 Asset Store URL 并补全依赖与哈希；持续追踪 `store.godotengine.org/api/v1` Beta 接口修复与公开 JSON API 文档进展，就绪后平滑切换原生适配器 |
@@ -199,8 +199,8 @@ flowchart LR
 | **RFC-05** | 全新 Godot 4.7.2 项目的 `addons/gdpm/` 引导安装与自举安全 | [CLI 规范与 CI/CD](./cli-and-ci.md) | 仓库洁净度 vs CI 零外部引导确定性；编辑器内自更新风险 | 提供一次性引导下载（方式 A）与 Vendored 提交（方式 B，企业/CI 推荐），`.gitignore` 模板清晰区分两者；禁止在编辑器内热升级 `gdpm` 自身 | 已确认 |
 | **RFC-06** | `EditorPlugin` GUI 布局与安装前审阅交互细节 | [CLI 规范与 CI/CD](./cli-and-ci.md) | 底部面板 vs 侧边栏；可勾选文件树与确定性锁文件一致性 | 主界面采用底部 4-Tab 面板；新增/升级第三方包强制弹出文件树审阅框且默认关闭启用，取消勾选的排除项同步写入 `godot.json` 的 `exclude` 与 `godot-lock.json` 的 `extraction.exclude` | 已确认 |
 | **RFC-07** | 一核十一端多入口架构（C++ 无运行时二进制 / Rust / Node.js / Python / Golang / C# `Godot_mono` / Godot C++ GDExtension / `libgodot` / WASM / Docker / 纯 GDScript） | [总体架构](./architecture.md)、[核心模块接口契约](./module-contracts.md) | 多语言与容器生态覆盖 vs 避免重复实现与协议漂移；原生/容器/WASM 供应链与沙箱边界 | 以同源 C++20 `libgdpm_core` + 稳定 C ABI（`gdpm_c_api.h`）统一支撑前 10 端（含 Go `cgo`/`wazero` 双模、`libgodot` 进程内托管与非 root 只读 Docker OCI 镜像），以 100% 协议对等纯 GDScript 兜底第 11 端；原生二进制与镜像强制附带 SHA-256/SBOM/签名，容器遵循非 root + `--cap-drop=ALL` + 零凭据落层，并通过十一端一致性套件保证字节级一致 | 已确认 |
-| **RFC-08** | AI Agent 友好接入体系（Agent-First CLI / 内建 MCP Server / `SKILL.md` / Code Mode） | [AI Agent 友好架构规范](./agent-integration.md)、[CLI 规范](./cli-and-ci.md) | Agent 自治编排效率 vs 上下文膨胀与越权执行风险 | CLI 强制非 TTY 零挂起 + `--fields`/`--limit`/`--dry-run` + `remediation`；C++ 二进制内建 `gdpm mcp`（10 工具 + 按需 Resources + `plan_hash` 两阶段提交 + `--read-only`）；分发渐进式 `skills/gdpm/SKILL.md`；通过 `gdpm schema` 导出 `.d.ts`/`.pyi`/JSON Schema 赋能 Code Mode（支持 WASI 沙箱隔离），严禁绕过 `auto_enable: false` 与凭据脱敏 | 已确认 |
+| **RFC-08** | AI Agent 友好接入体系（Agent-First CLI / 内建 MCP Server / `SKILL.md` / Code Mode） | [AI Agent 友好架构规范](./agent-integration.md)、[CLI 规范](./cli-and-ci.md) | Agent 自治编排效率 vs 上下文膨胀与越权执行风险 | CLI 强制非 TTY 零挂起 + `--fields`/`--limit`/`--dry-run` + `remediation`；C++ 二进制内建 `gdpm mcp`（10 工具 + 按需 Resources + `plan_hash` 两阶段提交 + `--read-only`）；分发渐进式 `skills/gdpm/SKILL.md`；通过 `gdpm schema` 导出 `.d.ts`/`.pyi`/JSON Schema 支持 Code Mode（严禁绕过 `auto_enable: false` 与凭据脱敏） | 已确认 |
 
-### 编码启动就绪状态
+### 工程实现与验收状态
 
-上述 8 项 RFC 及跨文档审查修订项已全部确认并合入规范文档，可按 [§3.2 Phase 1](#32-phase-1mvp-核心与-github-仓库直连) 推进后续工程脚手架与源码实现。
+上述 8 项 RFC 已合入代码库与文档，并通过 `python3 scripts/verify_local.py`（静态审计、Release `T1–T92` 与 ASan/UBSan `T1–T92`）校验。

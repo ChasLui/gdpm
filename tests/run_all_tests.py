@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Comprehensive end-to-end & security gate test suite for gdpm & gdx."""
-import hashlib
+import contextlib
 import http.server
 import json
 import os
@@ -41,9 +41,15 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
         pass
 
 
+class ReusableTCPServer(socketserver.TCPServer):
+    allow_reuse_address = True
+
+
 def start_http_server(directory: Path):
-    handler = lambda *a, **kw: QuietHandler(*a, directory=str(directory), **kw)
-    httpd = socketserver.TCPServer(("localhost", 0), handler)
+    def handler(*args, **kwargs):
+        return QuietHandler(*args, directory=str(directory), **kwargs)
+
+    httpd = ReusableTCPServer(("localhost", 0), handler)
     port = httpd.server_address[1]
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
@@ -54,7 +60,7 @@ def main():
     assert GDPM_BIN.exists(), f"Missing {GDPM_BIN}"
     assert GDX_BIN.exists(), f"Missing {GDX_BIN}"
 
-    with tempfile.TemporaryDirectory(prefix="gdpm_test_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="gdpm_test_") as tmp, contextlib.ExitStack() as cleanup_stack:
         tmp_path = Path(tmp)
         store_dir = tmp_path / "cas_store"
         proj = tmp_path / "game_proj"
@@ -120,7 +126,10 @@ def main():
         make_test_zip(reg_dir / "bad_case.zip", [("pkg-1.0.0/Foo.gd", b"a", 0o100644), ("pkg-1.0.0/foo.gd", b"b", 0o100644)])
         make_test_zip(reg_dir / "bad_link.zip", [("pkg-1.0.0/link", b"outside_target", 0o120777)])
 
-        base_url = f"file://{reg_dir.as_posix()}"
+        httpd, http_port = start_http_server(reg_dir)
+        cleanup_stack.callback(httpd.server_close)
+        cleanup_stack.callback(httpd.shutdown)
+        base_url = f"http://localhost:{http_port}"
         (reg_dir / "index.json").write_text(json.dumps({
             "index_version": 1,
             "name": "local-test-registry",
@@ -540,14 +549,21 @@ def main():
                 'Console.WriteLine(json); return code;\n'
             )
             env_cs = os.environ.copy()
-            env_cs["GDPM_CORE_LIB"] = str(REPO / "build" / ("libgdpm_core.dylib" if sys.platform == "darwin" else "libgdpm_core.so"))
-            env_cs["TEST_PROJECT"] = str(proj)
-            cp_cs = subprocess.run(
-                ["dotnet", "run", "--nologo", "-v", "q",
-                 "-p:BaseIntermediateOutputPath=/tmp/gdpm_cs_run_obj/",
-                 "-p:BaseOutputPath=/tmp/gdpm_cs_run_bin/"],
-                cwd=cs_dir, env=env_cs, capture_output=True, text=True
+            core_lib_name = (
+                "libgdpm_core.dylib" if sys.platform == "darwin"
+                else ("gdpm_core.dll" if sys.platform == "win32" else "libgdpm_core.so")
             )
+            env_cs["GDPM_CORE_LIB"] = str(BUILD_DIR / core_lib_name)
+            env_cs["TEST_PROJECT"] = str(proj)
+            with tempfile.TemporaryDirectory(prefix="gdpm_cs_run_") as cs_tmp:
+                cs_obj = Path(cs_tmp) / "obj"
+                cs_bin = Path(cs_tmp) / "bin"
+                cp_cs = subprocess.run(
+                    ["dotnet", "run", "--nologo", "-v", "q",
+                     f"-p:BaseIntermediateOutputPath={cs_obj.as_posix()}/",
+                     f"-p:BaseOutputPath={cs_bin.as_posix()}/"],
+                    cwd=cs_dir, env=env_cs, capture_output=True, text=True
+                )
             assert cp_cs.returncode == 0, f"C# P/Invoke run failed: {cp_cs.stdout} {cp_cs.stderr}"
             cs_env = json.loads(cp_cs.stdout.strip().splitlines()[-1])
             assert cs_env["data"]["manifest_hash"] == cli_env["data"]["manifest_hash"]

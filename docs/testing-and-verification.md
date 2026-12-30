@@ -1,9 +1,9 @@
-# 测试策略、跨平台验证与百倍性能基准矩阵（Testing & Verification）
+# 测试策略、跨平台验证与性能基准矩阵（Testing & Verification）
 
 > 本文档属于 **`gdpm` & `gdx`（Godot 4.7.2 包管理方案）** 架构设计文档集。返回总览：[README.md](../README.md) · [文档中心](./README.md)。
 > 相关文档：[总体架构](./architecture.md) · [清单与依赖解析](./manifests-and-resolution.md) · [CAS 存储与链接引擎](./storage-and-linking.md) · [多注册表适配器](./registries.md) · [临时工具运行器 `gdx`](./gdx-runner.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [安全边界与实施路线](./security-and-roadmap.md) · [高性能架构](./performance.md) · [核心模块接口契约](./module-contracts.md)
 
-本文定义 `gdpm` 与 `gdx` 的**分层测试体系、安全边界与故障注入用例集、跨平台操作系统矩阵、以及百倍性能回归基准**（已通过 `scripts/verify_local.py` 与 `tests/` 中的 `T1–T70` 持续验证）。测试体系覆盖 C++20 原生单测/基准、十一端一致性套件，以及 Godot 4.7.2 无头模式（`godot --headless --script ...`）端到端测试，均可在离线本地或标准 CI 中全自动执行。
+本文定义 `gdpm` 与 `gdx` 的**分层测试体系、安全边界与故障注入用例集、跨平台操作系统矩阵、以及性能回归基准**（已通过 `scripts/verify_local.py` 与 `tests/` 中的 `T1–T92` 持续验证）。测试体系覆盖 C++20 原生单测/基准、十一端一致性套件，以及 Godot 4.7.2 无头模式（`godot --headless --script ...`）端到端测试，均可在离线本地或标准 CI 中全自动执行。
 
 ---
 
@@ -52,15 +52,15 @@
 
 ---
 
-## 4. 百倍性能回归基准规范（Performance Benchmarks）
+## 4. 性能回归基准规范（Performance Benchmarks）
 
-构建标准化本地基准夹具（Fixture：**15 个合成插件、共 2,500 个文件、总计 180 MB**，含 `.gd`/`.tscn`/`.png`/`.bin`），在 GitHub Actions 标准 Runner（Linux / macOS APFS / Windows NTFS）上采集并监控以下 P95 指标：
+`T20` 强制门禁校验 `BM-01 <= 50 ms` 与 `BM-02 <= 80 ms`。其余场景为典型中型项目的设计预算目标：
 
-| 基准项 | 测量范围 | 纯 GDScript 门禁（P95） | C++20 原生核心门禁（P95） | 退化告警线 |
+| 基准项 | 测量范围 | 纯 GDScript 目标（P95） | C++20 原生核心目标 / 门禁（P95） | 退化告警线 |
 | --- | --- | :---: | :---: | :---: |
-| **BM-01 热安装短路** | 已物化项目再次执行 `gdpm install` | `<= 80 ms` | **`<= 10 ms`** | `> 150 ms`（GDScript）/ `> 25 ms`（C++） |
-| **BM-02 CAS 命中温装** | 清空 `res://addons/`，CAS 100% 命中，物化 2,500 文件 | APFS `<= 300 ms`；Linux `<= 400 ms`；Win `<= 600 ms` | **全平台 `<= 80 ms`** | `> 1,200 ms` / `> 200 ms` |
-| **BM-03 冷装解压入库** | 180 MB / 2,500 文件本地 ZIP 并行解压 + SHA-256 + CAS 入库 + 批量只读 | `<= 1,000 ms`（4 核+） | **`<= 300 ms`**（硬件 SHA-256 + `libdeflate`） | `> 2,500 ms` / `> 700 ms` |
+| **BM-01 热安装短路** | 已物化项目再次执行 `gdpm install` | `<= 80 ms` | **`<= 50 ms`（`T20` 强制）** | `> 150 ms`（GDScript）/ `> 50 ms`（C++） |
+| **BM-02 CAS 命中温装** | 清空 `res://addons/`，CAS 100% 命中物化 | APFS `<= 300 ms`；Linux `<= 400 ms`；Win `<= 600 ms` | **`<= 80 ms`（`T20` 强制）** | `> 1,200 ms` / `> 80 ms` |
+| **BM-03 冷装解压入库** | 本地 ZIP 流式解压 + SHA-256 + CAS 入库 + 批量只读 | `<= 1,000 ms`（4 核+） | 视磁盘与 CPU 吞吐（未设为 CI 阻断阈值） | 人工回归对比 |
 | **BM-04 索引与二进制缓存加载** | 含 50,000 CAS 对象与 1,000 包静态索引加载 | `.bin` 命中 `<= 25 ms` | **`.mmap` 零拷贝 `<= 2 ms`** | `> 100 ms` / `> 10 ms` |
 | **BM-05 并行 `store verify`** | 校验 10,000 对象（~2 GB）CAS | `--fast <= 250 ms`；全量 `<= 2,500 ms` | **`--fast <= 60 ms`；全量 `<= 1,000 ms`** | `> 5,000 ms` / `> 2,000 ms` |
 | **BM-06 `gdx` 热直达开销** | 对比薄壳命中 `fast_index.tsv` / `libgodot` vs 直接 `godot --headless --script` | 额外调度开销 `<= 20 ms` | **`libgodot` 进程内托管 `<= 50 ms` 总启动** | `> 50 ms` 调度开销 |
@@ -71,17 +71,17 @@
 
 仓库 CI（`.github/workflows/ci.yml`）与本地门禁（`scripts/verify_local.py`）覆盖以下操作系统与十一端一致性矩阵：
 
-- **OS 矩阵**：`ubuntu-latest`（ext4 + 模拟跨挂载点）、`macos-latest`（APFS CoW Reflink）、`windows-latest`（NTFS 普通非提权用户 + PowerShell 5.1 控制台版 `*_console.exe`）。
+- **CI 实际 OS 矩阵**：当前 `.github/workflows/ci.yml` 运行 `ubuntu-latest` 与 `macos-latest`；Windows NTFS 路径（`CreateHardLinkW` / Junction / `*_console.exe`）已在源码中以 `#if defined(_WIN32)` 守卫，但尚未纳入自动 CI 矩阵实测。
 - **引擎基线**：固定 `Godot 4.7.2-stable` 标准版与 `Godot_mono`（.NET）无头二进制，以及可选 `libgodot` 共享库。
 - **十一端一致性套件（Cross-Runtime Conformance Suite）**：使用同一组测试夹具（含菱形冲突、跨源冲突、`engine_flavor: "mono"` 过滤、`exclude`、安全拦截 `SEC-01`–`SEC-14`），分别通过以下 11 种入口执行并断言 **三项硬性一致**：
   1. 无运行时 C++ 二进制 CLI（`gdpm`）
   2. Godot C++ GDExtension（`GdpmCore`）
   3. `libgodot` 嵌入式宿主（进程内预导入 & `gdx`）
   4. C# `Godot_mono`（`Gdpm.Bindings` + `.csproj` 协同）
-  5. Rust crate（`gdpm-rs`）
-  6. Node.js（`@gdpm/core` N-API 及 WASM 回退模式）
-  7. Python wheel（`gdpm`，含多线程释放 GIL 压测）
-  8. Golang module（`gdpm-go`，覆盖 `cgo` 原生与 `CGO_ENABLED=0` `wazero` 双路径）
+  5. Rust crate（`bindings/rust/` 手工 C ABI 封装）
+  6. Node.js（`bindings/nodejs/` ESM CLI 桥接）
+  7. Python 包（`bindings/python/` `ctypes` 封装）
+  8. Go module（`bindings/go/`，`cgo` 原生与 `!cgo` 存根双路径）
   9. WASM（WASI Preview 2 + 浏览器 Web Worker / OPFS）
   10. Docker / OCI 容器（`gdpm:slim` 与 `gdpm:godot-4.7.2`，断言非 root、只读根文件系统与 OverlayFS 跨层降级正确）
   11. 纯 GDScript 兜底内核（`godot --headless --script res://addons/gdpm/cli.gd`）

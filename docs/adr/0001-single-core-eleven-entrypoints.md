@@ -14,7 +14,7 @@ Godot 4.7.2 teams operate across heterogeneous environments: headless CI runners
 
 Adopt a **single zero-dependency C++20 core (`libgdpm_core`)** paired with a **7-function versioned C ABI (`core_cpp/include/gdpm_c_api.h`)** using opaque handles (`gdpm_ctx_t`) and JSON envelope exchange (`gdpm_exec_command`), complemented by a protocol-equivalent **Pure GDScript fallback (`addons/gdpm/`)**:
 
-- Native CLI (`gdpm`, `gdx`), GDExtension, `libgodot` host, C# (`Godot_mono`), Rust (`gdpm-rs`), Node.js (`@gdpm/core`), Python (`gdpm`), Go (`gdpm-go` via `cgo` or `wazero`), WASM/WASI, and OCI Docker images all delegate to the same core logic.
+- Native CLI (`gdpm`, `gdx`), GDExtension, `libgodot` host, C# (`Godot_mono`), Rust (`bindings/rust/`), Node.js (`bindings/nodejs/`), Python (`bindings/python/`), Go (`bindings/go/` via `cgo` or `!cgo` stub), WASM, and OCI Docker images all delegate to the same core logic or CLI contract.
 - Pure GDScript implements the exact same manifest, lockfile, schema, and error contracts for platforms without prebuilt native binaries.
 
 ## Consequences
@@ -24,5 +24,5 @@ Adopt a **single zero-dependency C++20 core (`libgdpm_core`)** paired with a **7
 
 ## Verification
 
-- `scripts/verify_local.py` enforces 7 C ABI exports in `core_cpp/include/gdpm_c_api.h`, binding symbol parity across C#/Rust/Go/Python/Node.js, Release + ASan/UBSan builds, and cross-runtime tests (`T1–T70`).
+- `scripts/verify_local.py` enforces 7 C ABI exports in `core_cpp/include/gdpm_c_api.h`, binding symbol parity across C#/Rust/Go/Python/Node.js, Release + ASan/UBSan builds, and cross-runtime tests (`T1–T92`).
 - Detailed specification: [System Architecture](../architecture.md) and [Module Contracts](../module-contracts.md).
