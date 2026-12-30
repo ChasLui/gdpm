@@ -3,8 +3,9 @@
 package gdpm
 
 /*
-#cgo CFLAGS: -I../../core_cpp/include
-#cgo LDFLAGS: -L../../build -lgdpm_core -Wl,-rpath,${SRCDIR}/../../build
+#cgo CFLAGS: -I${SRCDIR}/../../core_cpp/include
+#cgo LDFLAGS: -L${SRCDIR}/../../build -lgdpm_core
+#cgo !windows LDFLAGS: -Wl,-rpath,${SRCDIR}/../../build
 #include <stdlib.h>
 #include "gdpm_c_api.h"
 */
@@ -13,11 +14,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
+	"sync"
 	"unsafe"
 )
 
 type Client struct {
-	ctx *C.gdpm_ctx_t
+	mu     sync.Mutex
+	ctx    *C.gdpm_ctx_t
+	closed bool
 }
 
 func AbiVersion() uint32 {
@@ -25,7 +30,35 @@ func AbiVersion() uint32 {
 }
 
 func CoreVersion() string {
-	return C.GoString(C.gdpm_core_version())
+	ptr := C.gdpm_core_version()
+	if ptr == nil {
+		return ""
+	}
+	return C.GoString(ptr)
+}
+
+func makeErrorEnvelope(command string, exitCode int32, errCode string, message string) (int32, string) {
+	envelope := map[string]any{
+		"schema_version": 1,
+		"command":        command,
+		"gdpm_version":   CoreVersion(),
+		"ok":             false,
+		"exit_code":      exitCode,
+		"duration_ms":    0,
+		"data":           nil,
+		"warnings":       []string{},
+		"error": map[string]any{
+			"code":        errCode,
+			"message":     message,
+			"context":     map[string]any{},
+			"remediation": []any{},
+		},
+	}
+	raw, err := json.Marshal(envelope)
+	if err != nil {
+		return exitCode, `{"schema_version":1,"command":"unknown","gdpm_version":"0.1.0","ok":false,"exit_code":2,"duration_ms":0,"data":null,"warnings":[],"error":{"code":"ERR_INVALID_ARGS","message":"envelope marshal error","context":{},"remediation":[]}}`
+	}
+	return exitCode, string(raw)
 }
 
 func NewClient(configJSON string) (*Client, error) {
@@ -34,30 +67,59 @@ func NewClient(configJSON string) (*Client, error) {
 	}
 	cCfg := C.CString(configJSON)
 	defer C.free(unsafe.Pointer(cCfg))
-	return &Client{ctx: C.gdpm_ctx_create(cCfg)}, nil
+	ctx := C.gdpm_ctx_create(cCfg)
+	if ctx == nil {
+		return nil, fmt.Errorf("gdpm_ctx_create returned nil")
+	}
+	return &Client{ctx: ctx}, nil
 }
 
 func (c *Client) ExecCommand(ctx context.Context, reqJSON string) (int32, string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.ctx == nil {
+		return makeErrorEnvelope("unknown", 2, "ERR_INVALID_ARGS", "client is closed")
+	}
 	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			C.gdpm_cancel(c.ctx)
-		case <-done:
-		}
-	}()
+	var wg sync.WaitGroup
+	if ctx != nil && ctx.Done() != nil {
+		wg.Add(1)
+		go func(nativeCtx *C.gdpm_ctx_t) {
+			defer wg.Done()
+			select {
+			case <-ctx.Done():
+				C.gdpm_cancel(nativeCtx)
+			case <-done:
+			}
+		}(c.ctx)
+	}
 	cReq := C.CString(reqJSON)
-	defer C.free(unsafe.Pointer(cReq))
 	res := C.gdpm_exec_command(c.ctx, cReq, nil, nil)
+	C.free(unsafe.Pointer(cReq))
 	close(done)
+	wg.Wait()
 	defer C.gdpm_result_free(&res)
+	if res.json_envelope == nil {
+		code := int32(res.exit_code)
+		if code == 0 {
+			code = 1
+		}
+		return makeErrorEnvelope("unknown", code, "ERR_FS_IO_FAILED", "native core returned nil json_envelope")
+	}
+	if uint64(res.json_len) > math.MaxInt32 {
+		return makeErrorEnvelope("unknown", 1, "ERR_FS_IO_FAILED", "native response exceeds Go C.int limit")
+	}
 	return int32(res.exit_code), C.GoStringN(res.json_envelope, C.int(res.json_len))
 }
 
 func (c *Client) execPayload(ctx context.Context, payload map[string]any) (int32, string) {
+	cmd, _ := payload["command"].(string)
+	if cmd == "" {
+		cmd = "unknown"
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return 2, fmt.Sprintf(`{"schema_version":1,"ok":false,"exit_code":2,"error":{"code":"ERR_INVALID_ARGS","message":%q}}`, err.Error())
+		return makeErrorEnvelope(cmd, 2, "ERR_INVALID_ARGS", err.Error())
 	}
 	return c.ExecCommand(ctx, string(raw))
 }
@@ -122,6 +184,14 @@ func (c *Client) Validate(ctx context.Context, project string, file string) (int
 	return c.execPayload(ctx, map[string]any{"command": "validate", "project": project, "file": file})
 }
 
+func (c *Client) ValidateMany(ctx context.Context, project string, files []string, schema string) (int32, string) {
+	payload := map[string]any{"command": "validate", "project": project, "files": files}
+	if schema != "" {
+		payload["schema"] = schema
+	}
+	return c.execPayload(ctx, payload)
+}
+
 func (c *Client) StoreStatus(ctx context.Context, project string, storeDir string) (int32, string) {
 	return c.execPayload(ctx, map[string]any{"command": "store_status", "project": project, "store_dir": storeDir})
 }
@@ -151,8 +221,11 @@ func (c *Client) ExecTool(ctx context.Context, project string, tool string) (int
 }
 
 func (c *Client) Close() {
-	if c.ctx != nil {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.closed && c.ctx != nil {
 		C.gdpm_ctx_destroy(c.ctx)
 		c.ctx = nil
+		c.closed = true
 	}
 }

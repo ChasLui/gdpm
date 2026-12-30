@@ -1,14 +1,25 @@
 #pragma once
+#include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
 #include <vector>
-#include <algorithm>
 #include <zlib.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace gdpm {
 
@@ -21,7 +32,6 @@ struct ZipEntry {
     uint32_t ext_attr = 0;
     uint32_t local_header_offset = 0;
     bool is_dir = false;
-    bool is_symlink = false;
     std::vector<uint8_t> data;
 };
 
@@ -119,11 +129,19 @@ inline bool read_and_audit_zip(
     std::vector<uint8_t> buf(static_cast<size_t>(fsize));
     if (!f.read(reinterpret_cast<char*>(buf.data()), fsize)) { err_out = "Failed reading ZIP"; return false; }
 
-    // Find End of Central Directory (EOCD)
     size_t eocd = std::string::npos;
     size_t min_off = buf.size() > 65557 ? buf.size() - 65557 : 0;
     for (size_t i = buf.size() - 22; ; --i) {
-        if (rd32(buf.data() + i) == 0x06054b50) { eocd = i; break; }
+        if (rd32(buf.data() + i) == 0x06054b50) {
+            uint16_t eocd_comment_len = rd16(buf.data() + i + 20);
+            uint16_t disk_num = rd16(buf.data() + i + 4);
+            uint16_t cd_disk = rd16(buf.data() + i + 6);
+            if (static_cast<uint64_t>(i) + 22ULL + static_cast<uint64_t>(eocd_comment_len) == static_cast<uint64_t>(buf.size()) &&
+                disk_num == 0 && cd_disk == 0) {
+                eocd = i;
+                break;
+            }
+        }
         if (i == min_off) break;
     }
     if (eocd == std::string::npos) { err_out = "ZIP EOCD signature not found"; return false; }
@@ -134,43 +152,45 @@ inline bool read_and_audit_zip(
     if (total_entries > limits.max_entries) {
         err_out = "ZIP Bomb: entry count exceeds limit"; return false;
     }
-    if (uint64_t(cd_offset) + uint64_t(cd_size) > buf.size()) {
+    uint64_t buf_size = static_cast<uint64_t>(buf.size());
+    if (uint64_t(cd_offset) + uint64_t(cd_size) > buf_size) {
         err_out = "ZIP central directory out of bounds"; return false;
     }
 
-    size_t pos = cd_offset;
+    uint64_t pos = uint64_t(cd_offset);
     uint64_t total_uncomp = 0;
+    uint64_t total_comp = 0;
     std::set<std::string> seen_exact;
     std::set<std::string> seen_lower;
 
     for (uint16_t i = 0; i < total_entries; ++i) {
-        if (pos + 46 > buf.size() || rd32(buf.data() + pos) != 0x02014b50) {
+        if (pos + 46ULL > buf_size || rd32(buf.data() + static_cast<size_t>(pos)) != 0x02014b50) {
             err_out = "Corrupt ZIP central directory header"; return false;
         }
+        size_t spos = static_cast<size_t>(pos);
         ZipEntry e;
-        e.method = rd16(buf.data() + pos + 10);
-        e.crc32 = rd32(buf.data() + pos + 16);
-        e.comp_size = rd32(buf.data() + pos + 20);
-        e.uncomp_size = rd32(buf.data() + pos + 24);
-        uint16_t name_len = rd16(buf.data() + pos + 28);
-        uint16_t extra_len = rd16(buf.data() + pos + 30);
-        uint16_t comment_len = rd16(buf.data() + pos + 32);
-        e.ext_attr = rd32(buf.data() + pos + 38);
-        e.local_header_offset = rd32(buf.data() + pos + 42);
-        if (pos + 46 + name_len + extra_len + comment_len > buf.size()) {
+        e.method = rd16(buf.data() + spos + 10);
+        e.crc32 = rd32(buf.data() + spos + 16);
+        e.comp_size = rd32(buf.data() + spos + 20);
+        e.uncomp_size = rd32(buf.data() + spos + 24);
+        uint16_t name_len = rd16(buf.data() + spos + 28);
+        uint16_t extra_len = rd16(buf.data() + spos + 30);
+        uint16_t comment_len = rd16(buf.data() + spos + 32);
+        e.ext_attr = rd32(buf.data() + spos + 38);
+        e.local_header_offset = rd32(buf.data() + spos + 42);
+        uint64_t meta_end = pos + 46ULL + uint64_t(name_len) + uint64_t(extra_len) + uint64_t(comment_len);
+        if (meta_end > buf_size) {
             err_out = "ZIP entry metadata out of bounds"; return false;
         }
-        e.name.assign(reinterpret_cast<const char*>(buf.data() + pos + 46), name_len);
-        pos += 46 + name_len + extra_len + comment_len;
+        e.name.assign(reinterpret_cast<const char*>(buf.data() + spos + 46), name_len);
+        pos = meta_end;
 
-        // 1. Reject POSIX symlink-in-ZIP (S_IFLNK = 0120000)
         uint32_t unix_mode = (e.ext_attr >> 16) & 0170000;
         if (unix_mode == 0120000) {
             err_out = "Security violation: symlink entry forbidden in ZIP: " + e.name;
             return false;
         }
 
-        // 2. Path traversal / reserved name guard
         std::string path_err;
         if (!validate_safe_rel_path(e.name, path_err)) {
             err_out = "Security violation: " + path_err;
@@ -180,7 +200,6 @@ inline bool read_and_audit_zip(
         e.is_dir = (!e.name.empty() && e.name.back() == '/');
         if (e.is_dir) continue;
 
-        // 3. Duplicate entry & case-collision guard
         if (!seen_exact.insert(e.name).second) {
             err_out = "Security violation: duplicate ZIP entry (shadowing): " + e.name;
             return false;
@@ -191,57 +210,85 @@ inline bool read_and_audit_zip(
             return false;
         }
 
-        // 4. Zip Bomb size & decompression ratio guards
         if (e.uncomp_size > limits.max_single_file_bytes) {
             err_out = "ZIP Bomb: single file exceeds size limit: " + e.name;
             return false;
         }
-        if (e.method == 8 && e.uncomp_size > 1024 * 1024 && (e.comp_size == 0 || uint64_t(e.uncomp_size) / uint64_t(e.comp_size) > limits.max_compression_ratio)) {
+        if (e.method == 8 && e.uncomp_size >= 65536U &&
+            (e.comp_size == 0 || uint64_t(e.uncomp_size) / uint64_t(e.comp_size) > limits.max_compression_ratio)) {
             err_out = "ZIP Bomb: decompression ratio exceeds limit: " + e.name;
             return false;
         }
         total_uncomp += e.uncomp_size;
+        total_comp += e.comp_size;
         if (total_uncomp > limits.max_total_uncompressed_bytes) {
             err_out = "ZIP Bomb: total uncompressed size exceeds limit";
             return false;
         }
+        if (total_uncomp >= 1024ULL * 1024ULL &&
+            (total_comp == 0 || total_uncomp / total_comp > limits.max_compression_ratio)) {
+            err_out = "ZIP Bomb: aggregate decompression ratio exceeds limit";
+            return false;
+        }
 
-        // 5. Decompress from Local File Header (verify LFH filename == CD filename against parser differentials)
-        size_t lh = e.local_header_offset;
-        if (lh + 30 > buf.size() || rd32(buf.data() + lh) != 0x04034b50) {
+        uint64_t lh = uint64_t(e.local_header_offset);
+        if (lh + 30ULL > buf_size || rd32(buf.data() + static_cast<size_t>(lh)) != 0x04034b50) {
             err_out = "Corrupt ZIP local file header"; return false;
         }
-        uint16_t lh_name_len = rd16(buf.data() + lh + 26);
-        uint16_t lh_extra_len = rd16(buf.data() + lh + 28);
-        size_t data_off = lh + 30 + lh_name_len + lh_extra_len;
-        if (data_off + e.comp_size > buf.size()) {
+        size_t slh = static_cast<size_t>(lh);
+        uint16_t lh_name_len = rd16(buf.data() + slh + 26);
+        uint16_t lh_extra_len = rd16(buf.data() + slh + 28);
+        uint64_t data_off = lh + 30ULL + uint64_t(lh_name_len) + uint64_t(lh_extra_len);
+        if (data_off + uint64_t(e.comp_size) > buf_size) {
             err_out = "ZIP compressed payload out of bounds"; return false;
         }
-        std::string lh_name(reinterpret_cast<const char*>(buf.data() + lh + 30), lh_name_len);
+        std::string lh_name(reinterpret_cast<const char*>(buf.data() + slh + 30), lh_name_len);
         if (lh_name != e.name) {
             err_out = "Security violation: ZIP local/central filename mismatch: " + e.name;
             return false;
         }
 
+        size_t sdata_off = static_cast<size_t>(data_off);
         if (e.method == 0) {
             if (e.comp_size != e.uncomp_size) {
                 err_out = "ZIP STORE entry size mismatch: " + e.name; return false;
             }
-            e.data.assign(buf.begin() + data_off, buf.begin() + data_off + e.comp_size);
+            e.data.assign(buf.begin() + static_cast<std::ptrdiff_t>(sdata_off),
+                          buf.begin() + static_cast<std::ptrdiff_t>(sdata_off + e.comp_size));
         } else if (e.method == 8) {
-            e.data.resize(e.uncomp_size);
             z_stream zs{};
-            zs.next_in = buf.data() + data_off;
+            zs.next_in = buf.data() + sdata_off;
             zs.avail_in = e.comp_size;
-            zs.next_out = e.data.data();
-            zs.avail_out = e.uncomp_size;
             if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
                 err_out = "zlib inflateInit2 failed"; return false;
             }
-            int ret = inflate(&zs, Z_FINISH);
+            std::vector<uint8_t> chunk(65536);
+            int ret = Z_OK;
+            uint64_t max_allowed = std::min<uint64_t>(e.uncomp_size, limits.max_single_file_bytes);
+            e.data.clear();
+            while (true) {
+                zs.next_out = chunk.data();
+                zs.avail_out = static_cast<uInt>(chunk.size());
+                ret = inflate(&zs, Z_NO_FLUSH);
+                size_t produced = chunk.size() - zs.avail_out;
+                if (static_cast<uint64_t>(e.data.size()) + static_cast<uint64_t>(produced) > max_allowed) {
+                    inflateEnd(&zs);
+                    err_out = "ZIP inflate exceeded declared or maximum size (possible Zip Bomb): " + e.name;
+                    return false;
+                }
+                if (produced > 0) {
+                    e.data.insert(e.data.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(produced));
+                }
+                if (ret == Z_STREAM_END) break;
+                if (ret != Z_OK) {
+                    inflateEnd(&zs);
+                    err_out = "ZIP inflate failed or corrupt stream: " + e.name;
+                    return false;
+                }
+            }
             inflateEnd(&zs);
-            if (ret != Z_STREAM_END || zs.total_out != e.uncomp_size) {
-                err_out = "ZIP inflate failed or size mismatch (possible Zip Bomb): " + e.name;
+            if (static_cast<uint64_t>(e.data.size()) != uint64_t(e.uncomp_size)) {
+                err_out = "ZIP inflate size mismatch (possible Zip Bomb): " + e.name;
                 return false;
             }
         } else {
@@ -263,13 +310,26 @@ inline bool write_zip_from_memory(
     const std::map<std::string, std::vector<uint8_t>>& files,
     std::string& err_out
 ) {
+    if (files.size() > std::numeric_limits<uint16_t>::max()) {
+        err_out = "ZIP entry count exceeds uint16_t format limit";
+        return false;
+    }
     std::vector<uint8_t> out;
     std::vector<uint8_t> cd;
     uint16_t count = 0;
+    constexpr uint64_t kMaxU32 = std::numeric_limits<uint32_t>::max();
     for (const auto& [name, content] : files) {
+        if (name.size() > std::numeric_limits<uint16_t>::max()) {
+            err_out = "ZIP filename exceeds uint16_t length limit: " + name;
+            return false;
+        }
+        if (static_cast<uint64_t>(content.size()) > kMaxU32 ||
+            static_cast<uint64_t>(out.size()) > kMaxU32) {
+            err_out = "ZIP entry or archive exceeds uint32_t offset/size limit";
+            return false;
+        }
         uint32_t lh_offset = static_cast<uint32_t>(out.size());
         uint32_t crc = static_cast<uint32_t>(::crc32(0L, content.data(), static_cast<uInt>(content.size())));
-        // Local File Header (STORE method=0 for deterministic reproducible archives)
         wr32(out, 0x04034b50);
         wr16(out, 20); wr16(out, 0); wr16(out, 0); wr16(out, 0); wr16(out, 0);
         wr32(out, crc);
@@ -280,7 +340,6 @@ inline bool write_zip_from_memory(
         out.insert(out.end(), name.begin(), name.end());
         out.insert(out.end(), content.begin(), content.end());
 
-        // Central Directory Header
         wr32(cd, 0x02014b50);
         wr16(cd, 20); wr16(cd, 20); wr16(cd, 0); wr16(cd, 0); wr16(cd, 0); wr16(cd, 0);
         wr32(cd, crc);
@@ -293,9 +352,12 @@ inline bool write_zip_from_memory(
         cd.insert(cd.end(), name.begin(), name.end());
         ++count;
     }
+    if (static_cast<uint64_t>(out.size()) > kMaxU32 || static_cast<uint64_t>(cd.size()) > kMaxU32) {
+        err_out = "ZIP central directory exceeds uint32_t limit";
+        return false;
+    }
     uint32_t cd_offset = static_cast<uint32_t>(out.size());
     out.insert(out.end(), cd.begin(), cd.end());
-    // EOCD
     wr32(out, 0x06054b50);
     wr16(out, 0); wr16(out, 0);
     wr16(out, count); wr16(out, count);
@@ -303,10 +365,47 @@ inline bool write_zip_from_memory(
     wr32(out, cd_offset);
     wr16(out, 0);
 
-    std::ofstream f(zip_path, std::ios::binary);
-    if (!f) { err_out = "Cannot write ZIP: " + zip_path; return false; }
-    f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
-    return bool(f);
+    static std::atomic<uint64_t> zip_tmp_seq{0};
+    unsigned long pid =
+#if !defined(_WIN32)
+        static_cast<unsigned long>(::getpid());
+#else
+        static_cast<unsigned long>(::GetCurrentProcessId());
+#endif
+    std::filesystem::path target_path(zip_path);
+    std::error_code ec;
+    if (!target_path.parent_path().empty()) {
+        std::filesystem::create_directories(target_path.parent_path(), ec);
+    }
+    std::filesystem::path tmp_path = target_path;
+    tmp_path += ".tmp." + std::to_string(pid) + "." + std::to_string(zip_tmp_seq.fetch_add(1, std::memory_order_relaxed));
+    {
+        std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!f) { err_out = "Cannot write temp ZIP: " + tmp_path.string(); return false; }
+        f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+        f.flush();
+        if (!f) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            err_out = "Failed writing temp ZIP: " + tmp_path.string();
+            return false;
+        }
+        f.close();
+        if (f.fail()) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            err_out = "Failed closing temp ZIP: " + tmp_path.string();
+            return false;
+        }
+    }
+    std::filesystem::rename(tmp_path, target_path, ec);
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
+        err_out = "Atomic ZIP rename failed: " + zip_path;
+        return false;
+    }
+    return true;
 }
 
-} // namespace gdpm
+}

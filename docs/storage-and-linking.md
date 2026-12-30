@@ -48,7 +48,7 @@
 
 > **原子入库、多核并行与跨进程并发协议（`[已确认 / RFC-04]`）**：
 >
-> 1. **CAS 全命中零下载 + 并行入库**：若锁文件中全量 `files.*.sha256` 均已命中同卷 `files/` 且大小一致，直接跳过下载与解压；新入库对象由 C++ 原生线程池（硬件 SHA-256 + `libdeflate` + 预分配）或 GDScript `WorkerThreadPool` 并行计算 SHA-256 写入 `tmp/` 并原子 `rename` 入 `files/`，收尾阶段**单次批量设置只读权限**（零逐文件 `chmod`/`attrib` 进程派生）。
+> 1. **CAS 全命中零下载 + 原子入库**：若锁文件中全量 `files.*.sha256` 均已命中同卷 `files/` 且大小一致，直接跳过下载与解压；新入库对象经流式 SHA-256（C++ `sha256.hpp` / GDScript `HashingContext`）写入 `tmp/` 并原子 `rename` 入 `files/`，收尾阶段设置只读权限。
 > 2. **按项目分片写与二进制零拷贝加速**：常规安装仅原子覆写 `<store>/projects/<proj_hash>.json`（`.tmp` → `rename`），无需反序列化或重写全局大索引；高频读取的只读对象元数据同步维护二进制镜像——纯 GDScript 侧使用 `index.bin`（`store_var(..., false)`，**强制 `allow_objects = false`**），C++ 核心侧使用不可变 `index.mmap`（仅允许写临时文件后原子 `rename` 替换，**绝不原地截断已映射 inode 防 `SIGBUS`**），加载 `< 0.1 ms`，版本或校验失配时自动从权威 JSON 重建。
 > 3. **跨进程锁、崩溃残留清理与后台延迟清理**：`store prune` 与全局索引重建须先获取 `<store>/.lock` 排他锁（支持陈旧锁超时/死亡 PID 回收），并同步清理 `<store>/tmp/` 下超过 10 分钟活跃保护窗口的崩溃残留临时文件；Staging 原子切换完成后，编辑器内对 `.godot_pm/backup/` 的递归清理可交由后台线程异步执行（严格遵守 `is_link()` 守卫），CLI 退出前必须回收清理线程。
 
@@ -337,7 +337,7 @@ flowchart TD
 | 命令 | 职责 | 核心输出 / 行为（`[已确认 / RFC-04]`） |
 | --- | --- | --- |
 | `gdpm store status` | 查看当前卷与全局存储健康概览 | 输出各卷 CAS 路径、文件系统类型与生效模式（`clone`/`hardlink`/`copy`）、对象总数、逻辑总大小 vs 实际磁盘占用（去重率）、已登记活跃项目数、可回收孤立对象估算大小。支持 `--json` 输出。 |
-| `gdpm store verify` | 完整性与安全权限巡检 | 默认通过 `WorkerThreadPool` 满核并行调用原生 C++ `FileAccess.get_sha256()` 重算摘要并核对目录/只读权限；支持 `--fast`（仅校验存在性、`size` 与权限位，毫秒级巡检）、`--quarantine` 隔离损坏对象及 `--repair` 重新拉取修复。 |
+| `gdpm store verify` | 完整性与安全权限巡检 | 全量模式逐文件重算 SHA-256 并核对目录权限；支持 `--fast`（仅校验存在性与 `size`）、`--quarantine` 隔离损坏对象及 `--repair` 重新拉取修复。 |
 | `gdpm store prune` | 按可达性与 TTL 清理孤立缓存 | 持锁执行 5.2 节标记清除算法，默认保留 14 天宽限期及 10 分钟活跃写入保护窗口；支持 `--dry-run`、`--max-age <days>`、`--force` 与 `--all-volumes`。 |
 
 ---

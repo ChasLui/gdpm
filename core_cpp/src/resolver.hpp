@@ -1,8 +1,9 @@
 #pragma once
+#include "cas_linker.hpp"
 #include "http_client.hpp"
 #include "json_util.hpp"
+#include "schema_validator.hpp"
 #include "semver.hpp"
-#include "cas_linker.hpp"
 #include <deque>
 #include <map>
 #include <set>
@@ -13,16 +14,14 @@ namespace gdpm {
 
 struct ResolvedPackage {
     std::string pkg_id;
-    std::string source; // "registry" | "local"
+    std::string source;
     std::string version;
     bool is_dev = false;
     bool overridden = false;
     bool auto_enable = false;
-    // local fields
     std::string local_path;
     fs::path abs_local_path;
     bool link = false;
-    // registry / github fields
     std::string registry_alias;
     std::string registry_url;
     std::string store_url;
@@ -51,6 +50,40 @@ struct ResolveOutput {
     std::vector<std::string> warnings;
     std::map<std::string, ResolvedPackage> packages;
 };
+
+inline bool map_http_response_error(
+    const HttpResponse& resp,
+    const std::string& label,
+    std::string& err_code,
+    std::string& err_msg
+) {
+    if (resp.status_code == 401 || resp.status_code == 403) {
+        err_code = "ERR_AUTH_REQUIRED";
+        err_msg = "Authentication required for " + label;
+        return true;
+    }
+    if (resp.status_code == 429) {
+        err_code = "ERR_RATE_LIMITED";
+        err_msg = "Rate limited by " + label;
+        return true;
+    }
+    if (resp.status_code == 404) {
+        err_code = "ERR_REGISTRY_NOT_FOUND";
+        err_msg = "Not found at " + label;
+        return true;
+    }
+    if (resp.status_code >= 500) {
+        err_code = "ERR_UPSTREAM_5XX";
+        err_msg = "Upstream 5xx from " + label;
+        return true;
+    }
+    if (!resp.error.empty() || resp.status_code == 0 || resp.status_code >= 400) {
+        err_code = "ERR_NETWORK_TIMEOUT";
+        err_msg = "Fetch failed for " + label + (resp.error.empty() ? "" : ": " + resp.error);
+        return true;
+    }
+    return false;
+}
 
 class FlatResolver {
     std::string host_godot_version_;
@@ -85,6 +118,11 @@ class FlatResolver {
         std::string& err_code,
         std::string& err_msg
     ) {
+        if (!is_valid_pkg_id(pkg_id)) {
+            err_code = "ERR_SCHEMA_INVALID";
+            err_msg = "Invalid dependency package ID '" + pkg_id + "'";
+            return false;
+        }
         std::string cache_key = reg_url + "::" + pkg_id;
         if (auto it = pkg_meta_cache_.find(cache_key); it != pkg_meta_cache_.end()) {
             out_meta = it->second;
@@ -97,29 +135,7 @@ class FlatResolver {
             idx_json = it->second;
         } else {
             auto resp = http_get(reg_url, hdrs, "", mirrors_, timeout_sec_, ca, max_retries_, http_cache_dir_);
-            if (resp.status_code == 401 || resp.status_code == 403) {
-                err_code = "ERR_AUTH_REQUIRED";
-                err_msg = "Authentication required for registry: " + reg_url;
-                return false;
-            }
-            if (resp.status_code == 429) {
-                err_code = "ERR_RATE_LIMITED";
-                err_msg = "Rate limited by registry: " + reg_url;
-                return false;
-            }
-            if (resp.status_code == 404) {
-                err_code = "ERR_REGISTRY_NOT_FOUND";
-                err_msg = "Registry index not found: " + reg_url;
-                return false;
-            }
-            if (resp.status_code >= 500) {
-                err_code = "ERR_UPSTREAM_5XX";
-                err_msg = "Upstream registry 5xx";
-                return false;
-            }
-            if (!resp.error.empty() || resp.status_code == 0) {
-                err_code = "ERR_NETWORK_TIMEOUT";
-                err_msg = "Registry fetch failed: " + resp.error;
+            if (map_http_response_error(resp, "registry " + reg_url, err_code, err_msg)) {
                 return false;
             }
             try { idx_json = parse_json(resp.body); }
@@ -143,19 +159,7 @@ class FlatResolver {
         auto ph = tmpl.find("{name}");
         if (ph != std::string::npos) tmpl.replace(ph, 6, pkg_id);
         auto presp = http_get(base + tmpl, hdrs, "", mirrors_, timeout_sec_, ca, max_retries_, http_cache_dir_);
-        if (presp.status_code == 401 || presp.status_code == 403) {
-            err_code = "ERR_AUTH_REQUIRED";
-            err_msg = "Authentication required for package: " + pkg_id;
-            return false;
-        }
-        if (presp.status_code == 429) {
-            err_code = "ERR_RATE_LIMITED";
-            err_msg = "Rate limited fetching package: " + pkg_id;
-            return false;
-        }
-        if (presp.status_code == 404) {
-            err_code = "ERR_REGISTRY_NOT_FOUND";
-            err_msg = "Package not found in registry: " + pkg_id;
+        if (map_http_response_error(presp, "package " + pkg_id, err_code, err_msg)) {
             return false;
         }
         try { out_meta = parse_json(presp.body); }
@@ -166,6 +170,85 @@ class FlatResolver {
         }
         pkg_meta_cache_[cache_key] = out_meta;
         return true;
+    }
+
+    bool resolve_github_release(
+        const std::string& repo,
+        const SemVerRange& rng,
+        const std::string& pkg_id,
+        std::string& best_ver,
+        std::string& best_tag,
+        std::string& best_dl,
+        int32_t& exit_code,
+        std::string& err_code,
+        std::string& err_msg
+    ) {
+        std::string api_url = "https://api.github.com/repos/" + repo + "/releases?per_page=100";
+        std::map<std::string, std::string> gh_hdrs = {{"Accept", "application/vnd.github+json"}};
+        if (!github_token_.empty()) gh_hdrs["Authorization"] = "Bearer " + github_token_;
+        auto resp = http_get(api_url, gh_hdrs, "", mirrors_, timeout_sec_, "", max_retries_, http_cache_dir_);
+        if (map_http_response_error(resp, "GitHub Releases API for " + repo, err_code, err_msg)) {
+            exit_code = 4;
+            return false;
+        }
+        JsonValue rels;
+        try {
+            rels = parse_json(resp.body);
+        } catch (...) {
+            exit_code = 4;
+            err_code = "ERR_SCHEMA_INVALID";
+            err_msg = "Invalid JSON from GitHub Releases API for " + repo;
+            return false;
+        }
+        if (!rels.is_array()) {
+            exit_code = 4;
+            err_code = "ERR_SCHEMA_INVALID";
+            err_msg = "Expected JSON array from GitHub Releases API";
+            return false;
+        }
+        SemVer best_sv;
+        bool found = false;
+        for (const auto& rel : rels.as_array()) {
+            if (rel.get_bool("draft", false)) continue;
+            std::string tag = rel.get_string("tag_name");
+            auto sv = SemVer::parse(tag);
+            if (!sv || !rng.matches(*sv)) continue;
+            if (!found || *sv > best_sv) {
+                found = true;
+                best_sv = *sv;
+                best_tag = tag;
+                best_ver = (!tag.empty() && (tag[0] == 'v' || tag[0] == 'V')) ? tag.substr(1) : tag;
+                best_dl = "https://github.com/" + repo + "/archive/refs/tags/" + tag + ".zip";
+                if (rel.contains("assets") && rel.at_or_null("assets").is_array()) {
+                    for (const auto& a : rel.at_or_null("assets").as_array()) {
+                        std::string aname = a.get_string("name");
+                        if (aname.size() > 4 && aname.substr(aname.size() - 4) == ".zip") {
+                            best_dl = a.get_string("browser_download_url");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!found) {
+            exit_code = 3;
+            err_code = "ERR_SEMVER_CONFLICT";
+            err_msg = "No matching GitHub release for '" + pkg_id + "' in " + repo;
+            return false;
+        }
+        return true;
+    }
+
+    static fs::path safe_weakly_canonical(const fs::path& p) {
+        std::error_code ec;
+        auto canon = fs::weakly_canonical(p, ec);
+        return ec ? p.lexically_normal() : canon;
+    }
+
+    static std::string safe_relative_generic(const fs::path& target, const fs::path& base) {
+        std::error_code ec;
+        auto rel = fs::relative(target, base, ec);
+        return ec ? target.generic_string() : rel.generic_string();
     }
 
 public:
@@ -206,26 +289,54 @@ public:
             SemVerRange range;
         };
         std::map<std::string, std::vector<Constraint>> constraints;
-        std::map<std::string, std::string> source_origin; // pkg_id -> canonical source key (anti-confusion)
+        std::map<std::string, std::string> source_origin;
+        std::map<std::string, std::string> preferred_alias;
         std::map<std::string, bool> is_prod_reachable;
         std::map<std::string, JsonValue> root_specs;
         std::set<std::string> visited_local_paths;
-        std::set<std::string> resolving_stack;
         std::deque<std::string> queue;
 
-        // 1. Seed root dependencies & dev_dependencies
+        auto enqueue_override_if_object = [&](const std::string& pkg_id, bool is_dev) -> bool {
+            if (!overrides.is_object() || !overrides.contains(pkg_id)) return false;
+            const auto& ov = overrides.at_or_null(pkg_id);
+            if (!ov.is_object()) return false;
+            std::string ov_src = ov.get_string("source", "registry");
+            if (ov_src == "local" || ov_src == "github") {
+                if (!is_dev) is_prod_reachable[pkg_id] = true;
+                else if (!is_prod_reachable.count(pkg_id)) is_prod_reachable[pkg_id] = false;
+                queue.push_back(pkg_id);
+                return true;
+            }
+            return false;
+        };
+
+        auto validate_transitive_id = [&](const std::string& dep_id, const std::string& requester) -> bool {
+            if (is_valid_pkg_id(dep_id)) return true;
+            out.ok = false;
+            out.exit_code = 4;
+            out.error_code = "ERR_SCHEMA_INVALID";
+            out.error_message = "Invalid dependency package ID '" + dep_id + "' declared by '" + requester + "'";
+            return false;
+        };
+
         auto seed_map = [&](const std::string& field, bool is_dev) {
             if (!manifest.contains(field) || !manifest.at_or_null(field).is_object()) return;
             for (const auto& [pkg_id, spec] : manifest.at_or_null(field).as_object()) {
+                if (!validate_transitive_id(pkg_id, "root")) return;
                 root_specs[pkg_id] = spec;
                 if (!is_dev) is_prod_reachable[pkg_id] = true;
                 else if (!is_prod_reachable.count(pkg_id)) is_prod_reachable[pkg_id] = false;
 
+                if (enqueue_override_if_object(pkg_id, is_dev)) {
+                    continue;
+                }
+
                 std::string src = spec.get_string("source", "registry");
                 if (src == "local") {
                     std::string rel = spec.get_string("path");
-                    fs::path abs_p = fs::weakly_canonical(project_root / rel);
-                    if (!fs::exists(abs_p)) {
+                    fs::path abs_p = safe_weakly_canonical(project_root / rel);
+                    std::error_code ec;
+                    if (!fs::exists(abs_p, ec)) {
                         out.ok = false; out.exit_code = 6;
                         out.error_code = "ERR_LOCAL_DEP_MISSING";
                         out.error_message = "Local dependency path not found: " + abs_p.string();
@@ -247,7 +358,6 @@ public:
                     out.packages[pkg_id] = rp;
                     source_origin[pkg_id] = orig_key;
 
-                    // Recursively expand nested local -> local or local -> registry dependencies
                     std::deque<std::pair<std::string, fs::path>> local_q;
                     local_q.push_back({pkg_id, abs_p});
                     while (!local_q.empty()) {
@@ -259,15 +369,16 @@ public:
                         try { lm = parse_json(lmraw); } catch (...) { continue; }
                         if (!lm.contains("dependencies") || !lm.at_or_null("dependencies").is_object()) continue;
                         for (const auto& [sub_id, sub_spec] : lm.at_or_null("dependencies").as_object()) {
+                            if (!validate_transitive_id(sub_id, cur_pkg)) return;
                             if (is_prod_reachable[cur_pkg]) is_prod_reachable[sub_id] = true;
                             else if (!is_prod_reachable.count(sub_id)) is_prod_reachable[sub_id] = false;
 
                             std::string sub_src = sub_spec.get_string("source", "registry");
                             if (sub_src == "local") {
-                                // Anchor relative path to declaring godot.json's parent directory!
                                 std::string sub_rel = sub_spec.get_string("path");
-                                fs::path sub_abs = fs::weakly_canonical(cur_dir / sub_rel);
-                                if (!fs::exists(sub_abs)) {
+                                fs::path sub_abs = safe_weakly_canonical(cur_dir / sub_rel);
+                                std::error_code sub_ec;
+                                if (!fs::exists(sub_abs, sub_ec)) {
                                     out.ok = false; out.exit_code = 6;
                                     out.error_code = "ERR_LOCAL_DEP_MISSING";
                                     out.error_message = "Nested local dependency not found: " + sub_abs.string();
@@ -280,7 +391,7 @@ public:
                                 visited_local_paths.insert(sub_abs.string());
                                 ResolvedPackage srp;
                                 srp.pkg_id = sub_id; srp.source = "local"; srp.version = "0.0.0-local";
-                                srp.local_path = fs::relative(sub_abs, project_root).generic_string();
+                                srp.local_path = safe_relative_generic(sub_abs, project_root);
                                 srp.abs_local_path = sub_abs;
                                 srp.link = sub_spec.get_bool("link", false);
                                 srp.is_dev = !is_prod_reachable[sub_id];
@@ -293,6 +404,9 @@ public:
                                 if (!rng) {
                                     out.ok = false; out.exit_code = 2; out.error_code = "ERR_MANIFEST_INVALID";
                                     out.error_message = "Invalid SemVer range: " + rstr; return;
+                                }
+                                if (sub_spec.contains("registry") && sub_spec.at_or_null("registry").is_string()) {
+                                    preferred_alias[sub_id] = sub_spec.get_string("registry");
                                 }
                                 constraints[sub_id].push_back({cur_pkg, rstr, *rng});
                                 out.packages[cur_pkg].dependencies.as_object_mut()[sub_id] = rstr;
@@ -400,8 +514,10 @@ public:
                     source_origin[pkg_id] = "asset_store:" + store_url;
                     if (rp.dependencies.is_object()) {
                         for (const auto& [tdep, trange_val] : rp.dependencies.as_object()) {
+                            if (!validate_transitive_id(tdep, pkg_id + "@" + best_ver)) return;
                             auto trng = SemVerRange::parse(trange_val.as_string());
                             if (!trng) continue;
+                            if (!preferred_alias.count(tdep)) preferred_alias[tdep] = bridge_alias;
                             constraints[tdep].push_back({pkg_id + "@" + best_ver, trange_val.as_string(), *trng});
                             if (is_prod_reachable[pkg_id]) is_prod_reachable[tdep] = true;
                             else if (!is_prod_reachable.count(tdep)) is_prod_reachable[tdep] = false;
@@ -439,14 +555,21 @@ public:
                     std::string api_base = registries.contains("assetlib") ? registries.get_string("assetlib") : "https://godotengine.org/asset-library/api";
                     if (!api_base.empty() && api_base.back() == '/') api_base.pop_back();
                     auto resp = http_get(api_base + "/asset/" + aid, {{"Accept", "application/json"}}, "", mirrors_, timeout_sec_, "", max_retries_, http_cache_dir_);
-                    if (!resp.error.empty() || resp.status_code != 200) {
-                        out.ok = false; out.exit_code = 4;
-                        out.error_code = (resp.status_code == 404 ? "ERR_REGISTRY_NOT_FOUND" : "ERR_NETWORK_TIMEOUT");
-                        out.error_message = "AssetLib API failed for asset_id=" + aid + ": " + resp.error; return;
+                    if (map_http_response_error(resp, "AssetLib API asset_id=" + aid, out.error_code, out.error_message)) {
+                        out.ok = false; out.exit_code = 4; return;
                     }
-                    JsonValue aj = parse_json(resp.body);
+                    JsonValue aj;
+                    try {
+                        aj = parse_json(resp.body);
+                    } catch (...) {
+                        out.ok = false; out.exit_code = 4;
+                        out.error_code = "ERR_SCHEMA_INVALID";
+                        out.error_message = "Invalid JSON from AssetLib API for asset_id=" + aid;
+                        return;
+                    }
                     ResolvedPackage rp;
                     rp.pkg_id = pkg_id; rp.source = "assetlib"; rp.asset_id = aid;
+                    rp.registry_url = api_base + "/asset/" + aid;
                     rp.version = aj.get_string("version_string", spec.get_string("version", "1.0.0"));
                     rp.download_url = aj.get_string("download_url");
                     rp.strip_single_root = true;
@@ -489,54 +612,14 @@ public:
                         source_origin[pkg_id] = "github:" + repo;
                         continue;
                     }
-                    std::string api_url = "https://api.github.com/repos/" + repo + "/releases?per_page=100";
-                    std::map<std::string, std::string> gh_hdrs = {{"Accept", "application/vnd.github+json"}};
-                    if (!github_token_.empty()) gh_hdrs["Authorization"] = "Bearer " + github_token_;
-                    auto resp = http_get(api_url, gh_hdrs, "", mirrors_, timeout_sec_, "", max_retries_, http_cache_dir_);
-                    if (!resp.error.empty() || resp.status_code != 200) {
-                        std::string gh_ec = "ERR_NETWORK_TIMEOUT";
-                        if (resp.status_code == 401 || resp.status_code == 403) gh_ec = "ERR_AUTH_REQUIRED";
-                        else if (resp.status_code == 429) gh_ec = "ERR_RATE_LIMITED";
-                        else if (resp.status_code == 404) gh_ec = "ERR_REGISTRY_NOT_FOUND";
-                        else if (resp.status_code >= 500) gh_ec = "ERR_UPSTREAM_5XX";
-                        out.ok = false; out.exit_code = 4; out.error_code = gh_ec;
-                        out.error_message = "GitHub Releases API failed for " + repo + ": " + resp.error; return;
-                    }
-                    JsonValue rels = parse_json(resp.body);
-                    if (!rels.is_array()) {
-                        out.ok = false; out.exit_code = 4; out.error_code = "ERR_SCHEMA_INVALID";
-                        out.error_message = "Expected JSON array from GitHub Releases API"; return;
-                    }
                     std::string best_ver, best_tag, best_dl;
-                    SemVer best_sv;
-                    bool found = false;
-                    for (const auto& rel : rels.as_array()) {
-                        if (rel.get_bool("draft", false)) continue;
-                        std::string tag = rel.get_string("tag_name");
-                        auto sv = SemVer::parse(tag);
-                        if (!sv || !rng->matches(*sv)) continue;
-                        if (!found || *sv > best_sv) {
-                            found = true; best_sv = *sv; best_tag = tag;
-                            best_ver = (!tag.empty() && (tag[0] == 'v' || tag[0] == 'V')) ? tag.substr(1) : tag;
-                            best_dl = "https://github.com/" + repo + "/archive/refs/tags/" + tag + ".zip";
-                            if (rel.contains("assets") && rel.at_or_null("assets").is_array()) {
-                                for (const auto& a : rel.at_or_null("assets").as_array()) {
-                                    std::string aname = a.get_string("name");
-                                    if (aname.size() > 4 && aname.substr(aname.size() - 4) == ".zip") {
-                                        best_dl = a.get_string("browser_download_url");
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (!found) {
-                        out.ok = false; out.exit_code = 3; out.error_code = "ERR_SEMVER_CONFLICT";
-                        out.error_message = "No matching GitHub release for '" + repo + "' matching '" + rstr + "'"; return;
+                    if (!resolve_github_release(repo, *rng, pkg_id, best_ver, best_tag, best_dl, out.exit_code, out.error_code, out.error_message)) {
+                        out.ok = false; return;
                     }
                     ResolvedPackage rp;
                     rp.pkg_id = pkg_id; rp.source = "github"; rp.version = best_ver;
                     rp.github_repo = repo; rp.github_tag = best_tag;
+                    rp.registry_url = "https://api.github.com/repos/" + repo + "/releases?per_page=100";
                     rp.download_url = best_dl; rp.strip_single_root = true;
                     rp.subfolder = spec.get_string("subfolder", "");
                     if (spec.contains("exclude") && spec.at_or_null("exclude").is_array()) {
@@ -572,6 +655,7 @@ public:
                         return;
                     }
                     source_origin[pkg_id] = orig_key;
+                    preferred_alias[pkg_id] = alias;
                     constraints[pkg_id].push_back({"root", rstr, *rng});
                     queue.push_back(pkg_id);
                 }
@@ -585,12 +669,24 @@ public:
 
         std::set<std::string> expanded_version_key;
         int guard_iters = 0;
-        while (!queue.empty() && ++guard_iters < 1000) {
+        constexpr int kMaxResolveIters = 1000;
+        while (!queue.empty()) {
+            if (++guard_iters > kMaxResolveIters) {
+                out.ok = false;
+                out.exit_code = 3;
+                out.error_code = "ERR_SEMVER_CONFLICT";
+                out.error_message = "Dependency resolution exceeded iteration limit (" + std::to_string(kMaxResolveIters) + ")";
+                return out;
+            }
             std::string pkg_id = queue.front();
             queue.pop_front();
 
             std::string alias = "default";
-            if (root_specs.count(pkg_id)) alias = root_specs[pkg_id].get_string("registry", "default");
+            if (root_specs.count(pkg_id) && root_specs[pkg_id].contains("registry")) {
+                alias = root_specs[pkg_id].get_string("registry", "default");
+            } else if (preferred_alias.count(pkg_id)) {
+                alias = preferred_alias[pkg_id];
+            }
 
             bool is_overridden = false;
             std::optional<SemVerRange> override_range;
@@ -603,8 +699,9 @@ public:
                     std::string ov_source = ov.get_string("source", "registry");
                     if (ov_source == "local") {
                         std::string ov_rel = ov.get_string("path");
-                        fs::path ov_abs = fs::weakly_canonical(project_root / ov_rel);
-                        if (!fs::exists(ov_abs)) {
+                        fs::path ov_abs = safe_weakly_canonical(project_root / ov_rel);
+                        std::error_code ov_ec;
+                        if (!fs::exists(ov_abs, ov_ec)) {
                             out.ok = false; out.exit_code = 6;
                             out.error_code = "ERR_LOCAL_DEP_MISSING";
                             out.error_message = "Local override path not found for '" + pkg_id + "': " + ov_abs.string();
@@ -628,12 +725,16 @@ public:
                                 JsonValue local_manifest = parse_json(local_raw);
                                 if (local_manifest.contains("dependencies") && local_manifest.at_or_null("dependencies").is_object()) {
                                     for (const auto& [sub_id, sub_spec] : local_manifest.at_or_null("dependencies").as_object()) {
+                                        if (!validate_transitive_id(sub_id, pkg_id)) return out;
                                         if (is_prod_reachable[pkg_id]) is_prod_reachable[sub_id] = true;
                                         else if (!is_prod_reachable.count(sub_id)) is_prod_reachable[sub_id] = false;
                                         if (sub_spec.get_string("source", "registry") == "registry") {
                                             std::string sub_range_str = sub_spec.get_string("version");
                                             auto sub_range = SemVerRange::parse(sub_range_str);
                                             if (sub_range) {
+                                                if (sub_spec.contains("registry") && sub_spec.at_or_null("registry").is_string()) {
+                                                    preferred_alias[sub_id] = sub_spec.get_string("registry");
+                                                }
                                                 constraints[sub_id].push_back({pkg_id, sub_range_str, *sub_range});
                                                 out.packages[pkg_id].dependencies.as_object_mut()[sub_id] = sub_range_str;
                                                 queue.push_back(sub_id);
@@ -670,42 +771,14 @@ public:
                             out.packages[pkg_id] = std::move(rp);
                             continue;
                         }
-                        std::string api_url = "https://api.github.com/repos/" + ov_repo + "/releases?per_page=100";
-                        std::map<std::string, std::string> gh_hdrs = {{"Accept", "application/vnd.github+json"}};
-                        if (!github_token_.empty()) gh_hdrs["Authorization"] = "Bearer " + github_token_;
-                        auto resp = http_get(api_url, gh_hdrs, "", mirrors_, timeout_sec_, "", max_retries_, http_cache_dir_);
-                        if (!resp.error.empty() || resp.status_code != 200) {
-                            out.ok = false; out.exit_code = 4;
-                            out.error_code = (resp.status_code == 404) ? "ERR_REGISTRY_NOT_FOUND" : "ERR_NETWORK_TIMEOUT";
-                            out.error_message = "GitHub override API failed for " + ov_repo + ": " + resp.error;
-                            return out;
-                        }
-                        JsonValue rels = parse_json(resp.body);
                         std::string best_ver, best_tag, best_dl;
-                        SemVer best_sv;
-                        bool found_gh = false;
-                        if (rels.is_array()) {
-                            for (const auto& rel : rels.as_array()) {
-                                if (rel.get_bool("draft", false)) continue;
-                                std::string tag = rel.get_string("tag_name");
-                                auto sv = SemVer::parse(tag);
-                                if (!sv || !ov_range->matches(*sv)) continue;
-                                if (!found_gh || *sv > best_sv) {
-                                    found_gh = true; best_sv = *sv; best_tag = tag;
-                                    best_ver = (!tag.empty() && (tag[0] == 'v' || tag[0] == 'V')) ? tag.substr(1) : tag;
-                                    best_dl = "https://github.com/" + ov_repo + "/archive/refs/tags/" + tag + ".zip";
-                                }
-                            }
-                        }
-                        if (!found_gh) {
-                            out.ok = false; out.exit_code = 3;
-                            out.error_code = "ERR_SEMVER_CONFLICT";
-                            out.error_message = "No matching GitHub release for override '" + pkg_id + "' in " + ov_repo;
-                            return out;
+                        if (!resolve_github_release(ov_repo, *ov_range, pkg_id, best_ver, best_tag, best_dl, out.exit_code, out.error_code, out.error_message)) {
+                            out.ok = false; return out;
                         }
                         ResolvedPackage rp;
                         rp.pkg_id = pkg_id; rp.source = "github"; rp.version = best_ver;
                         rp.github_repo = ov_repo; rp.github_tag = best_tag;
+                        rp.registry_url = "https://api.github.com/repos/" + ov_repo + "/releases?per_page=100";
                         rp.download_url = best_dl; rp.strip_single_root = true;
                         rp.subfolder = ov.get_string("subfolder", "");
                         rp.overridden = true;
@@ -730,7 +803,6 @@ public:
             std::string reg_url = registries.get_string(alias);
 
             if (offline) {
-                // Offline resolution reuses locked package AND recursively enqueues its transitive dependencies
                 if (!existing_lock.is_object() || !existing_lock.at_or_null("packages").contains(pkg_id)) {
                     out.ok = false; out.exit_code = 4; out.error_code = "ERR_NETWORK_TIMEOUT";
                     out.error_message = "Offline mode: package '" + pkg_id + "' not in godot-lock.json";
@@ -753,6 +825,8 @@ public:
                 std::string exp_key = pkg_id + "@" + rp.version;
                 if (expanded_version_key.insert(exp_key).second && rp.dependencies.is_object()) {
                     for (const auto& [tdep, _] : rp.dependencies.as_object()) {
+                        if (!validate_transitive_id(tdep, pkg_id)) return out;
+                        if (!preferred_alias.count(tdep)) preferred_alias[tdep] = alias;
                         if (is_prod_reachable[pkg_id]) {
                             is_prod_reachable[tdep] = true;
                             if (out.packages.count(tdep)) out.packages[tdep].is_dev = false;
@@ -869,6 +943,20 @@ public:
                 }
             }
 
+            auto prev_it = out.packages.find(pkg_id);
+            if (prev_it != out.packages.end() && prev_it->second.version != best_ver) {
+                std::string old_requester = pkg_id + "@" + prev_it->second.version;
+                for (auto& [cid, clist] : constraints) {
+                    clist.erase(
+                        std::remove_if(clist.begin(), clist.end(), [&](const Constraint& c) {
+                            return c.requester == old_requester;
+                        }),
+                        clist.end()
+                    );
+                }
+                expanded_version_key.erase(old_requester);
+            }
+
             ResolvedPackage rp;
             rp.pkg_id = pkg_id;
             rp.source = "registry";
@@ -902,9 +990,9 @@ public:
             std::string exp_key = pkg_id + "@" + best_ver;
             if (!expanded_version_key.insert(exp_key).second) continue;
 
-            // Expand transitive dependencies
             if (rp.dependencies.is_object()) {
                 for (const auto& [tdep, trange_val] : rp.dependencies.as_object()) {
+                    if (!validate_transitive_id(tdep, pkg_id + "@" + best_ver)) return out;
                     std::string trstr = trange_val.as_string();
                     auto trng = SemVerRange::parse(trstr);
                     if (!trng) continue;
@@ -919,9 +1007,9 @@ public:
                     }
                     if (!target_has_override) {
                         source_origin[tdep] = t_orig;
+                        if (!preferred_alias.count(tdep)) preferred_alias[tdep] = alias;
                     }
 
-                    // dev_dependencies promotion: if parent is prod, child becomes prod!
                     if (is_prod_reachable[pkg_id]) {
                         is_prod_reachable[tdep] = true;
                         if (out.packages.count(tdep)) out.packages[tdep].is_dev = false;
@@ -929,11 +1017,9 @@ public:
                         is_prod_reachable[tdep] = false;
                     }
 
-                    // Cycle detection: if tdep is already resolved, check if its chosen version satisfies new constraint
                     if (out.packages.count(tdep) && out.packages[tdep].source == "registry") {
                         auto chosen_sv = SemVer::parse(out.packages[tdep].version);
                         if (chosen_sv && trng->matches(*chosen_sv)) {
-                            // Check if tdep transitively depends back on pkg_id
                             if (out.packages[tdep].dependencies.contains(pkg_id)) {
                                 out.warnings.push_back("Circular dependency detected (" + pkg_id + " -> " + tdep + " -> " + pkg_id + "), converged on " + tdep + "@" + out.packages[tdep].version);
                             }
@@ -948,12 +1034,34 @@ public:
             }
         }
 
-        // Final pass: sync dev_dependencies promotion across all resolved packages
-        for (auto& [pid, rp] : out.packages) {
-            rp.is_dev = !is_prod_reachable[pid];
+        std::set<std::string> reachable;
+        std::deque<std::string> reach_q;
+        for (const auto& [root_id, _] : root_specs) {
+            if (out.packages.count(root_id) && reachable.insert(root_id).second) {
+                reach_q.push_back(root_id);
+            }
+        }
+        while (!reach_q.empty()) {
+            std::string cur = reach_q.front();
+            reach_q.pop_front();
+            auto pit = out.packages.find(cur);
+            if (pit == out.packages.end() || !pit->second.dependencies.is_object()) continue;
+            for (const auto& [dep_id, _] : pit->second.dependencies.as_object()) {
+                if (out.packages.count(dep_id) && reachable.insert(dep_id).second) {
+                    reach_q.push_back(dep_id);
+                }
+            }
+        }
+        for (auto it = out.packages.begin(); it != out.packages.end(); ) {
+            if (!reachable.count(it->first)) {
+                it = out.packages.erase(it);
+            } else {
+                it->second.is_dev = !is_prod_reachable[it->first];
+                ++it;
+            }
         }
         return out;
     }
 };
 
-} // namespace gdpm
+}

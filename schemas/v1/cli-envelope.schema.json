@@ -14,6 +14,80 @@
     "duration_ms": { "type": "integer", "minimum": 0 },
     "data": {},
     "warnings": { "type": "array", "items": { "type": "string" } },
-    "error": { "type": ["object", "null"] }
+    "error": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/EnvelopeError" }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "ok": { "const": true } }, "required": ["ok"] },
+      "then": {
+        "properties": {
+          "exit_code": { "const": 0 },
+          "error": { "type": "null" }
+        }
+      },
+      "else": {
+        "properties": {
+          "exit_code": { "not": { "const": 0 } },
+          "data": { "type": "null" },
+          "error": { "$ref": "#/$defs/EnvelopeError" }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "RemediationItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "description", "safe_auto"],
+      "properties": {
+        "action": { "type": "string", "minLength": 1 },
+        "description": { "type": "string", "minLength": 1 },
+        "command": { "type": "string" },
+        "safe_auto": { "type": "boolean" }
+      }
+    },
+    "EnvelopeError": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message", "context", "remediation"],
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "ERR_INVALID_ARGS",
+            "ERR_MANIFEST_INVALID",
+            "ERR_LOCKFILE_UNSUPPORTED",
+            "ERR_SEMVER_CONFLICT",
+            "ERR_SOURCE_CONFLICT",
+            "ERR_GODOT_VERSION_INCOMPATIBLE",
+            "ERR_ENGINE_FLAVOR_MISMATCH",
+            "ERR_REGISTRY_NOT_FOUND",
+            "ERR_AUTH_REQUIRED",
+            "ERR_RATE_LIMITED",
+            "ERR_UPSTREAM_5XX",
+            "ERR_NETWORK_TIMEOUT",
+            "ERR_SCHEMA_INVALID",
+            "ERR_UNSUPPORTED_OPERATION",
+            "ERR_HASH_MISMATCH",
+            "ERR_ZIP_SECURITY_VIOLATION",
+            "ERR_USER_REJECTED",
+            "ERR_STORE_PERMISSION_UNSAFE",
+            "ERR_FS_IO_FAILED",
+            "ERR_LOCAL_DEP_MISSING",
+            "ERR_SELF_UPDATE_IN_EDITOR",
+            "ERR_LOCKFILE_DRIFT",
+            "ERR_CANCELLED"
+          ]
+        },
+        "message": { "type": "string" },
+        "context": { "type": "object" },
+        "remediation": { "type": "array", "items": { "$ref": "#/$defs/RemediationItem" } }
+      }
+    }
   }
 }

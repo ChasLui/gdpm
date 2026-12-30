@@ -3,13 +3,41 @@
   "$id": "urn:gdpm:schema:v1:registry-package",
   "title": "gdpm Static Registry Package Metadata (packages/<name>.json)",
   "type": "object",
+  "additionalProperties": false,
   "required": ["schema_version", "name", "versions"],
   "properties": {
     "schema_version": { "const": 1 },
     "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+    "description": { "type": "string" },
+    "latest": { "type": "string" },
     "homepage": { "type": "string" },
     "license": { "type": "string" },
+    "store_url": { "type": "string", "pattern": "^https://\\S+$" },
     "bridge": { "type": "object" },
-    "versions": { "type": "object" }
+    "versions": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/VersionEntry" }
+    }
+  },
+  "$defs": {
+    "VersionEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["download_url"],
+      "properties": {
+        "download_url": { "type": "string", "minLength": 1 },
+        "archive_sha256": { "type": "string", "pattern": "^(?:[0-9a-f]{64})?$" },
+        "godot_version": { "type": "string" },
+        "engine_flavor": { "type": "string", "enum": ["any", "standard", "mono"] },
+        "dependencies": { "type": "object", "additionalProperties": { "type": "string" } },
+        "bin": { "type": "object", "additionalProperties": { "type": "string" } },
+        "executable_paths": { "type": "array", "items": { "type": "string" } },
+        "requires_editor": { "type": "boolean" },
+        "resource_pack": { "type": "string" },
+        "strip_single_root": { "type": "boolean" },
+        "subfolder": { "type": "string" },
+        "yanked": { "type": "boolean" }
+      }
+    }
   }
 }

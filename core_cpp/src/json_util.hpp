@@ -1,18 +1,22 @@
 #pragma once
-#include <cstdint>
-#include <map>
-#include <string>
-#include <vector>
-#include <variant>
-#include <stdexcept>
-#include <sstream>
-#include <iomanip>
+#include <cctype>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <iomanip>
+#include <limits>
+#include <locale>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <variant>
+#include <vector>
 
 namespace gdpm {
 
 struct JsonValue {
-    using Object = std::map<std::string, JsonValue>; // sorted UTF-8 key order (RFC 8785 style)
+    using Object = std::map<std::string, JsonValue>;
     using Array = std::vector<JsonValue>;
     using Variant = std::variant<std::nullptr_t, bool, int64_t, double, std::string, Array, Object>;
 
@@ -42,7 +46,13 @@ struct JsonValue {
     bool as_bool(bool def = false) const { return is_bool() ? std::get<bool>(data) : def; }
     int64_t as_int(int64_t def = 0) const {
         if (is_int()) return std::get<int64_t>(data);
-        if (is_double()) return static_cast<int64_t>(std::get<double>(data));
+        if (is_double()) {
+            double d = std::get<double>(data);
+            if (!std::isfinite(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
+                return def;
+            }
+            return static_cast<int64_t>(d);
+        }
         return def;
     }
     double as_double(double def = 0.0) const {
@@ -85,7 +95,7 @@ struct JsonValue {
     }
     int64_t get_int(const std::string& k, int64_t def = 0) const {
         const auto& v = at_or_null(k);
-        return v.is_number() ? v.as_int() : def;
+        return v.is_number() ? v.as_int(def) : def;
     }
 
     static JsonValue object() { return JsonValue(Object{}); }
@@ -95,6 +105,20 @@ struct JsonValue {
 class JsonParser {
     const std::string& s_;
     size_t pos_ = 0;
+
+    static unsigned int parse_hex4(const std::string& str, size_t offset) {
+        if (offset + 4 > str.size()) throw std::runtime_error("Invalid \\u escape");
+        unsigned int value = 0;
+        for (size_t i = 0; i < 4; ++i) {
+            unsigned char ch = static_cast<unsigned char>(str[offset + i]);
+            value <<= 4;
+            if (ch >= '0' && ch <= '9') value |= static_cast<unsigned int>(ch - '0');
+            else if (ch >= 'a' && ch <= 'f') value |= static_cast<unsigned int>(ch - 'a' + 10);
+            else if (ch >= 'A' && ch <= 'F') value |= static_cast<unsigned int>(ch - 'A' + 10);
+            else throw std::runtime_error("Invalid hex digit in \\u escape");
+        }
+        return value;
+    }
 
     void skip_ws() {
         while (pos_ < s_.size() && (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\r' || s_[pos_] == '\n'))
@@ -109,9 +133,10 @@ class JsonParser {
         ++pos_;
         std::string out;
         while (pos_ < s_.size()) {
-            char c = s_[pos_++];
-            if (c == '"') return out;
-            if (c == '\\') {
+            unsigned char uc = static_cast<unsigned char>(s_[pos_++]);
+            if (uc == '"') return out;
+            if (uc < 0x20) throw std::runtime_error("Unescaped control character in JSON string");
+            if (uc == '\\') {
                 if (pos_ >= s_.size()) throw std::runtime_error("Unterminated escape");
                 char e = s_[pos_++];
                 switch (e) {
@@ -124,15 +149,21 @@ class JsonParser {
                     case 'r': out.push_back('\r'); break;
                     case 't': out.push_back('\t'); break;
                     case 'u': {
-                        if (pos_ + 4 > s_.size()) throw std::runtime_error("Invalid \\u escape");
-                        unsigned int cp = std::stoul(s_.substr(pos_, 4), nullptr, 16);
+                        unsigned int cp = parse_hex4(s_, pos_);
                         pos_ += 4;
-                        if (cp >= 0xD800 && cp <= 0xDBFF && pos_ + 6 <= s_.size() && s_[pos_] == '\\' && s_[pos_ + 1] == 'u') {
-                            unsigned int low = std::stoul(s_.substr(pos_ + 2, 4), nullptr, 16);
-                            if (low >= 0xDC00 && low <= 0xDFFF) {
-                                pos_ += 6;
-                                cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+                        if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            throw std::runtime_error("Unpaired low UTF-16 surrogate in JSON string");
+                        }
+                        if (cp >= 0xD800 && cp <= 0xDBFF) {
+                            if (pos_ + 2 > s_.size() || s_[pos_] != '\\' || s_[pos_ + 1] != 'u') {
+                                throw std::runtime_error("Unpaired high UTF-16 surrogate in JSON string");
                             }
+                            unsigned int low = parse_hex4(s_, pos_ + 2);
+                            if (low < 0xDC00 || low > 0xDFFF) {
+                                throw std::runtime_error("Invalid low UTF-16 surrogate in JSON string");
+                            }
+                            pos_ += 6;
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
                         }
                         if (cp < 0x80) out.push_back(static_cast<char>(cp));
                         else if (cp < 0x800) {
@@ -153,7 +184,7 @@ class JsonParser {
                     default: throw std::runtime_error("Unknown escape");
                 }
             } else {
-                out.push_back(c);
+                out.push_back(static_cast<char>(uc));
             }
         }
         throw std::runtime_error("Unterminated string");
@@ -162,21 +193,52 @@ class JsonParser {
         size_t start = pos_;
         bool is_float = false;
         if (s_[pos_] == '-') ++pos_;
-        while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        if (pos_ >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
+            throw std::runtime_error("Invalid JSON number");
+        }
+        if (s_[pos_] == '0') {
+            ++pos_;
+            if (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
+                throw std::runtime_error("Leading zero forbidden in JSON number");
+            }
+        } else {
+            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        }
         if (pos_ < s_.size() && s_[pos_] == '.') {
             is_float = true;
             ++pos_;
+            if (pos_ >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
+                throw std::runtime_error("Invalid fractional part in JSON number");
+            }
             while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
         }
         if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
             is_float = true;
             ++pos_;
             if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
+            if (pos_ >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
+                throw std::runtime_error("Invalid exponent in JSON number");
+            }
             while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
         }
         std::string tok = s_.substr(start, pos_ - start);
-        if (is_float) return JsonValue(std::stod(tok));
-        return JsonValue(static_cast<int64_t>(std::stoll(tok)));
+        if (!is_float) {
+            try {
+                size_t consumed = 0;
+                long long iv = std::stoll(tok, &consumed, 10);
+                if (consumed == tok.size()) {
+                    return JsonValue(static_cast<int64_t>(iv));
+                }
+            } catch (const std::out_of_range&) {
+            }
+        }
+        std::istringstream iss(tok);
+        iss.imbue(std::locale::classic());
+        double dv = 0.0;
+        if (!(iss >> dv) || !std::isfinite(dv)) {
+            throw std::runtime_error("JSON number out of range");
+        }
+        return JsonValue(dv);
     }
     static constexpr int kMaxDepth = 128;
     JsonValue parse_value(int depth = 0) {
@@ -262,8 +324,11 @@ inline void dump_json_impl(const JsonValue& v, std::string& out, int indent, int
     if (v.is_bool()) { out += (v.as_bool() ? "true" : "false"); return; }
     if (v.is_int()) { out += std::to_string(v.as_int()); return; }
     if (v.is_double()) {
+        double d = v.as_double();
+        if (!std::isfinite(d)) { out += "null"; return; }
         std::ostringstream oss;
-        oss << std::setprecision(15) << v.as_double();
+        oss.imbue(std::locale::classic());
+        oss << std::setprecision(15) << d;
         out += oss.str();
         return;
     }
@@ -324,4 +389,4 @@ inline std::string dump_json_compact(const JsonValue& v) {
     return dump_json(v, 0, false);
 }
 
-} // namespace gdpm
+}

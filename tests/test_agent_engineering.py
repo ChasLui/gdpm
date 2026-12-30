@@ -3,7 +3,6 @@
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -390,7 +389,10 @@ def main():
         assert sig["schema_version"] == 1 and sig["command"] == "eject" and sig["editor_pid"] == os.getpid()
 
         signal_file.unlink()
-        pid_file.write_text("999999")
+        dead_proc = subprocess.Popen([sys.executable, "-c", ""])
+        dead_pid = dead_proc.pid
+        dead_proc.wait(timeout=5)
+        pid_file.write_text(str(dead_pid))
         rc, out, _ = run_cli(["list", "--project", str(proj), "--json"])
         assert rc == 0 and json.loads(out)["data"]["editor_running"] is False
         rc, out, _ = run_cli(["install", "--project", str(proj), "--store-dir", str(store_dir), "--json"])

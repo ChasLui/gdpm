@@ -471,14 +471,21 @@ def main():
                     'Console.WriteLine(json); return code;\n'
                 )
                 cs_env = os.environ.copy()
-                cs_env["GDPM_CORE_LIB"] = str(BUILD_DIR / ("libgdpm_core.dylib" if sys.platform == "darwin" else "libgdpm_core.so"))
-                cs_env["TEST_PROJECT"] = str(bridge_proj)
-                cs_proc = subprocess.run(
-                    ["dotnet", "run", "--nologo", "-v", "q",
-                     "-p:BaseIntermediateOutputPath=/tmp/gdpm_cs_sdk_obj/",
-                     "-p:BaseOutputPath=/tmp/gdpm_cs_sdk_bin/"],
-                    cwd=cs_dir, env=cs_env, capture_output=True, text=True,
+                core_lib_name = (
+                    "libgdpm_core.dylib" if sys.platform == "darwin"
+                    else ("gdpm_core.dll" if sys.platform == "win32" else "libgdpm_core.so")
                 )
+                cs_env["GDPM_CORE_LIB"] = str(BUILD_DIR / core_lib_name)
+                cs_env["TEST_PROJECT"] = str(bridge_proj)
+                with tempfile.TemporaryDirectory(prefix="gdpm_cs_sdk_") as cs_tmp:
+                    cs_obj = Path(cs_tmp) / "obj"
+                    cs_bin = Path(cs_tmp) / "bin"
+                    cs_proc = subprocess.run(
+                        ["dotnet", "run", "--nologo", "-v", "q",
+                         f"-p:BaseIntermediateOutputPath={cs_obj.as_posix()}/",
+                         f"-p:BaseOutputPath={cs_bin.as_posix()}/"],
+                        cwd=cs_dir, env=cs_env, capture_output=True, text=True,
+                    )
                 assert cs_proc.returncode == 0, f"C# SDK parity failed: {cs_proc.stdout} {cs_proc.stderr}"
                 cs_env_json = json.loads(cs_proc.stdout.strip().splitlines()[-1])
                 assert cs_env_json["data"]["manifest_hash"] == cpp_manifest_hash

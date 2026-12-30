@@ -1,0 +1,15 @@
+.gdpmrc
+.env
+.env.local
+.claude/settings.local.json
+.gemini/settings.local.json
+.codex/*.local.toml
+.omp/*.local.yml
+.agents/*.local.json
+.pi/settings.local.json
+.pi/mcp.local.json
+.dsh/*.local.yml
+CLAUDE.local.md
+build/wasm/gdpm.js
+build/wasm/gdpm.wasm
+build/wasm/manifest.json

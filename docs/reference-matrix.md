@@ -13,8 +13,8 @@
 | `godot-lock.schema.json` | `urn:gdpm:schema:v1:godot-lock` | `false` | `lockfile_version`, `gdpm_version`, `godot_version_constraint`, `manifest_hash`, `root_dependencies`, `packages` |
 | `godot.schema.json` | `urn:gdpm:schema:v1:godot` | `false` | `name`, `version` |
 | `mcp-plan.schema.json` | `urn:gdpm:schema:v1:mcp-plan` | `false` | `plan_hash`, `manifest_hash`, `operations`, `risk_summary` |
-| `registry-index.schema.json` | `urn:gdpm:schema:v1:registry-index` | `true` | `index_version`, `name`, `layout`, `packages` |
-| `registry-package.schema.json` | `urn:gdpm:schema:v1:registry-package` | `true` | `schema_version`, `name`, `versions` |
+| `registry-index.schema.json` | `urn:gdpm:schema:v1:registry-index` | `false` | `index_version`, `name`, `layout`, `packages` |
+| `registry-package.schema.json` | `urn:gdpm:schema:v1:registry-package` | `false` | `schema_version`, `name`, `versions` |
 
 ## 2. C ABI Exports (`core_cpp/include/gdpm_c_api.h`)
 
@@ -107,7 +107,7 @@
 | `validate` | `validate [file]` | Offline Draft 2020-12 JSON Schema validation |
 | `schema` | `schema` | Export JSON Schema / TS .d.ts / Python .pyi |
 | `mcp` | `mcp` | Start built-in MCP stdio server |
-| `exec` | `exec / dlx <tool>` | Run ephemeral Godot tool (gdx)\n |
+| `exec` | `exec / dlx <tool>` | Run ephemeral Godot tool (gdx) |
 
 ## 6. Verification Test Suites (`tests/`)
 
@@ -121,17 +121,18 @@
 | `test_docs_engineering.py` | `5` | `T66–T70` |
 | `test_git_github_engineering.py` | `5` | `T61–T65` |
 | `test_github_pages.py` | `6` | `T79–T84` |
+| `test_hardening.py` | `8` | `T85–T92` |
 | `test_roadmap_fullstack.py` | `8` | `T43–T50` |
 
 ## 7. Multi-Agent Harness & Environment Matrix
 
 | Harness | Config Paths | MCP Default | Safety / Sandbox Layer |
 | --- | --- | :---: | --- |
-| Antigravity (`agy`) | `.agents/skills.json`, `.agents/plugins.json`, `.agents/hooks.json`, `.agents/rules/`, `.agents/plugins/gdpm-dev/` | `--read-only` | `scripts/agent_guard_hook.py --harness agy` |
-| Claude Code (`claude`) | `CLAUDE.md`, `.mcp.json`, `.claude/settings.json`, `.claude/rules/`, `.claude/agents/`, `.claude/commands/` | `--read-only` | `permissions` + `scripts/agent_guard_hook.py --harness claude` |
-| OpenAI Codex (`codex`) | `.codex/config.toml`, `.codex/hooks.json`, `.codex/agents/*.toml` | `--read-only` | `sandbox_mode = "workspace-write"`, `network_access = false`, `PreToolUse` hook |
-| Gemini CLI (`gemini`) | `GEMINI.md`, `.gemini/settings.json`, `.gemini/agents/*.md`, `.gemini/commands/*.toml` | `--read-only` | `trust: false` MCP + `BeforeTool` hook + scoped subagents |
-| Oh My Pi (`omp`) | `.omp/config.yml`, `.omp/mcp.json`, `.omp/rules/`, `.omp/agents/`, `.omp/extensions/gdpm-guard.ts` | `--read-only` | `task.isolation.enabled: true` + `bash.patterns` deny + `tool_call` extension |
-| Pi (`pi`) | `.pi/settings.json`, `.pi/mcp.json`, `.pi/APPEND_SYSTEM.md`, `.pi/prompts/*.md`, `.pi/extensions/gdpm-guard.ts` | `--read-only` | `codemode` + `tool_call` guard extension + project-trust safe settings |
-| DeepSeek Harness (`dsh`) | `.dsh/gdpm.cordis.yml`, `.dsh/gdpm-audit.cordis.yml` | `--read-only` | Cordis patch overlays + `read-only` permission preset (audit overlay) |
-| Dev Container | `.devcontainer/devcontainer.json` | - | Non-root `vscode` + `GDPM_NON_INTERACTIVE=1` |
+| Antigravity (`agy`) | `.agents/` | `--read-only` | `scripts/agent_guard_hook.py --harness agy` |
+| Claude Code (`claude`) | `CLAUDE.md`, `.mcp.json`, `.claude/` | `--read-only` | `permissions` + `scripts/agent_guard_hook.py --harness claude` |
+| OpenAI Codex (`codex`) | `.codex/` | `--read-only` | `sandbox_mode = "workspace-write"`, `network_access = false`, `PreToolUse` hook |
+| Gemini CLI (`gemini`) | `GEMINI.md`, `.gemini/` | `--read-only` | `trust: false` MCP + `BeforeTool` hook + scoped subagents |
+| Oh My Pi (`omp`) | `.omp/` | `--read-only` | `task.isolation.enabled: true` + `bash.patterns` deny + `tool_call` extension |
+| Pi (`pi`) | `.pi/` | `--read-only` | `codemode` + `tool_call` guard extension + project-trust safe settings |
+| DeepSeek Harness (`dsh`) | `.dsh/` | `--read-only` | Cordis patch overlays + `read-only` permission preset (audit overlay) |
+| Dev Container | `.devcontainer/` | - | Non-root `vscode` + `GDPM_NON_INTERACTIVE=1` |

@@ -2,6 +2,7 @@
 name = "gdpm"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Safe Rust FFI bindings for libgdpm_core (Godot 4.7.2 Native Package Manager)"
 
 [lib]

@@ -3,7 +3,7 @@
 > 本文档属于 **`gdpm` & `gdx`（Godot 4.7.2 多入口包管理方案）** 架构设计文档集。返回总览：[README.md](../README.md) · [文档中心](./README.md)。
 > 相关文档：[清单规范与依赖解析](./manifests-and-resolution.md) · [多注册表适配器](./registries.md) · [存储与链接引擎](./storage-and-linking.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [核心模块接口契约](./module-contracts.md) · [AI Agent 友好架构](./agent-integration.md) · [测试与验收矩阵](./testing-and-verification.md)
 
-本文定义 `gdpm` & `gdx` 生态的权威 **JSON Schema（Draft 2020-12）** 体系，覆盖清单文件、锁文件、注册表协议、CLI `--json` 信封、MCP 规划结果与 CAS 索引等 7 份核心数据契约。通过单一权威 Schema 源（Single Source of Truth），同时服务于 **IDE 智能补全与实时校验**、**C++20 与纯 GDScript 双内核离线校验**、**CI 静态门禁（`gdpm validate`）** 以及 **AI Agent / Code Mode 零幻觉类型推导（`gdpm schema`）**。
+本文定义 `gdpm` & `gdx` 生态的权威 **JSON Schema（Draft 2020-12）** 体系，覆盖清单文件、锁文件、注册表协议、CLI `--json` 信封、MCP 规划结果与 CAS 索引等 7 份核心数据契约。通过单一权威 Schema 源（Single Source of Truth），同时服务于 **IDE 智能补全与实时校验**、**C++20 与纯 GDScript 双内核离线校验**、**CI 静态门禁（`gdpm validate`）** 以及 **AI Agent / Code Mode 强类型推导（`gdpm schema`）**。
 
 ---
 
@@ -96,7 +96,7 @@ flowchart TD
     Source --> SchemaStore["社区发布 (GitHub Raw URI + SchemaStore.org 自动匹配)"]
     Source --> GenTypes["gdpm schema 派生输出 (JSON Schema / TypeScript .d.ts / Python .pyi)"]
 
-    BuildEmbed --> CoreVal["libgdpm_core 离线校验引擎 (simdjson + Draft 2020-12 规则)"]
+    BuildEmbed --> CoreVal["libgdpm_core 离线校验引擎 (严格 RFC 8259 + Draft 2020-12 规则)"]
     BuildEmbed --> GdVal["纯 GDScript 兜底校验器 (100% 规则对等)"]
 
     SchemaStore --> IDE["IDE 实时补全与悬停文档 (VS Code / Cursor / Rider / Neovim)"]
@@ -113,7 +113,7 @@ flowchart TD
 为遵守一核十一端架构的**字节级行为一致性**红线，校验器按双路径实现并受一致性套件约束：
 
 1. **C++20 主路径（`libgdpm_core`）**：
-   - 复用 `simdjson` 高速解析 JSON DOM，执行内置 Draft 2020-12 校验规则，单次校验典型 `godot.json` 耗时 `< 0.2 ms`，1000 节点 `godot-lock.json` 耗时 `< 3 ms`。
+   - 复用自研严格 RFC 8259 JSON 解析器（`json_util.hpp`）与内置校验引擎（`schema_validator.hpp`），执行 7 份 Draft 2020-12 Schema（全部 `additionalProperties: false`）与交叉字段规则校验。
    - 通过 `gdpm_c_api.h` 暴露给无运行时二进制 CLI、GDExtension、`libgodot`、`Godot_mono` C#、Rust、Node.js、Python、Golang、Docker 容器与 WASM。
 2. **纯 GDScript 兜底路径**：
    - 鉴于 Godot 4.7.2 原生不内置通用 JSON Schema 引擎，纯 GDScript 兜底内核实现与上述 7 份 Schema **100% 规则语义对等**的结构化校验器（覆盖必填键、类型、枚举、正则、`additionalProperties` 与 `source` 条件分支），确保无原生二进制平台（如 Android 编辑器）输出完全一致的错误码与字段路径。
@@ -195,7 +195,7 @@ gdpm schema --target all --format pyi --out .godot_pm/types/gdpm.pyi
 
 ### 6.3 与 `gdpm init` 及 MCP Server 的联动
 
-- **`gdpm init`**：默认生成带 `"$schema"` 字段的 `godot.json`（可通过 `--no-schema` 关闭；离线环境支持 `--local-schema` 自动写入 `./.godot_pm/schemas/godot.schema.json` 并同步落盘本地 Schema）。
+- **`gdpm init`**：默认生成带 `"$schema"` 字段的 `godot.json`（可通过 `--template` 与 `--write-git-config` 定制初始模板与 `.gitignore`/`.gitattributes`）。
 - **MCP Server**：Agent 可通过 `gdpm schema --target <name> --format jsonschema` 或读取只读资源快速获取精确结构定义；MCP 工具自身入参（Tool Input Schema）亦复用本体系的 Draft 2020-12 `$defs` 子集，消除 CLI 与 MCP 字段命名漂移。
 
 ---

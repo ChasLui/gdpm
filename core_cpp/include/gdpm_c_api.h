@@ -45,4 +45,4 @@ GDPM_API void gdpm_result_free(gdpm_result_t* res);
 }
 #endif
 
-#endif /* GDPM_C_API_H */
+#endif

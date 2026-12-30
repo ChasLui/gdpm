@@ -200,6 +200,11 @@
   background: var(--accent-tint);
 }
 
+.pg-mini-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
 .pg-file-tree {
   flex: 1 1 auto;
   max-height: 460px;

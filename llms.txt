@@ -19,11 +19,11 @@
 - [JSON Schema 规范与跨运行时校验契约（Draft 2020-12）](./docs/json-schema.md)
 - [清单规范、确定性锁文件与扁平化依赖解析](./docs/manifests-and-resolution.md)
 - [核心模块接口契约与错误码规范（Module Contracts）](./docs/module-contracts.md)
-- [高性能架构与百倍加速工程规范（Performance Engineering）](./docs/performance.md)
+- [高性能架构与热路径优化规范（Performance Engineering）](./docs/performance.md)
 - [多注册表适配器与网络可靠性设计](./docs/registries.md)
 - [安全边界、威胁模型与分阶段实施路线](./docs/security-and-roadmap.md)
 - [存储引擎与混合链接机制（Storage & Linking）](./docs/storage-and-linking.md)
-- [测试策略、跨平台验证与百倍性能基准矩阵（Testing & Verification）](./docs/testing-and-verification.md)
+- [测试策略、跨平台验证与性能基准矩阵（Testing & Verification）](./docs/testing-and-verification.md)
 
 ## Architecture Decision Records
 

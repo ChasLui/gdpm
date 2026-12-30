@@ -279,6 +279,136 @@ await vfs3.wipeOpfs();
 const wipedStats = await vfs3.getStats();
 assert.equal(wipedStats.opfsFiles, 0, "Expected OPFS files to be 0 after wipeOpfs");
 
+const modDel1 = await createGdpmModule({ wasmBinary });
+const vfsDel1 = createOpfsVfs(modDel1.FS, { storageApi: mock.storageApi, namespace: "gdpm-del-v1" });
+assert.equal(await vfsDel1.init("opfs"), "opfs-sync-handle");
+vfsDel1.mountPoint("/workspace", "workspace", 0o755);
+vfsDel1.mountPoint("/store", "store", 0o700);
+modDel1.FS.writeFile("/workspace/keep.txt", "keep");
+modDel1.FS.writeFile("/workspace/drop.txt", "drop");
+modDel1.FS.symlink("/workspace/keep.txt", "/workspace/link_to_keep.txt");
+await vfsDel1.syncAll(false);
+assert.ok(mock.rootNode.children.get("gdpm-del-v1").children.get("workspace").children.has("keep.txt"));
+assert.ok(mock.rootNode.children.get("gdpm-del-v1").children.get("workspace").children.has("drop.txt"));
+assert.equal(mock.rootNode.children.get("gdpm-del-v1").children.get("workspace").children.has("link_to_keep.txt"), false, "Symlink must be skipped via lstat");
+
+modDel1.FS.unlink("/workspace/drop.txt");
+await vfsDel1.syncAll(false);
+assert.equal(mock.rootNode.children.get("gdpm-del-v1").children.get("workspace").children.has("drop.txt"), false, "Deleted file must be removed from OPFS");
+
+const modDel2 = await createGdpmModule({ wasmBinary });
+const vfsDel2 = createOpfsVfs(modDel2.FS, { storageApi: mock.storageApi, namespace: "gdpm-del-v1" });
+await vfsDel2.init("opfs");
+vfsDel2.mountPoint("/workspace", "workspace", 0o755);
+vfsDel2.mountPoint("/store", "store", 0o700);
+await vfsDel2.syncAll(true);
+assert.ok(modDel2.FS.stat("/workspace/keep.txt"));
+assert.throws(() => modDel2.FS.stat("/workspace/drop.txt"), "Deleted file must not reappear after reload");
+
+await vfsDel2.setBackend("memfs");
+modDel2.FS.unlink("/workspace/keep.txt");
+modDel2.FS.writeFile("/workspace/fresh.txt", "fresh");
+await vfsDel2.setBackend("opfs");
+const delWsNode = mock.rootNode.children.get("gdpm-del-v1").children.get("workspace");
+assert.equal(delWsNode.children.has("keep.txt"), false, "OPFS->MEMFS->OPFS must not resurrect deleted ghost file");
+assert.ok(delWsNode.children.has("fresh.txt"), "OPFS->MEMFS->OPFS must persist newly created file");
+await vfsDel2.wipeOpfs();
+
+let abortedCount = 0;
+let closedCount = 0;
+function createWritableOnlyMock() {
+  const root = { kind: "directory", name: "", children: new Map() };
+  let failWrites = false;
+  function makeFile(node) {
+    return {
+      kind: "file",
+      name: node.name,
+      async getFile() {
+        const copy = new Uint8Array(node.data);
+        return { size: copy.length, async arrayBuffer() { return copy.buffer; } };
+      },
+      async createWritable() {
+        return {
+          async write(bytes) {
+            if (failWrites && node.name !== ".gdpm_opfs_probe") {
+              throw new Error("Simulated quota error");
+            }
+            node.data = bytes instanceof Uint8Array ? new Uint8Array(bytes) : new Uint8Array(bytes);
+          },
+          async abort() {
+            abortedCount += 1;
+          },
+          async close() {
+            closedCount += 1;
+          },
+        };
+      },
+    };
+  }
+  function makeDir(dirNode) {
+    return {
+      kind: "directory",
+      name: dirNode.name,
+      async getDirectoryHandle(name, opts) {
+        let child = dirNode.children.get(name);
+        if (!child) {
+          if (opts && opts.create) {
+            child = { kind: "directory", name, children: new Map() };
+            dirNode.children.set(name, child);
+          } else {
+            const err = new Error(name);
+            err.name = "NotFoundError";
+            throw err;
+          }
+        }
+        return makeDir(child);
+      },
+      async getFileHandle(name, opts) {
+        let child = dirNode.children.get(name);
+        if (!child) {
+          if (opts && opts.create) {
+            child = { kind: "file", name, data: new Uint8Array(0) };
+            dirNode.children.set(name, child);
+          } else {
+            const err = new Error(name);
+            err.name = "NotFoundError";
+            throw err;
+          }
+        }
+        return makeFile(child);
+      },
+      async removeEntry(name) {
+        dirNode.children.delete(name);
+      },
+      async *entries() {
+        for (const [name, child] of dirNode.children.entries()) {
+          yield [name, child.kind === "directory" ? makeDir(child) : makeFile(child)];
+        }
+      },
+    };
+  }
+  return {
+    setFailWrites: (v) => { failWrites = v; },
+    storageApi: {
+      async getDirectory() { return makeDir(root); },
+      async estimate() { return { usage: 0, quota: 1024 * 1024 }; },
+    },
+  };
+}
+
+const wMock = createWritableOnlyMock();
+const modW = await createGdpmModule({ wasmBinary });
+const vfsW = createOpfsVfs(modW.FS, { storageApi: wMock.storageApi, namespace: "gdpm-writable-v1" });
+assert.equal(await vfsW.init("opfs"), "opfs-writable");
+vfsW.mountPoint("/workspace", "workspace", 0o755);
+vfsW.mountPoint("/store", "store", 0o700);
+const probeClosed = closedCount;
+wMock.setFailWrites(true);
+modW.FS.writeFile("/workspace/boom.txt", "boom");
+await assert.rejects(() => vfsW.syncAll(false), /Simulated quota error/);
+assert.equal(abortedCount, 1, "Expected createWritable abort() to be called on write failure");
+assert.equal(closedCount, probeClosed, "Expected createWritable close() NOT to be called on write failure");
+
 const modFallback = await createGdpmModule({ wasmBinary });
 const vfsFallback = createOpfsVfs(modFallback.FS, { storageApi: null });
 const fallbackBackend = await vfsFallback.init("opfs");
@@ -288,4 +418,4 @@ vfsFallback.mountPoint("/store", "store", 0o700);
 await vfsFallback.syncAll(false);
 
 assert.equal(mock.getOpenHandles(), 0, "All OPFS sync handles must be closed");
-console.log(`[PASS] OPFS VFS end-to-end tests passed (${blobRelKeys.length} CAS blobs persisted across reload, same-size tamper caught, fallback OK)`);
+console.log(`[PASS] OPFS VFS end-to-end tests passed (${blobRelKeys.length} CAS blobs persisted across reload, same-size tamper caught, delete/ghost/abort/symlink/fallback OK)`);

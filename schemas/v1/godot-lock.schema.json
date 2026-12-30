@@ -11,6 +11,64 @@
     "godot_version_constraint": { "type": "string", "minLength": 1 },
     "manifest_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
     "root_dependencies": { "type": "object", "additionalProperties": { "type": "string" } },
-    "packages": { "type": "object" }
+    "packages": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+      "additionalProperties": { "$ref": "#/$defs/LockedPackage" }
+    }
+  },
+  "$defs": {
+    "FileMeta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sha256", "size"],
+      "properties": {
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "size": { "type": "integer", "minimum": 0 },
+        "executable": { "type": "boolean" }
+      }
+    },
+    "LockedPackage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "version"],
+      "properties": {
+        "source": { "type": "string", "enum": ["registry", "github", "local", "assetlib", "asset_store"] },
+        "version": { "type": "string", "minLength": 1 },
+        "local_path": { "type": "string" },
+        "link": { "type": "boolean" },
+        "auto_enable": { "type": "boolean" },
+        "dev": { "type": "boolean" },
+        "overridden": { "type": "boolean" },
+        "requires_editor": { "type": "boolean" },
+        "godot_version": { "type": "string" },
+        "bin": { "type": "object", "additionalProperties": { "type": "string" } },
+        "dependencies": { "type": "object", "additionalProperties": { "type": "string" } },
+        "resolved_from": { "type": "object" },
+        "download": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["url"],
+          "properties": {
+            "url": { "type": "string" },
+            "archive_sha256": { "type": "string", "pattern": "^(?:[0-9a-f]{64})?$" }
+          }
+        },
+        "extraction": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "strip_single_root": { "type": "boolean" },
+            "subfolder": { "type": "string" },
+            "exclude": { "type": "array", "items": { "type": "string" } },
+            "executable_paths": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "files": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/FileMeta" }
+        }
+      }
+    }
   }
 }

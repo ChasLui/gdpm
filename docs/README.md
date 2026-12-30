@@ -43,7 +43,7 @@ flowchart LR
 | MCP Resources | `core_cpp/src/engine.cpp` | `5` |
 | MCP Prompts | `core_cpp/src/engine.cpp` | `4` |
 | CLI Commands | `core_cpp/targets/cli_native/main.cpp` | `18` |
-| Verification Cases (`T1–T84`) | `tests/*.py` | `84` |
+| Verification Cases (`T1–T92`) | `tests/*.py` | `92` |
 <!-- END:GDPM_GENERATED:INVARIANT_SUMMARY -->
 
 ## Specification Catalog
@@ -58,11 +58,11 @@ flowchart LR
 | [json-schema.md](./json-schema.md) | JSON Schema 规范与跨运行时校验契约（Draft 2020-12） | `1` | `1` |
 | [manifests-and-resolution.md](./manifests-and-resolution.md) | 清单规范、确定性锁文件与扁平化依赖解析 | `1` | `4` |
 | [module-contracts.md](./module-contracts.md) | 核心模块接口契约与错误码规范（Module Contracts） | `0` | `0` |
-| [performance.md](./performance.md) | 高性能架构与百倍加速工程规范（Performance Engineering） | `0` | `0` |
+| [performance.md](./performance.md) | 高性能架构与热路径优化规范（Performance Engineering） | `0` | `0` |
 | [registries.md](./registries.md) | 多注册表适配器与网络可靠性设计 | `1` | `3` |
 | [security-and-roadmap.md](./security-and-roadmap.md) | 安全边界、威胁模型与分阶段实施路线 | `1` | `0` |
 | [storage-and-linking.md](./storage-and-linking.md) | 存储引擎与混合链接机制（Storage & Linking） | `3` | `2` |
-| [testing-and-verification.md](./testing-and-verification.md) | 测试策略、跨平台验证与百倍性能基准矩阵（Testing & Verification） | `0` | `0` |
+| [testing-and-verification.md](./testing-and-verification.md) | 测试策略、跨平台验证与性能基准矩阵（Testing & Verification） | `0` | `0` |
 | [reference-matrix.md](./reference-matrix.md) | SSOT Auto-Generated Reference Matrix | `0` | `0` |
 <!-- END:GDPM_GENERATED:DOC_CATALOG -->
 

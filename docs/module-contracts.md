@@ -3,7 +3,7 @@
 > 本文档属于 **`gdpm` & `gdx`（Godot 4.7.2 多入口包管理方案）** 架构设计文档集。返回总览：[README.md](../README.md) · [文档中心](./README.md)。
 > 相关文档：[总体架构](./architecture.md) · [清单与依赖解析](./manifests-and-resolution.md) · [JSON Schema 规范](./json-schema.md) · [CAS 存储与链接引擎](./storage-and-linking.md) · [多注册表适配器](./registries.md) · [临时工具运行器 `gdx`](./gdx-runner.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [高性能架构](./performance.md) · [AI Agent 规范](./agent-integration.md) · [测试与验收矩阵](./testing-and-verification.md)
 
-本文档为同源内核（`libgdpm_core` C++20 与纯 GDScript 兜底）下 10 个核心模块定义**零歧义的公开接口签名、强类型数据模型（DTO）、异步协程约定、全局稳定错误码映射表以及十一端 C ABI 绑定契约**，供 Phase 1–3 多端并行编码时严格遵循。契约已落地于 `core_cpp/` 与 `addons/gdpm/` 并由 `T1–T70` 自动化门禁持续校验。
+本文档为同源内核（`libgdpm_core` C++20 与纯 GDScript 兜底）下 10 个核心模块定义**零歧义的公开接口签名、强类型数据模型（DTO）、异步协程约定、全局稳定错误码映射表以及十一端 C ABI 绑定契约**，供 Phase 1–3 多端并行编码时严格遵循。契约已落地于 `core_cpp/` 与 `addons/gdpm/` 并由 `T1–T92` 自动化门禁持续校验。
 
 ---
 
@@ -155,10 +155,10 @@
 | **2. Godot C++ GDExtension** | `godot-cpp` 暴露 `GdpmCore` (`RefCounted`) | 后台 C++ 线程执行 I/O，经 `call_deferred` 发出 `progress` / `completed` 信号 | 缺失平台二进制时由 `plugin.gd` 自动回退纯 GDScript 内核 |
 | **3. `libgodot` 嵌入式宿主** | `dlopen` / `LoadLibraryW` 按需加载 `libgodot` | **严格单次生命周期**：同一 OS 进程内仅允许 1 次创建-执行-销毁闭环（避免引擎 C++ 静态状态跨轮残留）；多项目或 `requires_editor: true` 仍走外部子进程隔离 | 未配置 `libgodot` 时透明回退外部 `godot --headless` 子进程 |
 | **4. C#（`Godot_mono`）** | 编辑器内调 GDExtension `GdpmCore`；独立 .NET 进程 P/Invoke `gdpm_c_api.h` | 封装为标准 `Task<GdpmResult>`（支持 `CancellationToken`） | 联动 `MonoCsprojSync` 校验 `engine_flavor: "mono"` 并触发 `.csproj` 重载 |
-| **5. Rust（`gdpm-rs`）** | `gdpm-sys`（`bindgen`）+ 安全封装 `gdpm` crate | 零拷贝 RAII 自动 `Drop` 释放 `gdpm_result_t`，可选 `tokio` 异步适配与 `libgodot` feature | 与 `godot-rust`（`gdext`）工作区无缝集成 |
-| **6. Node.js（`@gdpm/core`）** | N-API 异步工作项（`napi_create_async_work`） | 返回标准 `Promise<GdpmResult>`，绝不阻塞 Node 事件循环 | 缺失预编译 N-API 二进制时自动降级加载内嵌 `gdpm.wasm` |
-| **7. Python（`gdpm`）** | `nanobind` / `cffi` 封装 `gdpm_c_api.h` | 调用 `gdpm_exec_command` 时**必须释放 GIL**，支持多线程与 `asyncio` 封装 | 预编译 manylinux / macOS / Windows wheels，直接用于 Blender/DCC 与 CI |
-| **8. Golang（`gdpm-go`）** | 构建标签双路径：`cgo` 直调 `gdpm_c_api.h`（享 OS Syscall 硬链接/Reflink）；`CGO_ENABLED=0` 切换纯 Go `wazero` 运行 `gdpm.wasm` | 支持 `context.Context` 取消信号映射至 `gdpm_cancel()`；`Client.Close()` 显式释放上下文并配 `runtime.SetFinalizer` 兜底 | 零 CGO 模式物化自动降级为安全 `copy`（或经 Go `os.Link` 宿主桥接），支持纯静态交叉编译与 `scratch` 容器 |
+| **5. Rust 生态绑定（`bindings/rust/`）** | 手工 C ABI 封装（`src/lib.rs` + `build.rs`） | RAII `ResultGuard` 自动释放 `gdpm_result_t`，完整 RFC 8259 转义 | 动态链接 `libgdpm_core` C ABI |
+| **6. Node.js 生态绑定（`bindings/nodejs/`）** | ESM CLI 桥接封装（`index.mjs`） | 经 `execFile` 调用 `gdpm --json`（32 MiB 缓冲 + `AbortSignal`） | 参数安全插入 `--` 之前，支持 `planAndApply()` |
+| **7. Python 生态绑定（`bindings/python/`）** | `ctypes` 绑定（`gdpm/__init__.py`） | `RLock` 生命周期锁与回调异常保护 | 原生 Python API、`plan_and_apply()` 与进度回调 |
+| **8. Golang（`bindings/go/`）** | 构建标签双路径：`cgo` 直调 `gdpm_c_api.h`；`CGO_ENABLED=0` 提供 `!cgo` 存根（返回结构化 `ERR_UNSUPPORTED_OPERATION`） | 互斥锁 + `WaitGroup` 确保 `Close()` 与取消 goroutine 零竞态 | 支持 `context.Context` 取消传播 |
 | **9. WASM（Web / WASI）** | Emscripten 导出 JS Promise / WASI Preview 2 WIT 接口 | Web 端强制运行于 Dedicated Web Worker，优先使用 **OPFS `createSyncAccessHandle`**（降级 IndexedDB 批量事务），启用 SIMD128 | 自动降级 `import_method = "copy"`，禁用宿主链接原语 |
-| **10. Docker / OCI 容器** | 多架构镜像封装静态无运行时 `gdpm` 二进制（`slim` 变体 `< 15 MB`）与无头 Godot 4.7.2（`godot-ci` 变体） | 非 root 用户（`UID/GID 10001`）+ 只读根文件系统 + BuildKit 共享 CAS 卷挂载 | 自动探测 OverlayFS 跨层边界（同卷挂载命中硬链接/Reflink，跨层自动安全降级 `copy`）；支持容器化 `gdpm mcp --read-only` |
+| **10. Docker / OCI 容器** | 非 root 多阶段镜像（`debian:bookworm-slim` 与 Godot 4.7.2 无头 CI 变体） | 非 root 用户（`UID/GID 10001`）+ 共享 CAS 卷挂载 | 同卷挂载命中硬链接/Reflink，跨层自动降级 `copy`；支持容器化 `gdpm mcp --read-only` |
 | **11. 纯 GDScript 兜底** | 直接实现 §3 全部 10 个模块契约 | `WorkerThreadPool.add_group_task()` + `HTTPRequest` 双队列池 | 零原生二进制依赖，与 C ABI 产出字节级一致的锁文件与 `--json` 信封 |

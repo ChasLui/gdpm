@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import os
 import stat
 import subprocess
 import sys
@@ -27,16 +28,19 @@ def run_git(repo_root: Path, args: list[str], check: bool = True) -> subprocess.
         capture_output=True,
         text=True,
         check=check,
+        timeout=15,
     )
 
 
 def ensure_executable_hooks(repo_root: Path) -> None:
     hooks_dir = repo_root / ".githooks"
     if not hooks_dir.is_dir():
-        return
+        raise FileNotFoundError(f"Missing hooks directory: {hooks_dir}")
     for hook_name in HOOK_NAMES:
         hook_path = hooks_dir / hook_name
-        if hook_path.is_file():
+        if not hook_path.is_file():
+            raise FileNotFoundError(f"Missing hook file: {hook_path}")
+        if os.name != "nt":
             current_mode = hook_path.stat().st_mode
             hook_path.chmod(current_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH | 0o755)
 
@@ -58,12 +62,14 @@ def check_configuration(repo_root: Path) -> int:
             errors.append(f"{key}: expected {expected_value!r}, got {actual_value!r}")
 
     hooks_dir = repo_root / ".githooks"
-    if hooks_dir.is_dir():
+    if not hooks_dir.is_dir():
+        errors.append(f"missing hooks directory: {hooks_dir}")
+    else:
         for hook_name in HOOK_NAMES:
             hook_path = hooks_dir / hook_name
             if not hook_path.is_file():
                 errors.append(f"missing hook: {hook_path}")
-            elif not (hook_path.stat().st_mode & stat.S_IXUSR):
+            elif os.name != "nt" and not (hook_path.stat().st_mode & stat.S_IXUSR):
                 errors.append(f"hook not executable: {hook_path}")
 
     if errors:

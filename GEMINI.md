@@ -8,7 +8,7 @@ See [AGENTS.md](./AGENTS.md) for the full architecture map and change checklist.
 - **7 C ABI exports** in `core_cpp/include/gdpm_c_api.h`.
 - **23 canonical `ERR_*` codes** aligned across `core_cpp/src/agent_support.hpp`, C++ core emissions, `addons/gdpm/core/gdpm_result.gd`, and `skills/gdpm/references/error-remediation.md`.
 - **10 MCP tools** (5 exposed under `--read-only`), **5 MCP resources**, **4 MCP prompts**.
-- **Zero extra runtime dependencies** in `core_cpp/` with strict `-Wall -Wextra -Werror`.
+- **Zero extra third-party runtime dependencies** in `core_cpp/` (links only system `zlib`, `libcurl`, and `dl`) with strict `-Wall -Wextra -Werror`.
 - **Markdown Docs SSOT**: `python3 scripts/check_docs_engineering.py` and `python3 scripts/generate_docs.py --check`.
 - **Multi-Agent Environment**: `python3 scripts/check_agent_environment.py` and `python3 scripts/doctor_agents.py --portable --json`.
 - **SHA-pinned Node-24 GitHub Actions** with minimal `permissions:`, explicit `timeout-minutes:`, and zero secrets or personal paths.

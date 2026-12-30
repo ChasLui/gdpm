@@ -8,7 +8,31 @@
   "properties": {
     "plan_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
     "manifest_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
-    "operations": { "type": "array" },
-    "risk_summary": { "type": "object" }
+    "operations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["action", "pkg_id"],
+        "properties": {
+          "action": { "type": "string", "enum": ["add", "keep", "remove", "update"] },
+          "pkg_id": { "type": "string", "minLength": 1 },
+          "version": { "type": "string" },
+          "source": { "type": "string" },
+          "installed": { "type": "boolean" }
+        }
+      }
+    },
+    "risk_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool_scripts", "editor_plugins", "gdextensions", "executable_paths", "requires_editor"],
+      "properties": {
+        "tool_scripts": { "type": "array", "items": { "type": "string" } },
+        "editor_plugins": { "type": "array", "items": { "type": "string" } },
+        "gdextensions": { "type": "array", "items": { "type": "string" } },
+        "executable_paths": { "type": "array", "items": { "type": "string" } },
+        "requires_editor": { "type": "boolean" }
+      }
+    }
   }
 }

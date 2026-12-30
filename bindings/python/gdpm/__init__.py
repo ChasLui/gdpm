@@ -1,7 +1,9 @@
 import ctypes
+import ctypes.util
 import json
 import os
 import platform
+import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -21,7 +23,6 @@ def _default_lib_path() -> Path:
     env_p = os.environ.get("GDPM_CORE_LIB")
     if env_p:
         return Path(env_p)
-    repo_root = Path(__file__).resolve().parents[3]
     sys_name = platform.system()
     if sys_name == "Darwin":
         name = "libgdpm_core.dylib"
@@ -29,36 +30,58 @@ def _default_lib_path() -> Path:
         name = "gdpm_core.dll"
     else:
         name = "libgdpm_core.so"
-    return repo_root / "build" / name
+    pkg_local = Path(__file__).resolve().parent / name
+    if pkg_local.is_file():
+        return pkg_local
+    repo_build = Path(__file__).resolve().parents[3] / "build" / name
+    if repo_build.is_file():
+        return repo_build
+    found = ctypes.util.find_library("gdpm_core")
+    if found:
+        return Path(found)
+    return repo_build
 
 
 class GdpmClient:
-    """Thin Python ctypes/FFI binding over libgdpm_core (gdpm_c_api.h)."""
-
     def __init__(self, project: str = ".", lib_path: Optional[str] = None, config: Optional[Dict[str, Any]] = None):
         lp = Path(lib_path) if lib_path else _default_lib_path()
         self._lib = ctypes.CDLL(str(lp))
+        self._lib.gdpm_abi_version.argtypes = []
         self._lib.gdpm_abi_version.restype = ctypes.c_uint32
+        self._lib.gdpm_core_version.argtypes = []
         self._lib.gdpm_core_version.restype = ctypes.c_char_p
         self._lib.gdpm_ctx_create.argtypes = [ctypes.c_char_p]
         self._lib.gdpm_ctx_create.restype = ctypes.c_void_p
         self._lib.gdpm_ctx_destroy.argtypes = [ctypes.c_void_p]
+        self._lib.gdpm_ctx_destroy.restype = None
         self._lib.gdpm_cancel.argtypes = [ctypes.c_void_p]
-        self._lib.gdpm_exec_command.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p]
+        self._lib.gdpm_cancel.restype = None
+        self._lib.gdpm_exec_command.argtypes = [ctypes.c_void_p, ctypes.c_char_p, _CProgressFn, ctypes.c_void_p]
         self._lib.gdpm_exec_command.restype = _GdpmResult
         self._lib.gdpm_result_free.argtypes = [ctypes.POINTER(_GdpmResult)]
+        self._lib.gdpm_result_free.restype = None
 
-        if self._lib.gdpm_abi_version() != 1:
-            raise RuntimeError(f"Unsupported gdpm ABI version: {self._lib.gdpm_abi_version()}")
+        abi_ver = int(self._lib.gdpm_abi_version())
+        if abi_ver != 1:
+            raise RuntimeError(f"Unsupported gdpm ABI version: {abi_ver}")
 
+        self._lock = threading.RLock()
         self.project = str(project)
         cfg_bytes = json.dumps(config or {}).encode("utf-8")
-        self._ctx = self._lib.gdpm_ctx_create(cfg_bytes)
+        ctx = self._lib.gdpm_ctx_create(cfg_bytes)
+        if not ctx:
+            raise RuntimeError("gdpm_ctx_create returned NULL")
+        self._ctx: Optional[int] = int(ctx)
 
     def close(self) -> None:
-        if getattr(self, "_ctx", None):
-            self._lib.gdpm_ctx_destroy(self._ctx)
-            self._ctx = None
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return
+        with lock:
+            ctx = getattr(self, "_ctx", None)
+            if ctx:
+                self._ctx = None
+                self._lib.gdpm_ctx_destroy(ctx)
 
     def __enter__(self) -> "GdpmClient":
         return self
@@ -75,41 +98,55 @@ class GdpmClient:
 
     @property
     def core_version(self) -> str:
-        return self._lib.gdpm_core_version().decode("utf-8")
+        raw = self._lib.gdpm_core_version()
+        return raw.decode("utf-8") if raw else ""
 
     def cancel(self) -> None:
-        if getattr(self, "_ctx", None):
-            self._lib.gdpm_cancel(self._ctx)
+        with self._lock:
+            if self._ctx:
+                self._lib.gdpm_cancel(self._ctx)
 
     def exec(self, command: str, progress_cb: Optional[ProgressCallback] = None, **kwargs: Any) -> Dict[str, Any]:
-        payload = {"command": command, "project": self.project, **kwargs}
+        payload = dict(kwargs)
+        payload["project"] = payload.get("project", self.project)
+        payload["command"] = command
         raw_req = json.dumps(payload).encode("utf-8")
-        c_cb: Any = None
         if progress_cb is not None:
             def _trampoline(stage_ptr: bytes, current: int, total: int, _ud: Any) -> None:
-                stage_text = stage_ptr.decode("utf-8", errors="replace") if stage_ptr else ""
-                progress_cb(stage_text, int(current), int(total))
+                try:
+                    stage_text = stage_ptr.decode("utf-8", errors="replace") if stage_ptr else ""
+                    progress_cb(stage_text, int(current), int(total))
+                except Exception:
+                    return
             c_cb = _CProgressFn(_trampoline)
-        res = self._lib.gdpm_exec_command(self._ctx, raw_req, c_cb, None)
-        try:
-            raw_json = ctypes.string_at(res.json_envelope, res.json_len).decode("utf-8")
-            return json.loads(raw_json)
-        finally:
-            self._lib.gdpm_result_free(ctypes.byref(res))
+        else:
+            c_cb = _CProgressFn(0)
+        with self._lock:
+            if not self._ctx:
+                raise RuntimeError("GdpmClient is closed")
+            res = self._lib.gdpm_exec_command(self._ctx, raw_req, c_cb, None)
+            try:
+                if not res.json_envelope:
+                    raise RuntimeError("gdpm_exec_command returned NULL json_envelope")
+                raw_json = ctypes.string_at(res.json_envelope, res.json_len).decode("utf-8")
+                return json.loads(raw_json)
+            finally:
+                self._lib.gdpm_result_free(ctypes.byref(res))
 
     def init(self, **kwargs: Any) -> Dict[str, Any]:
         return self.exec("init", **kwargs)
 
-    def validate(self, file: Optional[str] = None, schema: str = "") -> Dict[str, Any]:
-        kw: Dict[str, Any] = {}
+    def validate(self, file: Optional[str] = None, schema: str = "", **kwargs: Any) -> Dict[str, Any]:
+        kw: Dict[str, Any] = dict(kwargs)
         if schema:
             kw["schema"] = schema
         if file:
             kw["file"] = file
         return self.exec("validate", **kw)
 
-    def validate_many(self, files: List[str], schema: str = "") -> Dict[str, Any]:
-        kw: Dict[str, Any] = {"files": list(files)}
+    def validate_many(self, files: List[str], schema: str = "", **kwargs: Any) -> Dict[str, Any]:
+        kw: Dict[str, Any] = dict(kwargs)
+        kw["files"] = list(files)
         if schema:
             kw["schema"] = schema
         return self.exec("validate", **kw)
@@ -129,8 +166,8 @@ class GdpmClient:
     def ci_install(self, **kwargs: Any) -> Dict[str, Any]:
         return self.exec("ci-install", **kwargs)
 
-    def store_status(self, store_dir: Optional[str] = None) -> Dict[str, Any]:
-        kw: Dict[str, Any] = {}
+    def store_status(self, store_dir: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+        kw: Dict[str, Any] = dict(kwargs)
         if store_dir:
             kw["store_dir"] = store_dir
         return self.exec("store_status", **kw)
@@ -165,14 +202,31 @@ class GdpmClient:
     def export_prepare(self, **kwargs: Any) -> Dict[str, Any]:
         return self.exec("export_prepare", **kwargs)
 
-    def store_verify(self, store_dir: Optional[str] = None, fast: bool = False) -> Dict[str, Any]:
-        kw: Dict[str, Any] = {"fast": fast}
+    def store_verify(
+        self,
+        store_dir: Optional[str] = None,
+        fast: bool = False,
+        quarantine: bool = False,
+        repair: bool = False,
+        progress_cb: Optional[ProgressCallback] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        kw: Dict[str, Any] = dict(kwargs)
+        kw.update({"fast": fast, "quarantine": quarantine, "repair": repair})
         if store_dir:
             kw["store_dir"] = store_dir
-        return self.exec("store_verify", **kw)
+        return self.exec("store_verify", progress_cb=progress_cb, **kw)
 
-    def store_prune(self, store_dir: Optional[str] = None, dry_run: bool = True, max_age_days: int = 14, force: bool = False) -> Dict[str, Any]:
-        kw: Dict[str, Any] = {"dry_run": dry_run, "max_age_days": max_age_days, "force": force}
+    def store_prune(
+        self,
+        store_dir: Optional[str] = None,
+        dry_run: bool = True,
+        max_age_days: int = 14,
+        force: bool = False,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        kw: Dict[str, Any] = dict(kwargs)
+        kw.update({"dry_run": dry_run, "max_age_days": max_age_days, "force": force})
         if store_dir:
             kw["store_dir"] = store_dir
         return self.exec("store_prune", **kw)
@@ -180,8 +234,9 @@ class GdpmClient:
     def pack(self, **kwargs: Any) -> Dict[str, Any]:
         return self.exec("pack", **kwargs)
 
-    def schema(self, target: str = "godot", fmt: str = "jsonschema", out: str = "") -> Dict[str, Any]:
-        kw: Dict[str, Any] = {"target": target, "format": fmt}
+    def schema(self, target: str = "godot", fmt: str = "jsonschema", out: str = "", **kwargs: Any) -> Dict[str, Any]:
+        kw: Dict[str, Any] = dict(kwargs)
+        kw.update({"target": target, "format": fmt})
         if out:
             kw["out"] = out
         return self.exec("schema", **kw)
@@ -192,13 +247,14 @@ class GdpmClient:
         allow_editor_plugins: bool = False,
         allow_gdextensions: bool = False,
         allow_executables: bool = False,
+        allow_requires_editor: bool = False,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         plan_res = self.plan(**kwargs)
         if not plan_res.get("ok"):
             return plan_res
-        plan_data = plan_res["data"]
-        risk_summary = plan_data.get("risk_summary", {})
+        plan_data = plan_res.get("data") or {}
+        risk_summary = plan_data.get("risk_summary") or {}
         blocked_risks: Dict[str, Any] = {}
         if not allow_tool_scripts and risk_summary.get("tool_scripts"):
             blocked_risks["tool_scripts"] = risk_summary["tool_scripts"]
@@ -208,6 +264,8 @@ class GdpmClient:
             blocked_risks["gdextensions"] = risk_summary["gdextensions"]
         if not allow_executables and risk_summary.get("executable_paths"):
             blocked_risks["executable_paths"] = risk_summary["executable_paths"]
+        if not allow_requires_editor and risk_summary.get("requires_editor"):
+            blocked_risks["requires_editor"] = True
         if blocked_risks:
             return {
                 "schema_version": 1,
@@ -234,21 +292,32 @@ class GdpmClient:
                     ],
                 },
             }
-        install_res = self.install(**kwargs)
-        if not install_res.get("ok"):
-            return install_res
+        mode = str(kwargs.get("mode", "install"))
+        apply_kwargs = {k: v for k, v in kwargs.items() if k not in ("mode", "dry_run")}
+        if mode == "install":
+            apply_kwargs["expected_plan_hash"] = plan_data.get("plan_hash", "")
+            apply_res = self.install(**apply_kwargs)
+        elif mode == "update":
+            apply_kwargs["expected_plan_hash"] = plan_data.get("plan_hash", "")
+            apply_res = self.update(**apply_kwargs)
+        elif mode == "remove":
+            apply_res = self.remove(**apply_kwargs)
+        else:
+            raise ValueError(f"Unsupported plan_and_apply mode: {mode}")
+        if not apply_res.get("ok"):
+            return apply_res
         return {
             "schema_version": 1,
             "command": "plan_and_apply",
             "gdpm_version": self.core_version,
             "ok": True,
             "exit_code": 0,
-            "duration_ms": plan_res.get("duration_ms", 0) + install_res.get("duration_ms", 0),
+            "duration_ms": plan_res.get("duration_ms", 0) + apply_res.get("duration_ms", 0),
             "data": {
                 "plan_hash": plan_data.get("plan_hash"),
                 "operations": plan_data.get("operations", []),
-                "install": install_res.get("data"),
+                "install": apply_res.get("data"),
             },
-            "warnings": list(plan_res.get("warnings", [])) + list(install_res.get("warnings", [])),
+            "warnings": list(plan_res.get("warnings", [])) + list(apply_res.get("warnings", [])),
             "error": None,
         }

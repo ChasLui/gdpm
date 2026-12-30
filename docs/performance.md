@@ -1,25 +1,25 @@
-# 高性能架构与百倍加速工程规范（Performance Engineering）
+# 高性能架构与热路径优化规范（Performance Engineering）
 
 > 本文档属于 **`gdpm` & `gdx`（Godot 4.7.2 包管理方案）** 架构设计文档集。返回总览：[README.md](../README.md) · [文档中心](./README.md)。
 > 相关文档：[总体架构](./architecture.md) · [清单与依赖解析](./manifests-and-resolution.md) · [CAS 存储与链接引擎](./storage-and-linking.md) · [多注册表适配器](./registries.md) · [临时工具运行器 `gdx`](./gdx-runner.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [安全边界与实施路线](./security-and-roadmap.md)
 
-本文定义 `gdpm` 与 `gdx` 在 **一核十一端（C++20 原生内核 + 纯 Godot 4.7.2 GDScript 兜底）双轨架构下** 实现端到端 **100 倍级至千倍级性能跃升** 的系统级优化规范。所有优化均以**不破坏任何一条安全红线与确定性不变式**（双层 SHA-256 校验、ZIP 防穿越、`DirAccess.is_link()` 守卫、跨进程锁、`godot-ai` #83 类缓存刷新）为绝对前提。
+本文定义 `gdpm` 与 `gdx` 在 **一核十一端（C++20 原生内核 + 纯 Godot 4.7.2 GDScript 兜底）双轨架构下** 的热路径性能设计与工程预算。所有优化均以**不破坏安全红线与确定性不变式**（双层 SHA-256 校验、ZIP 防穿越、`DirAccess.is_link()` 守卫、跨进程锁、`godot-ai` #83 类缓存刷新）为前提。
 
 ---
 
-## 1. 端到端性能预算：朴素实现 vs 纯 GDScript 百倍优化 vs C++ 原生核心
+## 1. 端到端性能预算与已落地门禁
 
-以下量化基准以典型中型 Godot 4.7.2 项目（15 个第三方依赖、含 3 个大型插件共 ~2,500 个文件、总计 ~180 MB 资产）为例，对比三档架构的核心耗时：
+当前 CI 通过 `T20` 强制门禁校验核心热路径预算：`BM-01` 热安装 `<= 50 ms`，`BM-02` CAS 树克隆 `<= 80 ms`。其余场景为典型中型 Godot 4.7.2 项目（15 个依赖、~2,500 文件、~180 MB 资产）的设计目标预算，而非未实测倍率承诺：
 
-| 典型场景 | 朴素串行 GDScript | 纯 GDScript 兜底优化 | C++20 原生核心（CLI / GDExtension / FFI / `libgodot`） | 核心加速机制 |
+| 典型场景 | 串行基线参考 | 纯 GDScript 兜底目标 | C++20 原生核心目标 / 门禁 | 核心优化机制 |
 | --- | --- | --- | --- | --- |
-| **热安装 / 二次 `install`（无变更）** | 12 – 30 s | **15 – 50 ms**（250x+） | **< 5 ms**（2000x+） | `install-state.json` 状态戳 + O(1) stat 短路，C++ 二进制零 Godot 冷启动 |
-| **温缓存全量物化（CI 命中 CAS）** | 25 – 60 s | **150 – 400 ms**（100x+） | **20 – 60 ms**（500x+） | **CAS 全命中零下载** + C++ 直调 `clonefile()`/`FICLONE`/`CreateHardLinkW`（零子进程）；GDScript 走树克隆/PowerShell 批处理 |
-| **冷安装（解压 + 哈希 + CAS 入库）** | 15 – 35 s | **300 – 800 ms**（40x–100x） | **80 – 200 ms**（不含带宽） | C++ 原生线程池 + SHA-NI/ARMv8 Crypto 硬件 SHA-256；GDScript 走 `WorkerThreadPool` 多实例 `ZIPReader` + 批量设只读 |
-| **静态索引与 CAS 元数据加载** | 800 ms – 2.5 s | **5 – 20 ms**（100x+） | **< 2 ms** | 按项目分片 `projects/<hash>.json` + C++ 零拷贝解析 / GDScript `store_var(..., false)` 二进制镜像 |
-| **多包编辑器热重载** | 15 – 45 s | **200 ms – 1.5 s**（20x–100x） | **200 ms – 1.5 s** | 多包合并为**单次 `EditorFileSystem.scan()`**；纯资源更新走定向 `update_file()` + `reimport_files()` |
-| **`store verify`（20 GB / 50,000 对象）** | 40 – 120 s | **0.2 s（`--fast`） / 2 – 5 s** | **0.05 s（`--fast`） / 0.8 – 2 s** | `--fast` 元数据巡检；全量模式满核并行流式 SHA-256 |
-| **`gdx` 热缓存启动** | 600 ms – 1.5 s | **150 – 300 ms** | **< 50 ms（`libgodot` 进程内） / 150 ms（直达）** | 薄壳 `fast_index.tsv` 单进程直达；启用 `libgodot` 宿主时进程内托管零额外进程派生 |
+| **热安装 / 二次 `install`（无变更）** | 秒级 | 数十毫秒级 | **`BM-01 <= 50 ms`（`T20` 强制）** | `install-state.json` 状态戳 + O(1) stat 短路，C++ 二进制零 Godot 冷启动 |
+| **温缓存全量物化（CI 命中 CAS）** | 数十秒级 | 亚秒级 | **`BM-02 <= 80 ms`（`T20` 强制）** | **CAS 全命中零下载** + C++ 直调 `clonefile()`/`FICLONE`/`CreateHardLinkW`（零子进程） |
+| **冷安装（解压 + 哈希 + CAS 入库）** | 数十秒级 | 秒级以内（视 CPU） | 亚秒级（不含网络带宽） | 流式 `zlib` 解压与 `sha256` 校验，批量权限合并 |
+| **静态索引与 CAS 元数据加载** | 亚秒至秒级 | 数十毫秒级 | 毫秒级 | 按项目分片 `projects/<hash>.json` 减少锁持有与全量重写 |
+| **多包编辑器热重载** | 数十秒级 | 取决于项目资源规模 | 取决于项目资源规模 | 多包合并为**单次 `EditorFileSystem.scan()`**；纯资源更新走定向 `update_file()` + `reimport_files()` |
+| **`store verify`（大仓库）** | 数十秒级 | `--fast` 仅查元数据 | `--fast` 仅查存在性/`size`/权限 | `--fast` 元数据巡检；全量模式逐文件流式校验 SHA-256 |
+| **`gdx` 热缓存启动** | 双重进程启动 | 单进程直达目标脚本 | 单进程直达目标脚本 | 薄壳 `fast_index.tsv` 跳过外层 `cli.gd` 进程派生 |
 
 ---
 
@@ -109,23 +109,17 @@
 ### 2.8 多核并行 `store verify` 与 `--fast` 巡检
 
 - **`store verify --fast`**：仅验证 CAS 文件存在性、`size` 一致性及目录/文件权限位，50,000 对象可在数十至数百毫秒内完成日常健康检查。
-- **`store verify`（全量并行）**：C++ 核心采用独立线程池 + 硬件加速 SHA-256（SHA-NI / ARMv8 Crypto）；GDScript 兜底通过 `WorkerThreadPool` 满核并行调用原生 C++ `FileAccess.get_sha256(path)`（内部流式读取，零内存拷贝），跑满 NVMe/SSD 顺序与并发读吞吐。
+- **`store verify`（全量校验）**：当前 C++ 核心使用零额外第三方依赖的内置流式 SHA-256 实现逐文件校验（`--fast` 仅校验存在性与 `size`）；硬件 SHA-NI / 多线程调度属于后续可选演进项，未在当前源码启用。
 
-### 2.9 C++20 原生核心（`libgdpm_core`）极限优化规范
+### 2.9 C++20 原生核心（`libgdpm_core`）当前实现与后续演进
 
-在无运行时 C++ 二进制、GDExtension 及 C ABI 绑定（Rust / Node.js / Python / C#）路径下，进一步压榨硬件与内核极限，将核心延迟压至亚十毫秒级：
+当前 `core_cpp/` 保持零 vendored 第三方依赖，仅链接系统 `zlib`、`libcurl` 与 `dl`，优先保证安全边界、确定性与可维护性：
 
-1. **SIMD JSON 解析 + 不可变只读 `mmap` 二进制索引**：
-   - 使用 `simdjson` On-Demand API（AVX2 / NEON）以 2–4 GB/s 零 DOM 分配流式解析 `godot.json`、`godot-lock.json` 与静态索引，较传统 DOM 解析快 10x–25x。
-   - 高频读取的静态注册表与 CAS 索引额外编译为对齐的不可变二进制文件（`*.mmap`，头部含魔数、Schema 版本、字节序与源 JSON `source_sha256`），通过 `mmap` / `MapViewOfFile` 零拷贝二分查找，加载耗时 `< 0.1 ms`。
-2. **单趟流式下载-哈希（Single-Pass）+ HTTP/2 多路复用 + ZIP Range 局部预读**：
-   - 网络接收回调落盘的同时实时喂入硬件加速 `SHA256_Update()`（x86_64 SHA-NI / ARMv8 Crypto），下载完成即同步产出 `archive_sha256`，彻底消除全盘二次重读。
-   - 同 Host 复用 HTTP/2 长连接与 TLS Session Resumption，并发多路复用 16+ 元数据流。
-   - 对支持 `Accept-Ranges: bytes` 的远程归档，仅需预读 `godot.json`/`plugin.cfg` 时先用 `Range: bytes=-65536` 拉取 ZIP 尾部中央目录（64 KB）再精确拉取单条目（`< 4 KB`），无需下载整包即可完成求解（上游返回 `200 OK` 时无缝复用响应流作为完整下载）。
-3. **`libdeflate` 高速解压 + 零 Shell OS Syscall + 后台延迟清理**：
-   - 采用 `libdeflate`（完全兼容 RFC 1951 标准 ZIP）替代传统 `zlib`，解压吞吐提升 2x–4x。
-   - POSIX 使用 `openat()`/`linkat()`/`clonefile()`/`ioctl(FICLONE)` 绕过深层路径重复解析；Windows 直接调用 `CreateHardLinkW`、`DeviceIoControl(FSCTL_SET_REPARSE_POINT)` 与 `RemoveDirectoryW` 并统一加 `\\?\` 长路径前缀（支持 32,767 字符，零 `cmd.exe`/PowerShell 派生）。
-   - Staging 原子 `rename` 切换并更新 `install-state.json` 后，编辑器内对 `.godot_pm/backup/<pkg>_<nonce>/` 的递归清理交由后台线程异步执行（严格遵守 `is_link()` 守卫），不阻塞 UI 与热重载触发。
+1. **当前已落地能力**：
+   - 使用自研严格 RFC 8259 JSON 解析器（`json_util.hpp`）、内置流式 SHA-256（`sha256.hpp`）、流式 64 KiB `zlib` 解压与 Zip Bomb 防护（`zip_guard.hpp`）、`libcurl` 连接复用及退避重试（`http_client.hpp`），以及 POSIX `clonefile`/`FICLONE`/硬链接与 Windows `CreateHardLinkW` 直调（`cas_linker.hpp`）。
+   - `CMakeLists.txt` 采用单遍编译隐藏符号可见性的 `OBJECT` 库（`gdpm_core_obj`），避免目标间重复编译。
+2. **后续可选演进方向（当前未启用）**：
+   - 接入 `simdjson`、`libdeflate`、硬件 SHA-NI、HTTP Range 局部 ZIP 中央目录预读与不可变 `mmap` 二进制索引前，必须先通过同等安全 Fuzzing 与基准对比验证。
 
 ### 2.10 `libgodot` 进程内托管、WASM（OPFS）、Golang 与 Docker 容器专属加速
 

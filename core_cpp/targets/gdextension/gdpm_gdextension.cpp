@@ -1,7 +1,4 @@
-// Entrypoint 2: Godot (C++) GDExtension Bridge (godot-cpp)
-// Exposes GdpmCore (RefCounted) backed by libgdpm_core C ABI.
-// Build with -DGDPM_BUILD_GDEXTENSION=ON when godot-cpp headers are available.
-#include "../../include/gdpm_c_api.h"
+#include "gdpm_c_api.h"
 #include <string>
 
 #ifdef GDPM_HAS_GODOT_CPP
@@ -26,6 +23,10 @@ protected:
 public:
     GdpmCore() { ctx_ = gdpm_ctx_create("{}"); }
     ~GdpmCore() override { gdpm_ctx_destroy(ctx_); }
+    GdpmCore(const GdpmCore&) = delete;
+    GdpmCore& operator=(const GdpmCore&) = delete;
+    GdpmCore(GdpmCore&&) = delete;
+    GdpmCore& operator=(GdpmCore&&) = delete;
     int abi_version() const { return static_cast<int>(gdpm_abi_version()); }
     String core_version() const {
         const char* ver = gdpm_core_version();
@@ -52,7 +53,7 @@ static void uninitialize_gdpm_module(ModuleInitializationLevel p_level) {
     if (p_level != MODULE_INITIALIZATION_LEVEL_SCENE) return;
 }
 
-} // namespace godot
+}
 
 extern "C" {
 GDExtensionBool GDE_EXPORT gdpm_library_init(

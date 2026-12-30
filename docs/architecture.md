@@ -24,19 +24,19 @@
 | **2. Godot (C++) 原生扩展（GDExtension）** | `godot-cpp` 封装 `libgdpm_core`（`.dylib`/`.so`/`.dll` + `gdpm.gdextension`） | 同源 `libgdpm_core` 经 GDExtension 暴露 `GdpmCore` 类 | 直调 OS 系统调用 + 独立 C++ 线程池（不争用 Godot `WorkerThreadPool`） | 标准版 Godot 4.7.2 编辑器 GUI 与无头模式最高性能运行 |
 | **3. `libgodot` 嵌入式引擎宿主** | 按需动态加载 Godot 4.7.2 `libgodot` 共享库（`libgodot_create_godot_instance`） | `libgdpm_core` + 进程内嵌入式 Godot 实例 | 独立 C++/Rust/Go/Python/Node.js/C# 进程可在**进程内直接执行资源预导入或运行 `gdx` 脚本**，无需外部 `godot` 可执行文件（缺失 `libgodot` 时自动回退外部 `godot --headless`） | 单二进制一体化 CI Runner、嵌入式工具链与零子进程 `gdx` |
 | **4. C# 版本（`Godot_mono` / .NET）** | C# `EditorPlugin` + `Gdpm.Bindings`（NuGet / 本地引用） | 编辑器内优先调用 GDExtension `GdpmCore`，独立进程 P/Invoke `gdpm_c_api.h` | 复用原生 C++ 系统调用；支持 `engine_flavor: "mono"` 校验、`.csproj` 协同与 `dotnet build` 触发 | Godot 4.7.2 .NET（`Godot_mono`）项目与 C# 插件生态 |
-| **5. Rust 生态绑定（`gdpm-rs`）** | `gdpm-sys`（`bindgen` 自动生成）+ 安全 Rust crate `gdpm` | 静态或动态链接 `libgdpm_core` C ABI（可选启用 `libgodot` feature） | 零开销 FFI 直调原生内核，原生融入 `godot-rust`（`gdext`）与 Cargo 工作区 | Rust 游戏插件作者、Cargo 自动化构建脚本与高性能自定义 CLI |
-| **6. Node.js 生态绑定（`@gdpm/core`）** | N-API 原生扩展（预编译 prebuild，冷门平台自动回退 `gdpm.wasm`） | N-API 封装 `gdpm_c_api.h`（异步 `napi_async_work` 不阻塞事件循环） | 支持 `npx gdpm` / JS/TS API 调用，复用原生 C++ 性能与 CAS 存储 | 前端/Web 游戏工具链、Electron 编辑器、GitHub Actions JS 生态 |
-| **7. Python 生态绑定（`gdpm` wheel）** | `nanobind` / `cffi` 预编译二进制 wheel（零编译器安装） | 封装 `gdpm_c_api.h`（耗时操作释放 GIL 实现真多核并发） | 原生 Python API + CLI 入口，零依赖对接游戏资产管线 | Blender / Maya / Houdini 等 DCC 资产导出管线与 Python CI 自动化 |
-| **8. Golang 生态绑定（`gdpm-go`）** | 标准 Go module（双模式：`cgo` 直调原生静态库，或 `CGO_ENABLED=0` 下内嵌 `wazero` 零 CGO 运行 `gdpm.wasm`） | `cgo` 封装 `gdpm_c_api.h` 或纯 Go `wazero` WASI 沙箱执行同源内核 | 支持 `context.Context` 取消传播与并发 goroutine；零 CGO 模式可编译为纯静态 Go 二进制 | 云原生构建编排器、Kubernetes Operator、自研 DevOps CLI 与游戏后端工具链 |
-| **9. WebAssembly（WASM / WASI）** | `libgdpm_core` 编译为 `gdpm.wasm`（Emscripten Web 与 WASI Preview 2 双目标） | 同源 `libgdpm_core`（`wasm32` 条件编译替换网络与 FS 后端） | 网络走 Fetch / WASI HTTP；FS 走 OPFS/IndexedDB 或 WASI 虚拟目录，物化自动降级为 `copy` | Godot 4.7.2 Web 编辑器、浏览器注册表预览、WASI 沙箱化云端 CI |
-| **10. Docker / OCI 容器镜像** | 官方多架构（`linux/amd64`、`linux/arm64`）双变体 OCI 镜像：`gdpm:slim`（`scratch`/`distroless`，`< 15 MB`）与 `gdpm:godot-4.7.2`（含无头 Godot / 可选 `.NET` 与 `libgodot`） | 容器内直接运行静态链接无运行时 C++ 二进制（复用 `libgdpm_core`） | 原生支持 BuildKit `--mount=type=cache` 挂载共享 CAS 卷；检测 OverlayFS 跨层边界自动切换同卷硬链接或降级 `copy`，默认非 root 只读根文件系统运行 | 标准化 CI/CD Runner（GitHub/GitLab/Buildkite）、Kubernetes 构建集群、隔离化 `gdpm mcp` 服务 |
+| **5. Rust 生态绑定（`bindings/rust/`）** | 手工 C ABI 封装（`src/lib.rs` + `build.rs`） | 动态链接 `libgdpm_core` C ABI | RAII `ResultGuard` 自动调用 `gdpm_result_free`，完整 RFC 8259 字符串转义 | Rust 游戏插件作者、Cargo 自动化构建脚本与自定义 CLI |
+| **6. Node.js 生态绑定（`bindings/nodejs/`）** | ESM CLI 桥接封装（`index.mjs`） | 经 `execFile` 调用 `gdpm --json`（支持 `AbortSignal` 与 32 MiB 缓冲） | 支持 `GdpmClient` 与 `planAndApply()`，参数安全插入 `--` 之前 | 前端/Web 游戏工具链与 Node.js 自动化脚本 |
+| **7. Python 生态绑定（`bindings/python/`）** | `ctypes` 绑定（`gdpm/__init__.py`） | 封装 `gdpm_c_api.h`（带 `RLock` 生命周期锁与回调异常保护） | 原生 Python API、`plan_and_apply()` 与进度回调 | Blender / Maya 等 DCC 资产导出管线与 Python CI 自动化 |
+| **8. Golang 生态绑定（`bindings/go/`）** | 标准 Go module（`cgo` 原生 + `!cgo` 存根） | `cgo` 封装 `gdpm_c_api.h`（互斥锁 + `WaitGroup` 取消安全） | 支持 `context.Context` 取消传播与并发安全 `Close()` | 云原生构建编排器与游戏后端工具链 |
+| **9. WebAssembly（WASM）** | `libgdpm_core` 编译为 `gdpm.wasm`（Emscripten） | 同源 `libgdpm_core`（`__EMSCRIPTEN__` 条件编译） | 浏览器 Worker + OPFS/MEMFS 虚拟文件系统演练场 | 文档门户交互演练场与浏览器沙箱预览 |
+| **10. Docker / OCI 容器镜像** | 非 root 多阶段 OCI 镜像：`docker/slim.Dockerfile`（`debian:bookworm-slim`）与 `docker/godot-ci.Dockerfile`（含 Godot 4.7.2 无头版） | 容器内运行原生 `gdpm` / `gdx` 二进制与 `libgdpm_core.so` | 支持挂载共享 CAS 卷；默认非 root `UID 10001` | 标准化 CI/CD Runner 与隔离化 `gdpm mcp` 服务 |
 | **11. 纯 GDScript 入口（零编译兜底）** | 纯 GDScript 内核（`addons/gdpm/core/*.gd` + `plugin.gd` + `cli.gd`） | 完整实现同一套规范的纯 GDScript 引擎原生内核 | Godot 4.7.2 原生 `HTTPRequest`（GH-121759）/`ZIPReader`/`HashingContext.HASH_SHA256` + 跨平台批处理原语 | 未预编译原生二进制的平台（如 Android 编辑器）或纯脚本零信任审计模式 |
 
 ### 1.2 为何采用“同源 C++20 核心 + 稳定 C ABI + 纯 GDScript 兜底”
 
 1. **一处核心实现、SSOT 元数据驱动、十一端零漂移**：所有复杂算法（SemVer/MRV 求解器、跨源与 Flavor 冲突检测、SHA-256 CAS、并发锁、Staging+Swap、Zip 防穿越）仅在 `libgdpm_core`（C++20）与兜底纯 GDScript 中各实现一套，且**错误码枚举、退出码映射、Draft 2020-12 JSON Schema 静态字节与 Conformance Fixtures 全部由单一元数据真值源（SSOT Codegen）自动生成**（禁止手工双写常量与正则），再经十一端一致性套件强制校验；Rust / Node.js / Python / Golang / C# / GDExtension / WASM / Docker 均只是薄绑定或容器分发层，彻底杜绝多语言维护分裂。
 2. **`libgodot` 进程内托管与容器化打通最后 1 公里**：传统外部工具完成依赖物化后仍需派生外部 `godot --headless --import` 进程；接入 `libgodot` 宿主桥接后，具备 `libgodot` 的 C++/Rust/Go/Python/Node.js/C# 宿主或 `gdpm:godot-4.7.2` 容器镜像可在同一进程或单阶段容器内完成预导入与 `gdx` 执行（不具备 `libgodot` 时透明回退至外部 `godot --headless`）。
-3. **零强制外部运行时与 100% 兜底**：使用独立 C++ 二进制或 `< 15 MB` `scratch` 容器不需要装 Node.js / Python / Rust / Go / .NET；而若在纯 Godot 环境下缺少对应平台二进制，纯 GDScript 内核立即无缝接管。
+3. **零强制外部运行时与 100% 兜底**：使用独立 C++ 二进制或 `debian:bookworm-slim` 容器不需要装 Node.js / Python / Rust / Go / .NET；而若在纯 Godot 环境下缺少对应平台二进制，纯 GDScript 内核立即接管。
 
 ### 1.3 总体系统架构图（多入口一核十一端）
 
@@ -50,12 +50,12 @@ flowchart TD
     end
 
     subgraph LangTargets["多语言 SDK、Web、容器与脚本入口"]
-        RustSDK["5. Rust Crate (gdpm-rs / gdext)"]
-        NodeSDK["6. Node.js N-API (@gdpm/core)"]
-        PySDK["7. Python Wheel (gdpm)"]
-        GoSDK["8. Golang Module (gdpm-go: cgo / wazero)"]
-        WasmEntry["9. WASM (Web Editor / WASI)"]
-        DockerEntry["10. Docker OCI (scratch slim / godot-ci)"]
+        RustSDK["5. Rust Crate (bindings/rust/)"]
+        NodeSDK["6. Node.js ESM (bindings/nodejs/)"]
+        PySDK["7. Python ctypes (bindings/python/)"]
+        GoSDK["8. Go Module (bindings/go/: cgo / stub)"]
+        WasmEntry["9. WASM (Web Worker / OPFS)"]
+        DockerEntry["10. Docker OCI (slim / godot-ci)"]
         GDScriptEntry["11. 纯 GDScript 兜底 (EditorPlugin + cli.gd)"]
     end
 
@@ -195,13 +195,13 @@ gdpm/
 │   └── CMakeLists.txt             # 多平台（x64/arm64）与 wasm32 交叉构建配置
 ├── bindings/
 │   ├── csharp/                    # 入口 4：Godot_mono (.NET) C# EditorPlugin、GdpmClient 与 .csproj 协同
-│   ├── rust/                      # 入口 5：gdpm-sys (bindgen) + 安全 Rust crate gdpm（兼容 gdext）
-│   ├── nodejs/                    # 入口 6：@gdpm/core N-API 原生扩展（自动回退 gdpm.wasm）
-│   ├── python/                    # 入口 7：gdpm Python wheel（nanobind/cffi，释放 GIL 多核并发）
-│   └── go/                        # 入口 8：gdpm-go（cgo 直连 C ABI + CGO_ENABLED=0 下 wazero WASI 兜底）
-├── docker/                        # 入口 10：多架构 OCI 容器构建定义（仅文档规划，暂未落盘 Dockerfile）
-│   ├── slim.Dockerfile            # scratch/distroless 极简镜像（< 15 MB，静态 C++ 二进制 + CA 根证书）
-│   └── godot-ci.Dockerfile        # Godot 4.7.2 无头版 + gdpm + 可选 .NET/libgodot 复合 CI 镜像
+│   ├── rust/                      # 入口 5：手工 C ABI 封装 Rust crate gdpm
+│   ├── nodejs/                    # 入口 6：ESM CLI 桥接封装（index.mjs）
+│   ├── python/                    # 入口 7：gdpm Python ctypes 包
+│   └── go/                        # 入口 8：gdpm-go（cgo 直连 C ABI + !cgo 存根）
+├── docker/                        # 入口 10：多阶段非 root OCI 容器构建定义
+│   ├── slim.Dockerfile            # debian:bookworm-slim 极简镜像（含 gdpm/gdx/libgdpm_core.so/gdpm_c_api.h）
+│   └── godot-ci.Dockerfile        # Godot 4.7.2 无头版 + gdpm 复合 CI 镜像
 └── addons/gdpm/                   # 分发至业务项目的 Godot 插件包（自动探测原生扩展或回退纯 GDScript）
     ├── plugin.cfg                 # Godot 原生插件元数据
     ├── gdpm.gdextension           # 可选原生加速扩展清单（缺失对应平台库时静默回退纯 GDScript）
@@ -385,7 +385,7 @@ sequenceDiagram
 
 ### 5.1 核心运行时不变式（Engine Invariants）
 
-所有模块设计与代码实现必须遵守以下 6 条 Godot 4.7.2 底层不变式：
+所有模块设计与代码实现必须遵守以下 7 条 Godot 4.7.2 底层不变式：
 
 1. **全局单命名空间不变式**：`class_name` 统一写入 `.godot/global_script_class_cache.cfg`，`Autoload` 共享全局根节点；同包多版本嵌套必然触发 `Class "..." hides a global script class`，因此依赖树必须单版本扁平化收敛至 `res://addons/<pkg>/`。
 2. **编辑器判定不变式**：永远以 `Engine.is_editor_hint()` 判定是否处于编辑器进程，不得以 `Engine.has_singleton("EditorInterface")` 作为判据。

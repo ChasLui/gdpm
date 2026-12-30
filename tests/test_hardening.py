@@ -1,0 +1,926 @@
+#!/usr/bin/env python3
+"""Hardening regression suites T85-T92."""
+import concurrent.futures
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import zipfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+BUILD_DIR = Path(os.environ.get("GDPM_BUILD_DIR", str(REPO / "build")))
+GDPM_BIN = BUILD_DIR / ("gdpm.exe" if sys.platform == "win32" else "gdpm")
+SKIP_FFI = os.environ.get("GDPM_SKIP_FFI") == "1"
+
+sys.path.insert(0, str(REPO / "scripts"))
+sys.path.insert(0, str(REPO / "bindings" / "python"))
+
+import build_pages_site  # noqa: E402
+from gdpm import GdpmClient as PyGdpmClient  # noqa: E402
+from pages import markdown as pages_markdown  # noqa: E402
+
+
+def run_cli(args, cwd=None, env=None, timeout=30):
+    proc = subprocess.run(
+        [str(GDPM_BIN)] + args,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def make_zip(path: Path, entries, compression=zipfile.ZIP_STORED, comment=b""):
+    with zipfile.ZipFile(path, "w", compression=compression) as zf:
+        for name, content, mode in entries:
+            info = zipfile.ZipInfo(name)
+            info.external_attr = mode << 16
+            info.compress_type = compression
+            zf.writestr(info, content)
+        zf.comment = comment
+
+
+class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def start_handler_server(host: str, handler_cls):
+    server = ReusableThreadingHTTPServer((host, 0), handler_cls)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, port
+
+
+def test_t85_path_traversal_supply_chain_and_redaction():
+    with tempfile.TemporaryDirectory(prefix="gdpm_t85_") as tmp:
+        tmp_path = Path(tmp)
+        store_dir = tmp_path / "store"
+
+        bad_root = tmp_path / "bad_install_root.json"
+        bad_root.write_text(json.dumps({"name": "bad-root", "version": "1.0.0", "install_root": "res:///tmp/pwn"}))
+        rc, out, _ = run_cli(["validate", str(bad_root), "--json"])
+        assert rc == 2 and json.loads(out)["error"]["code"] == "ERR_MANIFEST_INVALID", out
+
+        bad_sv = tmp_path / "bad_semver_slash.json"
+        bad_sv.write_text(json.dumps({"name": "bad-sv", "version": "1.0.0-a/b"}))
+        rc, out, _ = run_cli(["validate", str(bad_sv), "--json"])
+        assert rc == 2 and json.loads(out)["error"]["code"] == "ERR_MANIFEST_INVALID", out
+
+        reg_dir = tmp_path / "reg"
+        reg_dir.mkdir()
+        make_zip(
+            reg_dir / "top-1.0.0.zip",
+            [("top-1.0.0/godot.json", b'{"name":"top","version":"1.0.0"}', 0o100644)],
+        )
+
+        class T85Handler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, directory=str(reg_dir), **kwargs)
+
+            def do_GET(self):
+                if self.path.startswith("/api/asset/999"):
+                    payload = json.dumps({
+                        "asset_id": "999",
+                        "version_string": "1.0.0",
+                        "download_url": "file:///etc/passwd",
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if self.path.startswith("/gh-api/repos/owner/repo/releases"):
+                    payload = json.dumps([
+                        {
+                            "tag_name": "v1.0.0",
+                            "draft": False,
+                            "assets": [
+                                {"name": "evil.zip", "browser_download_url": "file:///tmp/evil.zip"}
+                            ],
+                        }
+                    ]).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                super().do_GET()
+
+            def log_message(self, format, *args):
+                pass
+
+        server, port = start_handler_server("127.0.0.1", T85Handler)
+        try:
+            base_url = f"http://127.0.0.1:{port}"
+            (reg_dir / "index.json").write_text(json.dumps({
+                "index_version": 1,
+                "name": "t85-reg",
+                "layout": "inline",
+                "packages": {"top": {"latest": "1.0.0"}},
+                "package_details": {
+                    "top": {
+                        "schema_version": 1,
+                        "name": "top",
+                        "versions": {
+                            "1.0.0": {
+                                "godot_version": ">=4.7.0 <5.0.0",
+                                "download_url": f"{base_url}/top-1.0.0.zip",
+                                "archive_sha256": "",
+                                "dependencies": {"../../evil": "^1.0.0"},
+                            }
+                        },
+                    }
+                },
+            }))
+
+            trans_proj = tmp_path / "trans_proj"
+            trans_proj.mkdir()
+            (trans_proj / "godot.json").write_text(json.dumps({
+                "name": "trans-proj",
+                "version": "1.0.0",
+                "registries": {"default": f"{base_url}/index.json"},
+                "dependencies": {"top": {"source": "registry", "version": "^1.0.0"}},
+            }))
+            rc, out, _ = run_cli(["install", "--project", str(trans_proj), "--store-dir", str(store_dir), "--json"])
+            assert rc != 0 and json.loads(out)["error"]["code"] in ("ERR_SCHEMA_INVALID", "ERR_ZIP_SECURITY_VIOLATION", "ERR_MANIFEST_INVALID"), out
+
+            al_proj = tmp_path / "al_proj"
+            al_proj.mkdir()
+            (al_proj / ".gdpmrc").write_text(
+                f'[mirrors]\nhttps://godotengine.org/asset-library/api/="{base_url}/api/"\n'
+            )
+            (al_proj / "godot.json").write_text(json.dumps({
+                "name": "al-proj",
+                "version": "1.0.0",
+                "dependencies": {"evil_al": {"source": "assetlib", "asset_id": "999", "version": "1.0.0"}},
+            }))
+            rc, out, _ = run_cli(["install", "--project", str(al_proj), "--store-dir", str(store_dir), "--json"])
+            assert rc == 5 and json.loads(out)["error"]["code"] == "ERR_ZIP_SECURITY_VIOLATION", out
+
+            gh_proj = tmp_path / "gh_proj"
+            gh_proj.mkdir()
+            (gh_proj / ".gdpmrc").write_text(
+                f'[mirrors]\nhttps://api.github.com/="{base_url}/gh-api/"\n'
+            )
+            (gh_proj / "godot.json").write_text(json.dumps({
+                "name": "gh-proj",
+                "version": "1.0.0",
+                "dependencies": {"evil_gh": {"source": "github", "repo": "owner/repo", "version": "1.0.0"}},
+            }))
+            rc, out, _ = run_cli(["install", "--project", str(gh_proj), "--store-dir", str(store_dir), "--json"])
+            assert rc == 5 and json.loads(out)["error"]["code"] == "ERR_ZIP_SECURITY_VIOLATION", out
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        pack_src = tmp_path / "pack_src"
+        pack_src.mkdir()
+        (pack_src / "godot.json").write_text(json.dumps({"name": "pack_clean", "version": "1.0.0"}))
+        (pack_src / "main.gd").write_text("extends Node\n")
+        (pack_src / ".gdpmrc").write_text("[auth]\ngithub_token=ghp_dummy_token_for_test\n")
+        (pack_src / ".env").write_text("SECRET=should_not_ship\n")
+        outside = tmp_path / "outside_secret.txt"
+        outside.write_text("outside")
+        symlink_created = False
+        try:
+            os.symlink(outside, pack_src / "secret_link.txt")
+            symlink_created = True
+        except OSError:
+            pass
+        pack_out = tmp_path / "pack_out"
+        pack_out.mkdir()
+        rc, out, _ = run_cli(["pack", "--project", str(pack_src), "--out", str(pack_out), "--json"])
+        assert rc == 0, out
+        archive_path = Path(json.loads(out)["data"]["archive"])
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            names = zf.namelist()
+        assert not any(name.endswith(".gdpmrc") for name in names), names
+        assert not any(name.endswith(".env") for name in names), names
+        if symlink_created:
+            assert not any("secret_link.txt" in name for name in names), names
+
+        secret_markers = [
+            "p@ss_secret_99",
+            "apikey_secret_111",
+            "proxy_secret_222",
+            "xapi_secret_333",
+            "json_secret_444",
+        ]
+        probe_arg = (
+            "/no/such/path/Authorization: ApiKey apikey_secret_111 "
+            "Proxy-Authorization: Bearer proxy_secret_222 "
+            "X-Api-Key: xapi_secret_333 "
+            "http://alice:p@ss_secret_99@127.0.0.1:1/index.json "
+            "{\"token\":\"json_secret_444\"}"
+        )
+        rc, out, err = run_cli(["validate", probe_arg, "--json"])
+        assert rc != 0
+        combined = out + err
+        for marker in secret_markers:
+            assert marker not in combined, f"Secret leaked in validate output: {marker} -> {combined}"
+
+        red_proj = tmp_path / "red_proj"
+        red_proj.mkdir()
+        (red_proj / "godot.json").write_text(json.dumps({
+            "name": "red-proj",
+            "version": "1.0.0",
+            "registries": {"default": "http://alice:p@ss_secret_99@127.0.0.1:1/index.json"},
+            "dependencies": {"missing_pkg": {"source": "registry", "version": "^1.0.0"}},
+        }))
+        rc, out, err = run_cli(["install", "--project", str(red_proj), "--store-dir", str(store_dir), "--json"])
+        assert rc != 0
+        assert "p@ss_secret_99" not in (out + err), out + err
+        parsed_err = json.loads(out)
+        assert "remediation" in parsed_err["error"]
+        assert "p@ss_secret_99" not in json.dumps(parsed_err["error"]["remediation"])
+
+    print("[PASS] T85: Path traversal, remote file:// block, pack exclusions & secret redaction")
+
+
+def test_t86_zip_bomb_and_strict_parsers():
+    with tempfile.TemporaryDirectory(prefix="gdpm_t86_") as tmp:
+        tmp_path = Path(tmp)
+        store_dir = tmp_path / "store"
+        reg_dir = tmp_path / "reg"
+        reg_dir.mkdir()
+
+        bomb_zip = reg_dir / "bomb.zip"
+        make_zip(
+            bomb_zip,
+            [("pkg/zeroes.bin", b"\x00" * 1_000_000, 0o100644)],
+            compression=zipfile.ZIP_DEFLATED,
+        )
+        assert bomb_zip.stat().st_size < 10_000
+
+        fake_eocd_comment = b"noise" + b"PK\x05\x06" + b"\x00" * 18
+        comment_zip = reg_dir / "comment.zip"
+        make_zip(
+            comment_zip,
+            [("pkg/ok.gd", b"extends Node\n", 0o100644)],
+            comment=fake_eocd_comment,
+        )
+
+        class T86Handler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, directory=str(reg_dir), **kwargs)
+
+            def log_message(self, format, *args):
+                pass
+
+        server, port = start_handler_server("127.0.0.1", T86Handler)
+        try:
+            base_url = f"http://127.0.0.1:{port}"
+            (reg_dir / "index.json").write_text(json.dumps({
+                "index_version": 1,
+                "name": "t86-reg",
+                "layout": "inline",
+                "packages": {"bomb": {"latest": "1.0.0"}, "cmtz": {"latest": "1.0.0"}},
+                "package_details": {
+                    "bomb": {
+                        "schema_version": 1,
+                        "name": "bomb",
+                        "versions": {"1.0.0": {"godot_version": ">=4.7.0 <5.0.0", "download_url": f"{base_url}/bomb.zip", "archive_sha256": ""}},
+                    },
+                    "cmtz": {
+                        "schema_version": 1,
+                        "name": "cmtz",
+                        "versions": {"1.0.0": {"godot_version": ">=4.7.0 <5.0.0", "download_url": f"{base_url}/comment.zip", "archive_sha256": ""}},
+                    },
+                },
+            }))
+
+            bomb_proj = tmp_path / "bomb_proj"
+            bomb_proj.mkdir()
+            (bomb_proj / "godot.json").write_text(json.dumps({
+                "name": "bomb-proj",
+                "version": "1.0.0",
+                "registries": {"default": f"{base_url}/index.json"},
+                "dependencies": {"bomb": {"source": "registry", "version": "1.0.0"}},
+            }))
+            rc, out, _ = run_cli(["install", "--project", str(bomb_proj), "--store-dir", str(store_dir), "--json"])
+            assert rc == 5 and json.loads(out)["error"]["code"] == "ERR_ZIP_SECURITY_VIOLATION", out
+
+            cmt_proj = tmp_path / "cmt_proj"
+            cmt_proj.mkdir()
+            (cmt_proj / "godot.json").write_text(json.dumps({
+                "name": "cmt-proj",
+                "version": "1.0.0",
+                "registries": {"default": f"{base_url}/index.json"},
+                "dependencies": {"cmtz": {"source": "registry", "version": "1.0.0"}},
+            }))
+            rc, out, _ = run_cli(["install", "--project", str(cmt_proj), "--store-dir", str(store_dir), "--json"])
+            assert rc in (0, 5), out
+            if rc == 5:
+                assert json.loads(out)["error"]["code"] == "ERR_ZIP_SECURITY_VIOLATION", out
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        for label, raw in (
+            ("bad_hex_escape", '{"name":"x","version":"\\u12zz"}'),
+            ("raw_ctrl_char", '{"name":"x\x01y","version":"1.0.0"}'),
+            ("leading_zero_num", '{"name":"x","version":"1.0.0","n":01}'),
+        ):
+            bad_json = tmp_path / f"{label}.json"
+            bad_json.write_bytes(raw.encode("latin-1"))
+            rc, out, _ = run_cli(["validate", str(bad_json), "--json"])
+            assert rc == 2, f"{label}: rc={rc} out={out}"
+
+        for bad_ver in ("01.0.0", "1.02.0"):
+            sv_file = tmp_path / f"sv_{bad_ver}.json"
+            sv_file.write_text(json.dumps({"name": "sv", "version": bad_ver}))
+            rc, out, _ = run_cli(["validate", str(sv_file), "--json"])
+            assert rc == 2 and json.loads(out)["error"]["code"] == "ERR_MANIFEST_INVALID", f"{bad_ver}: {out}"
+
+        overflow_file = tmp_path / "sv_overflow.json"
+        overflow_file.write_text(json.dumps({
+            "name": "sv-overflow",
+            "version": "1.0.0",
+            "godot_version": "^9223372036854775807.0.0",
+        }))
+        rc, out, _ = run_cli(["validate", str(overflow_file), "--json"])
+        assert rc == 2, f"Expected overflow SemVer range rejected: rc={rc} out={out}"
+
+        split_op_file = tmp_path / "sv_split_op.json"
+        split_op_file.write_text(json.dumps({
+            "name": "sv-split",
+            "version": "1.0.0",
+            "godot_version": ">= 4.7.0",
+        }))
+        rc, out, _ = run_cli(["validate", str(split_op_file), "--json"])
+        assert rc == 0, f"Expected split operator '>= 4.7.0' accepted: rc={rc} out={out}"
+
+        rc, out, _ = run_cli(["list", "--project"])
+        assert rc == 2, f"Missing flag value should exit 2: rc={rc} out={out}"
+        rc, out, _ = run_cli(["list", "--definitely-unknown-flag", "--json"])
+        assert rc == 2 and json.loads(out)["error"]["code"] == "ERR_INVALID_ARGS", out
+
+    print("[PASS] T86: ZIP bomb ratio, fake EOCD comment, strict JSON/SemVer & CLI flag errors")
+
+
+def test_t87_concurrency_pipe_deadlock_and_eject():
+    with tempfile.TemporaryDirectory(prefix="gdpm_t87_") as tmp:
+        tmp_path = Path(tmp)
+        store_dir = tmp_path / "store"
+        proj = tmp_path / "proj"
+        tool_dir = proj / "addons" / "noisy_tool"
+        tool_dir.mkdir(parents=True)
+        (proj / "godot.json").write_text(json.dumps({"name": "t87-proj", "version": "1.0.0"}))
+        (tool_dir / "godot.json").write_text(json.dumps({
+            "name": "noisy_tool",
+            "version": "1.0.0",
+            "bin": {"noisy": "bin/noisy.gd"},
+        }))
+        (tool_dir / "bin").mkdir()
+        (tool_dir / "bin" / "noisy.gd").write_text("extends SceneTree\n")
+
+        if os.name != "nt":
+            fake_godot = tmp_path / "fake_godot.py"
+            fake_godot.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys, threading\n"
+                "chunk = b'A' * 16384\n"
+                "def emit(stream):\n"
+                "    for _ in range(12):\n"
+                "        stream.write(chunk)\n"
+                "        stream.flush()\n"
+                "t1 = threading.Thread(target=emit, args=(sys.stdout.buffer,))\n"
+                "t2 = threading.Thread(target=emit, args=(sys.stderr.buffer,))\n"
+                "t1.start(); t2.start(); t1.join(); t2.join()\n"
+            )
+            os.chmod(fake_godot, 0o755)
+            rc, out, err = run_cli(
+                ["exec", "noisy", "--run", "--godot-bin", str(fake_godot), "--project", str(proj), "--json"],
+                timeout=15,
+            )
+            assert rc == 0, out + err
+            data = json.loads(out)["data"]
+            assert data["executed"] is True and data["tool_exit_code"] == 0
+            assert len(data["tool_stdout"]) == 12 * 16384
+            assert len(data["tool_stderr"]) == 12 * 16384
+
+        reg_dir = tmp_path / "reg"
+        reg_dir.mkdir()
+        exec_zip = reg_dir / "exec_pkg-1.0.0.zip"
+        make_zip(
+            exec_zip,
+            [
+                ("exec_pkg-1.0.0/godot.json", b'{"name":"exec_pkg","version":"1.0.0","executable_paths":["bin/run.sh"]}', 0o100644),
+                ("exec_pkg-1.0.0/bin/run.sh", b"#!/bin/sh\necho ok\n", 0o100755),
+            ],
+        )
+
+        class T87Handler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, directory=str(reg_dir), **kwargs)
+
+            def log_message(self, format, *args):
+                pass
+
+        server, port = start_handler_server("127.0.0.1", T87Handler)
+        try:
+            base_url = f"http://127.0.0.1:{port}"
+            (reg_dir / "index.json").write_text(json.dumps({
+                "index_version": 1,
+                "name": "t87-reg",
+                "layout": "inline",
+                "packages": {"exec_pkg": {"latest": "1.0.0"}},
+                "package_details": {
+                    "exec_pkg": {
+                        "schema_version": 1,
+                        "name": "exec_pkg",
+                        "versions": {
+                            "1.0.0": {
+                                "godot_version": ">=4.7.0 <5.0.0",
+                                "download_url": f"{base_url}/exec_pkg-1.0.0.zip",
+                                "archive_sha256": "",
+                                "executable_paths": ["bin/run.sh"],
+                            }
+                        },
+                    }
+                },
+            }))
+
+            race_proj = tmp_path / "race_proj"
+            race_proj.mkdir()
+            (race_proj / "godot.json").write_text(json.dumps({
+                "name": "race-proj",
+                "version": "1.0.0",
+                "registries": {"default": f"{base_url}/index.json"},
+                "dependencies": {"exec_pkg": {"source": "registry", "version": "1.0.0"}},
+            }))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(run_cli, ["install", "--project", str(race_proj), "--store-dir", str(store_dir), "--json"])
+                f2 = pool.submit(run_cli, ["install", "--project", str(race_proj), "--store-dir", str(store_dir), "--json"])
+                r1 = f1.result()
+                r2 = f2.result()
+            assert r1[0] == 0 and r2[0] == 0, f"Concurrent install failed: {r1} / {r2}"
+
+            if os.name != "nt":
+                run_sh = race_proj / "addons" / "exec_pkg" / "bin" / "run.sh"
+                rc, out, _ = run_cli(["eject", "exec_pkg", "--project", str(race_proj), "--json"])
+                assert rc == 0, out
+                assert (run_sh.stat().st_mode & 0o111) != 0, f"eject dropped +x bit: {oct(run_sh.stat().st_mode)}"
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        if os.name != "nt":
+            ext_kit = tmp_path / "rel_kit"
+            ext_kit.mkdir()
+            (ext_kit / "hello.txt").write_text("rel_ok")
+            exp_proj = tmp_path / "exp_proj"
+            (exp_proj / "addons").mkdir(parents=True)
+            rel_target = os.path.relpath(ext_kit, exp_proj / "addons")
+            os.symlink(rel_target, exp_proj / "addons" / "rel_kit")
+            (exp_proj / "godot.json").write_text(json.dumps({
+                "name": "exp-proj",
+                "version": "1.0.0",
+                "dependencies": {"rel_kit": {"source": "local", "path": os.path.relpath(ext_kit, exp_proj), "link": True}},
+            }))
+            rc, out, _ = run_cli(["export-prepare", "--dereference", "--project", str(exp_proj), "--json"])
+            assert rc == 0, out
+            assert not (exp_proj / "addons" / "rel_kit").is_symlink()
+            assert (exp_proj / "addons" / "rel_kit" / "hello.txt").read_text() == "rel_ok"
+
+        if not SKIP_FFI:
+            with PyGdpmClient(project=str(proj), config={"host_engine_flavor": "standard"}) as client:
+                r_std = client.exec("list", host_engine_flavor="mono")
+                r_after = client.exec("list")
+                assert r_std["ok"] is True and r_after["ok"] is True
+                assert r_after["data"]["host_engine_flavor"] == "standard", r_after
+
+    print("[PASS] T87: Pipe deadlock, concurrent install, eject +x, relative dereference & non-sticky flavor")
+
+
+def test_t88_live_http_security_and_status_mapping():
+    with tempfile.TemporaryDirectory(prefix="gdpm_t88_") as tmp:
+        tmp_path = Path(tmp)
+        store_dir = tmp_path / "store"
+        recorded_b_headers = []
+        recorded_a_headers = []
+        port_b_holder = {"port": 0}
+
+        class TargetBHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                recorded_b_headers.append({k.lower(): v for k, v in self.headers.items()})
+                body = json.dumps({
+                    "index_version": 1,
+                    "name": "target-b",
+                    "layout": "inline",
+                    "packages": {},
+                    "package_details": {},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        class OriginAHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/redirect-cross/index.json":
+                    recorded_a_headers.append({k.lower(): v for k, v in self.headers.items()})
+                    self.send_response(302)
+                    self.send_header("Location", f"http://localhost:{port_b_holder['port']}/index.json")
+                    self.end_headers()
+                    return
+                if self.path == "/redirect-file/index.json":
+                    self.send_response(302)
+                    self.send_header("Location", "file:///etc/passwd")
+                    self.end_headers()
+                    return
+                if self.path.startswith("/loop/"):
+                    hop = int(self.path.split("/")[2])
+                    self.send_response(302)
+                    self.send_header("Location", f"/loop/{hop + 1}/index.json")
+                    self.end_headers()
+                    return
+                if self.path == "/s401/index.json":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                if self.path == "/s429/index.json":
+                    self.send_response(429)
+                    self.send_header("Retry-After", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/s503/index.json":
+                    self.send_response(503)
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        srv_b, port_b = start_handler_server("127.0.0.1", TargetBHandler)
+        port_b_holder["port"] = port_b
+        srv_a, port_a = start_handler_server("127.0.0.1", OriginAHandler)
+        try:
+            env = os.environ.copy()
+            env["GDPM_RETRY_BASE_MS"] = "0"
+            base_a = f"http://127.0.0.1:{port_a}"
+
+            cross_proj = tmp_path / "cross_proj"
+            cross_proj.mkdir()
+            (cross_proj / ".gdpmrc").write_text('[registry "default"]\ntoken = "super-secret-t88"\n')
+            (cross_proj / "godot.json").write_text(json.dumps({
+                "name": "cross-proj",
+                "version": "1.0.0",
+                "registries": {"default": f"{base_a}/redirect-cross/index.json"},
+                "dependencies": {"nope": {"source": "registry", "version": "1.0.0"}},
+            }))
+            rc, out, _ = run_cli(["search", "nope", "--project", str(cross_proj), "--json"], env=env)
+            assert rc == 0, out
+            assert recorded_a_headers and "authorization" in recorded_a_headers[0], recorded_a_headers
+            assert recorded_b_headers, "Expected cross-host redirect to hit server B"
+            for hdr_name in ("authorization", "proxy-authorization", "cookie"):
+                assert hdr_name not in recorded_b_headers[0], f"{hdr_name} leaked across hosts: {recorded_b_headers[0]}"
+
+            def check_case(name, reg_url, expected_code, expected_substr=""):
+                proj = tmp_path / name
+                proj.mkdir()
+                (proj / "godot.json").write_text(json.dumps({
+                    "name": name,
+                    "version": "1.0.0",
+                    "registries": {"default": reg_url},
+                    "dependencies": {"pkg": {"source": "registry", "version": "1.0.0"}},
+                }))
+                rc_c, out_c, _ = run_cli(["install", "--project", str(proj), "--store-dir", str(store_dir), "--json"], env=env)
+                parsed = json.loads(out_c)
+                assert rc_c != 0 and parsed["error"]["code"] == expected_code, f"{name}: rc={rc_c} out={out_c}"
+                if expected_substr:
+                    assert expected_substr in parsed["error"]["message"].lower(), f"{name}: {parsed}"
+
+            check_case("redir_file", f"{base_a}/redirect-file/index.json", "ERR_NETWORK_TIMEOUT", "forbidden scheme")
+            check_case("redir_loop", f"{base_a}/loop/0/index.json", "ERR_NETWORK_TIMEOUT", "redirect")
+            check_case("http_401", f"{base_a}/s401/index.json", "ERR_AUTH_REQUIRED")
+            check_case("http_429", f"{base_a}/s429/index.json", "ERR_RATE_LIMITED")
+            check_case("http_503", f"{base_a}/s503/index.json", "ERR_UPSTREAM_5XX")
+        finally:
+            srv_a.shutdown()
+            srv_a.server_close()
+            srv_b.shutdown()
+            srv_b.server_close()
+
+    print("[PASS] T88: Cross-host redirect header stripping, forbidden scheme, loop cap & 401/429/503 mapping")
+
+
+def test_t89_multi_runtime_sdk_safety():
+    if SKIP_FFI:
+        print("[SKIP] T89: Multi-runtime FFI/SDK safety skipped under ASan host")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="gdpm_t89_") as tmp:
+        tmp_path = Path(tmp)
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        (proj / "godot.json").write_text(json.dumps({"name": "t89-proj", "version": "1.0.0"}))
+
+        client = PyGdpmClient(project=str(proj))
+        client.close()
+        raised = False
+        try:
+            client.exec("list")
+        except RuntimeError:
+            raised = True
+        assert raised, "Expected closed Python GdpmClient to raise RuntimeError"
+
+        with PyGdpmClient(project=str(proj)) as active_client:
+            res_upd = active_client.plan_and_apply(mode="update")
+            assert isinstance(res_upd, dict) and "ok" in res_upd
+
+        fake_crash_bin = tmp_path / "crash_bin.py"
+        fake_crash_bin.write_text("#!/usr/bin/env python3\nimport sys\nsys.stdout.write('NOT_JSON_CRASH')\nsys.exit(1)\n")
+        if os.name != "nt":
+            os.chmod(fake_crash_bin, 0o755)
+
+        node_script = (
+            f"import assert from 'node:assert/strict';\n"
+            f"import {{ GdpmClient }} from '{(REPO / 'bindings/nodejs/index.mjs').as_posix()}';\n"
+            f"const c = new GdpmClient('{proj.as_posix()}', '{GDPM_BIN.as_posix()}');\n"
+            f"const dlxRes = await c.dlx('missing-tool', ['--', '--flag-a']);\n"
+            f"assert.equal(dlxRes.ok, false);\n"
+            f"const ovRes = await c.override('demo_pkg', undefined);\n"
+            f"assert.equal(typeof ovRes.ok, 'boolean');\n"
+            f"const bad = new GdpmClient('{proj.as_posix()}', '{fake_crash_bin.as_posix()}');\n"
+            f"let threw = false;\n"
+            f"try {{ await bad.list(); }} catch (e) {{ threw = true; }}\n"
+            f"assert.equal(threw, true, 'Non-JSON crash must reject');\n"
+        )
+        np = subprocess.run(["node", "--input-type=module", "-e", node_script], capture_output=True, text=True, timeout=30)
+        assert np.returncode == 0, f"Node SDK safety failed:\n{np.stdout}\n{np.stderr}"
+
+        if shutil.which("go"):
+            go_env = os.environ.copy()
+            go_env["CGO_ENABLED"] = "1"
+            go_env["GDPM_BUILD_DIR"] = str(BUILD_DIR)
+            gp = subprocess.run(
+                ["go", "test", "-race", "-v", "./..."],
+                cwd=REPO / "bindings" / "go",
+                env=go_env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert gp.returncode == 0, f"Go -race failed:\n{gp.stdout}\n{gp.stderr}"
+
+    print("[PASS] T89: Python closed-client/plan_and_apply, Node dlx/override/crash & Go -race")
+
+
+def test_t90_gdscript_fallback_hardening():
+    godot_bin = shutil.which("godot")
+    if not godot_bin:
+        print("[SKIP] T90: godot binary not found on PATH")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="gdpm_t90_") as tmp:
+        tmp_path = Path(tmp)
+        proj = tmp_path / "godot_proj"
+        proj.mkdir()
+        (proj / "project.godot").write_text('config_version=5\n[application]\nconfig/name="T90"\n')
+        shutil.copytree(REPO / "addons" / "gdpm", proj / "addons" / "gdpm")
+
+        harness = tmp_path / "t90_harness.gd"
+        harness.write_text(
+            "extends SceneTree\n\n"
+            "const CasStoreScript := preload(\"res://addons/gdpm/core/cas_store.gd\")\n"
+            "const LinkerScript := preload(\"res://addons/gdpm/core/linker.gd\")\n"
+            "const SemverScript := preload(\"res://addons/gdpm/core/semver.gd\")\n"
+            "const GdpmCliScript := preload(\"res://addons/gdpm/cli.gd\")\n\n"
+            "func _init() -> void:\n"
+            "\tvar ok := _run_all()\n"
+            "\tquit(0 if ok else 1)\n\n"
+            "func _fail(msg: String) -> bool:\n"
+            "\tprinterr(\"T90 FAIL: \" + msg)\n"
+            "\treturn false\n\n"
+            "func _run_all() -> bool:\n"
+            "\tvar root := ProjectSettings.globalize_path(\"res://\").rstrip(\"/\")\n"
+            "\tvar empty_file := root + \"/empty.bin\"\n"
+            "\tvar ef := FileAccess.open(empty_file, FileAccess.WRITE)\n"
+            "\tef.close()\n"
+            "\tvar empty_sha: String = CasStoreScript.sha256_file(empty_file)\n"
+            "\tif empty_sha != \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\":\n"
+            "\t\treturn _fail(\"0-byte SHA-256 mismatch: \" + empty_sha)\n"
+            "\tif SemverScript.satisfies(\"1.2.0-alpha.1\", \"^1.0.0\"):\n"
+            "\t\treturn _fail(\"SemVer ^1.0.0 must reject prerelease 1.2.0-alpha.1\")\n"
+            "\tvar dang_link := root + \"/dangling_link\"\n"
+            "\tOS.execute(\"ln\", [\"-s\", root + \"/does_not_exist\", dang_link])\n"
+            "\tif not LinkerScript.is_link_path(dang_link + \"/\"):\n"
+            "\t\treturn _fail(\"is_link_path failed on dangling symlink with trailing slash\")\n"
+            "\tvar cli := GdpmCliScript.new()\n"
+            "\tvar local_dep := root + \"/local_src\"\n"
+            "\tDirAccess.make_dir_recursive_absolute(local_dep)\n"
+            "\tvar lf := FileAccess.open(local_dep + \"/mod.gd\", FileAccess.WRITE)\n"
+            "\tlf.store_string(\"extends Node\\n\")\n"
+            "\tlf.close()\n"
+            "\tvar lm := FileAccess.open(local_dep + \"/.hidden\", FileAccess.WRITE)\n"
+            "\tlm.store_string(\"dotfile\")\n"
+            "\tlm.close()\n"
+            "\tvar mf := FileAccess.open(root + \"/godot.json\", FileAccess.WRITE)\n"
+            "\tmf.store_string(JSON.stringify({\n"
+            "\t\t\"name\": \"t90\",\n"
+            "\t\t\"version\": \"1.0.0\",\n"
+            "\t\t\"dependencies\": {\"loc_copy\": {\"source\": \"local\", \"path\": \"local_src\", \"link\": false}}\n"
+            "\t}))\n"
+            "\tmf.close()\n"
+            "\tvar rem_res: Dictionary = cli.execute([\"remove\", \"../../evil\", \"--project\", root, \"--json\"])\n"
+            "\tif bool(rem_res.get(\"ok\", false)):\n"
+            "\t\treturn _fail(\"remove ../../evil must be rejected\")\n"
+            "\tvar inst_res: Dictionary = cli.execute([\"install\", \"--project\", root, \"--json\"])\n"
+            "\tif not bool(inst_res.get(\"ok\", false)):\n"
+            "\t\treturn _fail(\"initial local install failed: \" + str(inst_res))\n"
+            "\tif not FileAccess.file_exists(root + \"/addons/loc_copy/.hidden\"):\n"
+            "\t\treturn _fail(\"hidden dotfile not copied\")\n"
+            "\tvar ci_res: Dictionary = cli.execute([\"ci-install\", \"--offline\", \"--project\", root, \"--json\"])\n"
+            "\tif not bool(ci_res.get(\"ok\", false)):\n"
+            "\t\treturn _fail(\"offline ci-install failed: \" + str(ci_res))\n"
+            "\tif not FileAccess.file_exists(root + \"/addons/loc_copy/mod.gd\"):\n"
+            "\t\treturn _fail(\"offline ci-install dropped non-linked local dep\")\n"
+            "\tvar ej_res: Dictionary = cli.execute([\"eject\", \"loc_copy\", \"--project\", root, \"--json\"])\n"
+            "\tif not bool(ej_res.get(\"ok\", false)):\n"
+            "\t\treturn _fail(\"eject failed: \" + str(ej_res))\n"
+            "\tif not FileAccess.file_exists(root + \"/.godot_pm/ejected.json\"):\n"
+            "\t\treturn _fail(\"ejected.json missing after eject\")\n"
+            "\tvar ef2 := FileAccess.open(root + \"/addons/loc_copy/mod.gd\", FileAccess.WRITE)\n"
+            "\tef2.store_string(\"# edited\\n\")\n"
+            "\tef2.close()\n"
+            "\tvar inst2: Dictionary = cli.execute([\"install\", \"--project\", root, \"--json\"])\n"
+            "\tif not bool(inst2.get(\"ok\", false)):\n"
+            "\t\treturn _fail(\"post-eject install failed: \" + str(inst2))\n"
+            "\tvar after_txt := FileAccess.get_file_as_string(root + \"/addons/loc_copy/mod.gd\")\n"
+            "\tif after_txt != \"# edited\\n\":\n"
+            "\t\treturn _fail(\"install overwrote ejected package: \" + after_txt)\n"
+            "\treturn true\n"
+        )
+        proc = subprocess.run(
+            [godot_bin, "--headless", "--path", str(proj), "-s", str(harness)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, f"T90 Godot harness failed:\n{proc.stdout}\n{proc.stderr}"
+
+    print("[PASS] T90: Pure GDScript fallback hardening on live Godot")
+
+
+def test_t91_pages_and_playground_hardening():
+    with tempfile.TemporaryDirectory(prefix="gdpm_t91_") as tmp:
+        tmp_path = Path(tmp)
+        out_dir = tmp_path / "site"
+        build_pages_site.build_site(REPO, out_dir, "https://chaslui.github.io/gdpm")
+        html_files = sorted(out_dir.rglob("*.html"))
+        assert html_files, "Expected generated HTML pages"
+        for html_file in html_files:
+            raw = html_file.read_bytes()
+            assert b"\x00" not in raw, f"NUL byte leaked in {html_file}"
+
+        rendered_xss, _title, _toc, _summary = pages_markdown.convert_markdown_to_html(
+            "[click](javascript:alert(1)) [data](data:text/html,evil)",
+            REPO / "README.md",
+            "index.html",
+            REPO,
+            {},
+        )
+        assert "javascript:" not in rendered_xss.lower(), rendered_xss
+        assert "data:text/html" not in rendered_xss.lower(), rendered_xss
+
+        schemas_html = (out_dir / "schemas" / "index.html").read_text(encoding="utf-8")
+        assert "--schema lock" in schemas_html, "Missing --schema lock alias in schemas/index.html"
+
+        not_found_html = (out_dir / "404.html").read_text(encoding="utf-8")
+        assert "/gdpm/" in not_found_html, "404.html missing base_path_prefix"
+
+        lock_file = tmp_path / "godot-lock.json"
+        lock_file.write_text(json.dumps({
+            "lockfile_version": 1,
+            "gdpm_version": "0.1.0",
+            "godot_version_constraint": ">=4.7.0 <5.0.0",
+            "manifest_hash": "sha256:" + "0" * 64,
+            "root_dependencies": {},
+            "packages": {},
+        }))
+        for alias in ("godot-lock", "lock"):
+            rc, out, _ = run_cli(["validate", str(lock_file), "--schema", alias, "--json"])
+            assert rc == 0, f"validate --schema {alias} failed: {out}"
+
+        worker_js = (REPO / "web" / "playground" / "worker.js").as_posix()
+        node_script = (
+            "import assert from 'node:assert/strict';\n"
+            "import fs from 'node:fs';\n"
+            "import vm from 'node:vm';\n"
+            f"const code = fs.readFileSync('{worker_js}', 'utf8');\n"
+            "const sent = [];\n"
+            "const sandbox = {\n"
+            "  self: { postMessage: (m) => sent.push(m), onmessage: null },\n"
+            "  console,\n"
+            "  TextDecoder,\n"
+            "  TextEncoder,\n"
+            "  Uint8Array,\n"
+            "  Promise,\n"
+            "  performance,\n"
+            "  importScripts: () => {},\n"
+            "};\n"
+            "vm.runInNewContext(code, sandbox);\n"
+            "assert.equal(sandbox.normalizeWorkspacePath('/workspace/../etc/passwd'), '');\n"
+            "assert.equal(sandbox.normalizeWorkspacePath('/workspace/foo\\\\bar'), '');\n"
+            "assert.equal(sandbox.normalizeReadablePath('/store/../etc/passwd'), '');\n"
+            "assert.equal(sandbox.normalizeReadablePath('/workspace/godot.json'), '/workspace/godot.json');\n"
+        )
+        np = subprocess.run(["node", "--input-type=module", "-e", node_script], capture_output=True, text=True, timeout=15)
+        assert np.returncode == 0, f"worker.js path traversal check failed:\n{np.stdout}\n{np.stderr}"
+
+    print("[PASS] T91: Pages NUL/XSS/alias/404 checks & Playground worker.js traversal guard")
+
+
+def test_t92_guard_hook_and_hygiene_hardening():
+    hook_script = REPO / "scripts" / "agent_guard_hook.py"
+
+    def run_hook(cmd_text: str) -> dict:
+        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd_text}})
+        proc = subprocess.run(
+            [sys.executable, str(hook_script), "--harness", "claude"],
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 0, f"Hook failed: {proc.stderr}"
+        return json.loads(proc.stdout)
+
+    def is_denied(res: dict) -> bool:
+        return res.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+
+    pem_marker = "-----BEGIN " + "PRIVATE KEY-----"
+    blocked_commands = [
+        "GDPM_ALLOW_MAIN_PUSH=1 git push --force origin main",
+        "git -C . push --force",
+        "git push origin +main",
+        "git reset HEAD --hard",
+        "git clean -f -d",
+        "rm -r -f ./addons",
+        f"cat <<'EOF'\n{pem_marker}\nEOF",
+    ]
+    for cmd_text in blocked_commands:
+        res = run_hook(cmd_text)
+        assert is_denied(res), f"Guard hook failed to block: {cmd_text} -> {res}"
+
+    allowed_res = run_hook('git commit -m "block git reset --hard"')
+    assert not is_denied(allowed_res), f"Guard hook falsely blocked quoted commit message: {allowed_res}"
+
+    import importlib.machinery
+    import importlib.util
+
+    hook_file = REPO / ".githooks" / "pre-commit"
+    loader = importlib.machinery.SourceFileLoader("gdpm_pre_commit", str(hook_file))
+    spec = importlib.util.spec_from_loader("gdpm_pre_commit", loader)
+    pre_commit = importlib.util.module_from_spec(spec)
+    loader.exec_module(pre_commit)
+    audit_common = pre_commit._load_audit_common(REPO)
+    sample = b"ghp_dummy_token_for_test " + b"ghp_" + b"1234567890abcdef1234\n"
+    issues = pre_commit.check_staged_content("sample.txt", sample, audit_common=audit_common)
+    assert any("secret" in item.lower() for item in issues), f"pre-commit missed secret after dummy token: {issues}"
+
+    sync_proc = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "sync_embedded_schemas.py"), "--check"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert sync_proc.returncode == 0, f"sync_embedded_schemas --check failed:\n{sync_proc.stdout}\n{sync_proc.stderr}"
+
+    print("[PASS] T92: agent_guard_hook, pre-commit real-after-dummy secret & embedded schema sync")
+
+
+def main():
+    assert GDPM_BIN.exists(), f"Missing {GDPM_BIN}"
+    test_t85_path_traversal_supply_chain_and_redaction()
+    test_t86_zip_bomb_and_strict_parsers()
+    test_t87_concurrency_pipe_deadlock_and_eject()
+    test_t88_live_http_security_and_status_mapping()
+    test_t89_multi_runtime_sdk_safety()
+    test_t90_gdscript_fallback_hardening()
+    test_t91_pages_and_playground_hardening()
+    test_t92_guard_hook_and_hygiene_hardening()
+    print("\nALL HARDENING SUITES (T85-T92) PASSED (100%).")
+
+
+if __name__ == "__main__":
+    main()

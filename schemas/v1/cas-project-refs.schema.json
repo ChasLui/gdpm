@@ -10,8 +10,8 @@
     "project_root": { "type": "string", "minLength": 1 },
     "lockfile": { "type": "string", "minLength": 1 },
     "lockfile_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-    "last_seen_at": { "type": "string", "minLength": 1 },
-    "referenced_hashes": { "type": "array", "items": { "type": "string" } },
-    "referenced_trees": { "type": "array", "items": { "type": "string" } }
+    "last_seen_at": { "type": "string", "format": "date-time", "minLength": 1 },
+    "referenced_hashes": { "type": "array", "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" } },
+    "referenced_trees": { "type": "array", "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" } }
   }
 }

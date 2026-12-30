@@ -11,6 +11,13 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", canonical.display());
     println!("cargo:rustc-link-lib=gdpm_core");
     println!("cargo:rerun-if-env-changed=GDPM_BUILD_DIR");
-    #[cfg(unix)]
-    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", canonical.display());
+    for lib_name in ["libgdpm_core.dylib", "libgdpm_core.so", "gdpm_core.dll"] {
+        let lib_path = canonical.join(lib_name);
+        if lib_path.exists() {
+            println!("cargo:rerun-if-changed={}", lib_path.display());
+        }
+    }
+    if env::var_os("CARGO_CFG_UNIX").is_some() {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", canonical.display());
+    }
 }

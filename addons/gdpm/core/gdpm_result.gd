@@ -10,20 +10,34 @@ var warnings: Array[String] = []
 var context: Dictionary = {}
 var remediation: Array[Dictionary] = []
 
+static var _re_auth: RegEx = null
+static var _re_cookie: RegEx = null
+static var _re_query: RegEx = null
+static var _re_tok: RegEx = null
+static var _re_url: RegEx = null
+
+static func _ensure_regexes() -> void:
+	if _re_auth != null:
+		return
+	_re_auth = RegEx.new()
+	_re_auth.compile("(?i)\\b(authorization|proxy-authorization):\\s*(?:(?:bearer|basic|token|digest|apikey|api-key|negotiate|ntlm|aws4-hmac-sha256)\\s+)?[^\\s;,\"']+")
+	_re_cookie = RegEx.new()
+	_re_cookie.compile("(?i)\\b(set-cookie|cookie|x-api-key|private-token):\\s*[^\\r\\n]+")
+	_re_query = RegEx.new()
+	_re_query.compile("(?i)([?&](?:token|access_token|api_key|apikey|secret|password|passwd|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token)=)[^&#\\s\"'),;]+")
+	_re_tok = RegEx.new()
+	_re_tok.compile("\\b(?:github_pat_|glpat-|ghp_|gho_|ghu_|ghs_|ghr_|sk-proj-|sk-)[A-Za-z0-9_-]{8,}")
+	_re_url = RegEx.new()
+	_re_url.compile("([a-zA-Z][a-zA-Z0-9+.-]*://)[^\\s/?#@\"']+@")
+
 static func redact_secrets(text: String) -> String:
+	_ensure_regexes()
 	var out := text
-	var re_auth := RegEx.new()
-	re_auth.compile("(?i)(authorization|set-cookie|cookie):\\s*(?:(?:bearer|basic|token|digest)\\s+)?[^\\s;\"']+")
-	out = re_auth.sub(out, "$1: [REDACTED]", true)
-	var re_query := RegEx.new()
-	re_query.compile("(?i)([?&](?:token|access_token|api_key|apikey|secret|password|passwd|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token)=)[^&#\\s\"'),;]+")
-	out = re_query.sub(out, "$1[REDACTED]", true)
-	var re_tok := RegEx.new()
-	re_tok.compile("\\b(?:github_pat_|glpat-|ghp_|gho_|ghu_|ghs_|ghr_|sk-)[A-Za-z0-9_-]{8,}")
-	out = re_tok.sub(out, "[REDACTED_TOKEN]", true)
-	var re_url := RegEx.new()
-	re_url.compile("([a-zA-Z][a-zA-Z0-9+.-]*://)[^\\s/@\"']+@")
-	out = re_url.sub(out, "$1[REDACTED]@", true)
+	out = _re_cookie.sub(out, "$1: [REDACTED]", true)
+	out = _re_auth.sub(out, "$1: [REDACTED]", true)
+	out = _re_query.sub(out, "$1[REDACTED]", true)
+	out = _re_tok.sub(out, "[REDACTED_TOKEN]", true)
+	out = _re_url.sub(out, "$1[REDACTED]@", true)
 	return out
 
 static func _redact_variant(val: Variant) -> Variant:
@@ -93,6 +107,7 @@ static func default_remediation(code: String) -> Array[Dictionary]:
 			action = "check_network_or_offline"
 			desc = "Check connectivity, .gdpmrc mirrors, or retry using --offline with a populated CAS."
 			cmd = "gdpm ci-install --offline"
+			safe_auto = true
 		"ERR_SCHEMA_INVALID":
 			action = "fix_registry_payload"
 			desc = "Verify the upstream registry index or package metadata returns valid JSON matching schemas/v1."
@@ -189,6 +204,6 @@ func to_envelope(command: String, duration_ms: int) -> Dictionary:
 			"code": error_code,
 			"message": redact_secrets(message),
 			"context": _redact_variant(context),
-			"remediation": remediation,
+			"remediation": _redact_variant(remediation),
 		}
 	return env

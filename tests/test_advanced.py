@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Advanced suites T18-T20: APFS whole-tree clonefile, github/asset_store adapters & perf budgets."""
+"""Advanced suites T18-T34: APFS whole-tree clonefile, github/asset_store adapters & perf budgets."""
 import json
 import os
 import shutil
@@ -122,7 +122,8 @@ def main():
         print("[PASS] T21: source='assetlib' legacy Asset Library adapter")
 
         # T22: Multi-threaded store verify detects corrupted CAS blob (exit 5 ERR_HASH_MISMATCH) + stale tmp prune
-        import os, time
+        import os
+        import time
         stale_tmp = store_dir / "tmp" / "crashed_partial.tmp"
         stale_tmp.parent.mkdir(parents=True, exist_ok=True)
         stale_tmp.write_text("partial")
@@ -132,9 +133,9 @@ def main():
         assert rc == 0 and json.loads(out)["data"]["pruned_tmp"] == 1 and not stale_tmp.exists()
 
         # Corrupt one CAS blob and verify multi-threaded store verify catches it
-        first_blob = next((store_dir / "files").rglob("*"))
-        while first_blob.is_dir():
-            first_blob = next(first_blob.rglob("*"))
+        blob_files = [p for p in (store_dir / "files").rglob("*") if p.is_file()]
+        assert blob_files, "Expected at least one CAS blob file in store/files"
+        first_blob = blob_files[0]
         os.chmod(first_blob, 0o644)
         first_blob.write_bytes(b"CORRUPTED_BYTES")
         rc, out, _ = run_cli(["store", "verify", "--project", str(al_proj), "--store-dir", str(store_dir), "--json"])
@@ -544,7 +545,8 @@ def main():
             "1.0.0": {"godot_version": ">=4.7.0 <5.0.0", "download_url": f"{sv_base}/dot_shadow.zip", "archive_sha256": ""}
         }}
         (sv_reg / "index.json").write_text(json.dumps(sv_idx))
-        dp_sh = tmp_path / "dp_sh"; dp_sh.mkdir()
+        dp_sh = tmp_path / "dp_sh"
+        dp_sh.mkdir()
         (dp_sh / "godot.json").write_text(json.dumps({
             "name": "dp-sh", "version": "1.0.0",
             "registries": {"default": f"{sv_base}/index.json"},
@@ -625,7 +627,8 @@ def main():
             "1.0.0": {"godot_version": ">=4.7.0 <5.0.0", "download_url": f"{sv_base}/lfh_cd_diff.zip", "archive_sha256": ""}
         }}
         (sv_reg / "index.json").write_text(json.dumps(sv_idx))
-        dp_lfh = tmp_path / "dp_lfh"; dp_lfh.mkdir()
+        dp_lfh = tmp_path / "dp_lfh"
+        dp_lfh.mkdir()
         (dp_lfh / "godot.json").write_text(json.dumps({
             "name": "dp-lfh", "version": "1.0.0",
             "registries": {"default": f"{sv_base}/index.json"},

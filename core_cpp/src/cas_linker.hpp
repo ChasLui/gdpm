@@ -1,10 +1,10 @@
 #pragma once
-#include "json_util.hpp"
 #include "sha256.hpp"
 #include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -111,25 +111,40 @@ public:
     }
 };
 
-// Mandatory is_link() guard (SEC-06 & SEC-07, godot-ai #185)
+inline unsigned long current_process_id() {
+#if !defined(_WIN32)
+    return static_cast<unsigned long>(::getpid());
+#else
+    return static_cast<unsigned long>(::GetCurrentProcessId());
+#endif
+}
+
 inline bool safe_remove_path(const fs::path& target, std::string& err_out) {
     std::error_code ec;
     auto st = fs::symlink_status(target, ec);
     if (ec || !fs::exists(st)) return true;
 
     if (fs::is_symlink(st)) {
-        // NEVER traverse into symlink/junction; unlink only the reparse point itself
         fs::remove(target, ec);
         if (ec) { err_out = "Failed to unlink symlink: " + target.string(); return false; }
         return true;
     }
 
     if (fs::is_directory(st)) {
-        for (const auto& entry : fs::directory_iterator(target, ec)) {
-            if (!safe_remove_path(entry.path(), err_out)) return false;
+        fs::directory_iterator it(target, ec);
+        if (ec) { err_out = "Directory open failed: " + target.string(); return false; }
+        fs::directory_iterator end;
+        while (it != end) {
+            fs::path child = it->path();
+            it.increment(ec);
+            if (ec) { err_out = "Directory iteration failed: " + target.string(); return false; }
+            if (!safe_remove_path(child, err_out)) return false;
         }
-        if (ec) { err_out = "Directory iteration failed: " + target.string(); return false; }
     }
+#if defined(_WIN32)
+    std::error_code perm_ec;
+    fs::permissions(target, fs::perms::owner_write, fs::perm_options::add, perm_ec);
+#endif
     fs::remove(target, ec);
     if (ec) { err_out = "Failed to remove path: " + target.string(); return false; }
     return true;
@@ -142,24 +157,34 @@ inline uint64_t next_tmp_seq() {
 
 inline bool write_file_atomic(const fs::path& target, const std::string& content, std::string& err_out) {
     std::error_code ec;
-    fs::create_directories(target.parent_path(), ec);
+    if (!target.parent_path().empty()) {
+        fs::create_directories(target.parent_path(), ec);
+    }
     fs::path tmp = target;
-    tmp += ".tmp." + std::to_string(
-#if !defined(_WIN32)
-        ::getpid()
-#else
-        0
-#endif
-    ) + "." + std::to_string(next_tmp_seq());
+    tmp += ".tmp." + std::to_string(current_process_id()) + "." + std::to_string(next_tmp_seq());
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) { err_out = "Cannot write temp file: " + tmp.string(); return false; }
         f.write(content.data(), static_cast<std::streamsize>(content.size()));
-        if (!f) { err_out = "Write failed: " + tmp.string(); return false; }
+        f.flush();
+        if (!f) {
+            std::error_code rm_ec;
+            fs::remove(tmp, rm_ec);
+            err_out = "Write failed: " + tmp.string();
+            return false;
+        }
+        f.close();
+        if (f.fail()) {
+            std::error_code rm_ec;
+            fs::remove(tmp, rm_ec);
+            err_out = "Close failed: " + tmp.string();
+            return false;
+        }
     }
     fs::rename(tmp, target, ec);
     if (ec) {
-        fs::remove(tmp, ec);
+        std::error_code rm_ec;
+        fs::remove(tmp, rm_ec);
         err_out = "Atomic rename failed: " + target.string();
         return false;
     }
@@ -184,7 +209,6 @@ inline void ensure_gdignore(const fs::path& dir) {
     }
 }
 
-// Startup Crash Recovery (upon acquiring .godot_pm/project.lock)
 inline void run_startup_crash_recovery(const fs::path& project_root, const fs::path& install_root, std::vector<std::string>& warnings) {
     std::error_code ec;
     fs::path backup_dir = project_root / ".godot_pm" / "backup";
@@ -231,6 +255,7 @@ inline bool is_store_permission_safe(const fs::path& store_root, std::string& er
 }
 
 inline fs::path cas_blob_path(const fs::path& store_root, const std::string& sha256_hex) {
+    if (sha256_hex.size() < 3) return {};
     return store_root / "files" / sha256_hex.substr(0, 2) / sha256_hex.substr(2);
 }
 
@@ -242,6 +267,7 @@ inline bool cas_ingest_bytes(
 ) {
     out_sha256 = sha256_bytes(data.data(), data.size());
     fs::path dst = cas_blob_path(store_root, out_sha256);
+    if (dst.empty()) { err_out = "Invalid CAS hash"; return false; }
     std::error_code ec;
     if (fs::exists(dst, ec)) return true;
 
@@ -251,32 +277,40 @@ inline bool cas_ingest_bytes(
 #if !defined(_WIN32)
     ::chmod(store_root.c_str(), 0700);
 #endif
-    fs::path tmp = store_root / "tmp" / (out_sha256 + ".tmp." + std::to_string(
-#if !defined(_WIN32)
-        ::getpid()
-#else
-        0
-#endif
-    ) + "." + std::to_string(next_tmp_seq()));
+    fs::path tmp = store_root / "tmp" / (out_sha256 + ".tmp." + std::to_string(current_process_id()) + "." + std::to_string(next_tmp_seq()));
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) { err_out = "Cannot write CAS temp blob"; return false; }
         f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        f.flush();
+        if (!f) {
+            std::error_code rm_ec;
+            fs::remove(tmp, rm_ec);
+            err_out = "Failed writing CAS temp blob";
+            return false;
+        }
+        f.close();
+        if (f.fail()) {
+            std::error_code rm_ec;
+            fs::remove(tmp, rm_ec);
+            err_out = "Failed closing CAS temp blob";
+            return false;
+        }
     }
 #if !defined(_WIN32)
     ::chmod(tmp.c_str(), 0444);
 #endif
     fs::rename(tmp, dst, ec);
     if (ec) {
-        fs::remove(tmp, ec);
-        if (fs::exists(dst, ec)) return true; // raced with another process
+        std::error_code rm_ec;
+        fs::remove(tmp, rm_ec);
+        if (fs::exists(dst, ec)) return true;
         err_out = "CAS atomic rename failed";
         return false;
     }
     return true;
 }
 
-// 3-tier materialization ladder: clone (APFS clonefile) -> hardlink -> copy
 inline bool materialize_blob(
     const fs::path& src_blob,
     const fs::path& dst_file,
@@ -359,7 +393,6 @@ inline bool materialize_blob(
     return ok;
 }
 
-// Assemble immutable package tree into <store>/trees/<tree_sha256>/ and clone whole tree on APFS via clonefile()
 inline bool materialize_tree_clone(
     const fs::path& store_root,
     const std::string& tree_sha256,
@@ -387,10 +420,12 @@ inline bool materialize_tree_clone(
             }
         }
         fs::rename(tmp_tree, tree_dir, ec);
-        if (ec && !fs::exists(tree_dir, ec)) {
+        if (ec) {
             safe_remove_path(tmp_tree, rerr);
-            err_out = "Failed to commit CAS tree: " + ec.message();
-            return false;
+            if (!fs::exists(tree_dir, ec)) {
+                err_out = "Failed to commit CAS tree: " + ec.message();
+                return false;
+            }
         }
     }
     std::string rerr;
@@ -436,4 +471,4 @@ inline int64_t file_age_seconds(const fs::path& p) {
     return 0;
 }
 
-} // namespace gdpm
+}

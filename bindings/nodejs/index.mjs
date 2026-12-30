@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { promisify } from "node:util";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,7 +8,22 @@ const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 function defaultBin() {
-  return process.env.GDPM_BIN || resolve(__dirname, "../../build/gdpm");
+  if (process.env.GDPM_BIN) {
+    return process.env.GDPM_BIN;
+  }
+  const exeName = process.platform === "win32" ? "gdpm.exe" : "gdpm";
+  const repoCandidate = resolve(__dirname, "../../build", exeName);
+  if (existsSync(repoCandidate)) {
+    return repoCandidate;
+  }
+  return exeName;
+}
+
+function insertCommonFlags(args, project) {
+  const sepIndex = args.indexOf("--");
+  const head = sepIndex >= 0 ? args.slice(0, sepIndex) : args.slice();
+  const tail = sepIndex >= 0 ? args.slice(sepIndex) : [];
+  return [...head, "--project", project, "--json", ...tail];
 }
 
 export class GdpmClient {
@@ -16,41 +32,52 @@ export class GdpmClient {
     this.binPath = binPath;
   }
 
-  async run(args) {
+  async run(args, options = {}) {
+    const argv = insertCommonFlags(args, this.project);
+    const execOptions = {
+      maxBuffer: 32 * 1024 * 1024,
+      ...(options.signal ? { signal: options.signal } : {}),
+    };
     try {
-      const { stdout } = await execFileAsync(this.binPath, [...args, "--project", this.project, "--json"]);
+      const { stdout } = await execFileAsync(this.binPath, argv, execOptions);
       return JSON.parse(stdout);
     } catch (err) {
-      if (err && err.stdout) {
-        return JSON.parse(err.stdout);
+      if (err && typeof err.stdout === "string" && err.stdout.trim().length > 0) {
+        try {
+          return JSON.parse(err.stdout);
+        } catch {
+        }
       }
       throw err;
     }
   }
 
-  init(extra = []) { return this.run(["init", ...extra]); }
-  validate(file, extra = []) { return this.run(file ? ["validate", file, ...extra] : ["validate", ...extra]); }
-  validateMany(files = [], extra = []) { return this.run(["validate", ...files, ...extra]); }
-  dlx(tool, extra = []) { return this.run(["dlx", tool, ...extra]); }
-  execTool(tool, extra = []) { return this.run(["exec", tool, ...extra]); }
-  plan(extra = []) { return this.run(["install", "--dry-run", ...extra]); }
-  install(extra = []) { return this.run(["install", ...extra]); }
-  ciInstall(extra = []) { return this.run(["ci-install", ...extra]); }
-  update(extra = []) { return this.run(["update", ...extra]); }
-  add(spec, extra = []) { return this.run(["add", spec, ...extra]); }
-  remove(pkg, extra = []) { return this.run(["remove", pkg, ...extra]); }
-  override(pkg, version, extra = []) { return this.run(["override", pkg, version, ...extra]); }
-  eject(pkg, extra = []) { return this.run(["eject", pkg, ...extra]); }
-  exportPrepare(extra = []) { return this.run(["export-prepare", ...extra]); }
-  search(query = "", extra = []) { return this.run(["search", query, ...extra]); }
-  outdated(extra = []) { return this.run(["outdated", ...extra]); }
-  storeStatus(storeDir) { return this.run(storeDir ? ["store", "status", "--store-dir", storeDir] : ["store", "status"]); }
-  storeVerify(storeDir, extra = []) { return this.run([...(storeDir ? ["store", "verify", "--store-dir", storeDir] : ["store", "verify"]), ...extra]); }
-  storePrune(storeDir, extra = []) { return this.run([...(storeDir ? ["store", "prune", "--store-dir", storeDir] : ["store", "prune"]), ...extra]); }
-  pack(extra = []) { return this.run(["pack", ...extra]); }
-  schema(extra = []) { return this.run(["schema", ...extra]); }
-  list(extra = []) { return this.run(["list", ...extra]); }
-  inspect(extra = []) { return this.run(["list", ...extra]); }
+  init(extra = [], options = {}) { return this.run(["init", ...extra], options); }
+  validate(file, extra = [], options = {}) { return this.run(file ? ["validate", file, ...extra] : ["validate", ...extra], options); }
+  validateMany(files = [], extra = [], options = {}) { return this.run(["validate", ...files, ...extra], options); }
+  dlx(tool, extra = [], options = {}) { return this.run(["dlx", tool, ...extra], options); }
+  execTool(tool, extra = [], options = {}) { return this.run(["exec", tool, ...extra], options); }
+  plan(extra = [], options = {}) { return this.run(["install", "--dry-run", ...extra], options); }
+  install(extra = [], options = {}) { return this.run(["install", ...extra], options); }
+  ciInstall(extra = [], options = {}) { return this.run(["ci-install", ...extra], options); }
+  update(extra = [], options = {}) { return this.run(["update", ...extra], options); }
+  add(spec, extra = [], options = {}) { return this.run(["add", spec, ...extra], options); }
+  remove(pkg, extra = [], options = {}) { return this.run(["remove", pkg, ...extra], options); }
+  override(pkg, version, extra = [], options = {}) {
+    const args = version == null ? ["override", pkg, ...extra] : ["override", pkg, String(version), ...extra];
+    return this.run(args, options);
+  }
+  eject(pkg, extra = [], options = {}) { return this.run(["eject", pkg, ...extra], options); }
+  exportPrepare(extra = [], options = {}) { return this.run(["export-prepare", ...extra], options); }
+  search(query = "", extra = [], options = {}) { return this.run(["search", query, ...extra], options); }
+  outdated(extra = [], options = {}) { return this.run(["outdated", ...extra], options); }
+  storeStatus(storeDir, options = {}) { return this.run(storeDir ? ["store", "status", "--store-dir", storeDir] : ["store", "status"], options); }
+  storeVerify(storeDir, extra = [], options = {}) { return this.run([...(storeDir ? ["store", "verify", "--store-dir", storeDir] : ["store", "verify"]), ...extra], options); }
+  storePrune(storeDir, extra = [], options = {}) { return this.run([...(storeDir ? ["store", "prune", "--store-dir", storeDir] : ["store", "prune"]), ...extra], options); }
+  pack(extra = [], options = {}) { return this.run(["pack", ...extra], options); }
+  schema(extra = [], options = {}) { return this.run(["schema", ...extra], options); }
+  list(extra = [], options = {}) { return this.run(["list", ...extra], options); }
+  inspect(extra = [], options = {}) { return this.run(["list", ...extra], options); }
 
   async planAndApply(options = {}) {
     const {
@@ -58,9 +85,13 @@ export class GdpmClient {
       allowEditorPlugins = false,
       allowGdextensions = false,
       allowExecutables = false,
+      allowRequiresEditor = false,
       extra = [],
+      signal,
     } = options;
-    const planRes = await this.plan(extra);
+    const cleanExtra = extra.filter((arg) => arg !== "--dry-run");
+    const runOpts = signal ? { signal } : {};
+    const planRes = await this.plan(cleanExtra, runOpts);
     if (!planRes.ok) {
       return planRes;
     }
@@ -77,6 +108,9 @@ export class GdpmClient {
     }
     if (!allowExecutables && (riskSummary.executable_paths?.length || 0) > 0) {
       blockedRisks.executable_paths = riskSummary.executable_paths;
+    }
+    if (!allowRequiresEditor && riskSummary.requires_editor) {
+      blockedRisks.requires_editor = true;
     }
     if (Object.keys(blockedRisks).length > 0) {
       return {
@@ -98,14 +132,45 @@ export class GdpmClient {
           remediation: [
             {
               action: "review_risk_summary",
-              description: "Inspect blockedRisks and explicitly allow the approved risk categories.",
+              description: "Inspect blocked_risks and explicitly allow the approved risk categories.",
               safe_auto: false,
             },
           ],
         },
       };
     }
-    const installRes = await this.install(extra);
+    const recheckRes = await this.plan(cleanExtra, runOpts);
+    if (!recheckRes.ok) {
+      return recheckRes;
+    }
+    if (recheckRes.data?.plan_hash !== planRes.data?.plan_hash) {
+      return {
+        schema_version: 1,
+        command: "plan_and_apply",
+        gdpm_version: recheckRes.gdpm_version,
+        ok: false,
+        exit_code: 7,
+        duration_ms: (planRes.duration_ms || 0) + (recheckRes.duration_ms || 0),
+        data: null,
+        warnings: recheckRes.warnings || [],
+        error: {
+          code: "ERR_LOCKFILE_DRIFT",
+          message: "State drifted between plan and apply; re-run planAndApply.",
+          context: {
+            expected_plan_hash: planRes.data?.plan_hash,
+            actual_plan_hash: recheckRes.data?.plan_hash,
+          },
+          remediation: [
+            {
+              action: "refresh_plan_or_lock",
+              description: "Re-run plan before applying changes.",
+              safe_auto: false,
+            },
+          ],
+        },
+      };
+    }
+    const installRes = await this.install(cleanExtra, runOpts);
     if (!installRes.ok) {
       return installRes;
     }

@@ -26,6 +26,17 @@
     throw new Error("Could not resolve base Emscripten MEMFS driver");
   }
 
+  function isSymlinkMode(fsApi, mode) {
+    return typeof fsApi.isLink === "function" ? fsApi.isLink(mode) : (mode & 0o170000) === 0o120000;
+  }
+
+  function statNoFollow(fsApi, targetPath) {
+    if (typeof fsApi.lstat === "function") {
+      return fsApi.lstat(targetPath);
+    }
+    return fsApi.stat(targetPath);
+  }
+
   function createOpfsVfs(fsApi, options) {
     const opts = options || {};
     const namespace = opts.namespace || DEFAULT_NAMESPACE;
@@ -90,9 +101,20 @@
 
       if (typeof fileHandle.createWritable === "function") {
         const writable = await fileHandle.createWritable();
+        let writeOk = false;
         try {
           await writable.write(bytes);
-        } finally {
+          writeOk = true;
+        } catch (error) {
+          if (typeof writable.abort === "function") {
+            try {
+              await writable.abort();
+            } catch {
+            }
+          }
+          throw error;
+        }
+        if (writeOk) {
           await writable.close();
         }
         return;
@@ -111,6 +133,18 @@
       } catch (error) {
         if (!error || error.name !== "NotFoundError") {
           throw error;
+        }
+      }
+    }
+
+    async function collectOpfsFilePaths(dirHandle, relPrefix, outSet) {
+      for await (const [name, entry] of dirHandle.entries()) {
+        if (name === META_FILENAME) continue;
+        const relPath = relPrefix ? relPrefix + "/" + name : name;
+        if (entry.kind === "directory") {
+          await collectOpfsFilePaths(entry, relPath, outSet);
+        } else {
+          outSet.add(relPath);
         }
       }
     }
@@ -171,8 +205,11 @@
           const fullPath = joinPosix(dirPath, name);
           let stat;
           try {
-            stat = fsApi.stat(fullPath);
+            stat = statNoFollow(fsApi, fullPath);
           } catch {
+            continue;
+          }
+          if (isSymlinkMode(fsApi, stat.mode)) {
             continue;
           }
           if (fsApi.isDir(stat.mode)) {
@@ -205,11 +242,13 @@
         const fullPath = joinPosix(dirPath, name);
         let stat;
         try {
-          stat = fsApi.stat(fullPath);
+          stat = statNoFollow(fsApi, fullPath);
         } catch {
           continue;
         }
-        if (fsApi.isDir(stat.mode)) {
+        if (isSymlinkMode(fsApi, stat.mode)) {
+          fsApi.unlink(fullPath);
+        } else if (fsApi.isDir(stat.mode)) {
           clearVfsChildren(fullPath);
           fsApi.rmdir(fullPath);
         } else {
@@ -310,10 +349,17 @@
         }
       }
 
-      const removedPaths = [];
+      const removedPaths = new Set();
       for (const prevPath of synced.keys()) {
         if (!currentFiles.has(prevPath)) {
-          removedPaths.push(prevPath);
+          removedPaths.add(prevPath);
+        }
+      }
+      const existingOpfsFiles = new Set();
+      await collectOpfsFilePaths(dirHandle, "", existingOpfsFiles);
+      for (const opfsPath of existingOpfsFiles) {
+        if (!currentFiles.has(opfsPath)) {
+          removedPaths.add(opfsPath);
         }
       }
       for (const relPath of removedPaths) {
@@ -330,7 +376,8 @@
         await writeMetaMap(dirHandle, modes);
       }
 
-      lastSyncMs = Math.max(0, Math.round((performance.now() - started) * 100) / 100);
+      const elapsed = Math.max(0, performance.now() - started);
+      lastSyncMs = Math.round((lastSyncMs + elapsed) * 100) / 100;
       lastSyncDelta = {
         written: lastSyncDelta.written + written,
         updated: lastSyncDelta.updated + updated,
@@ -426,7 +473,8 @@
     function mountPoint(mountpath, key, rootMode) {
       ensureMountDir(mountpath);
       const driver = activeBackend === "memfs" ? baseFs : fsType;
-      const mountObj = fsApi.mount(driver, { key, rootMode }, mountpath);
+      const mounted = fsApi.mount(driver, { key, rootMode }, mountpath);
+      const mountObj = mounted && mounted.opts ? mounted : (mounted && mounted.mount ? mounted.mount : mounted);
       if (typeof rootMode === "number") {
         fsApi.chmod(mountpath, rootMode);
       }
@@ -439,7 +487,7 @@
       } else {
         mounts.push({ mountpath, key, rootMode, driver: activeBackend, mount: mountObj });
       }
-      return mountObj;
+      return mounted;
     }
 
     function syncAll(populate) {
@@ -448,6 +496,7 @@
       }
       if (!populate) {
         lastSyncDelta = { written: 0, updated: 0, deleted: 0 };
+        lastSyncMs = 0;
       }
       return new Promise((resolve, reject) => {
         fsApi.syncfs(Boolean(populate), (error) => {
@@ -457,67 +506,76 @@
       });
     }
 
-    async function wipeOpfs() {
-      if (!storageApi || typeof storageApi.getDirectory !== "function") {
-        return;
-      }
-      const root = await storageApi.getDirectory();
-      try {
-        await root.removeEntry(namespace, { recursive: true });
-      } catch (error) {
-        if (!error || error.name !== "NotFoundError") {
-          throw error;
+    function wipeOpfs() {
+      return enqueue(async () => {
+        if (!storageApi || typeof storageApi.getDirectory !== "function") {
+          return;
         }
-      }
-      namespaceHandle = await root.getDirectoryHandle(namespace, { create: true });
-      for (const item of mounts) {
-        if (item.mount && item.mount.opfsMeta && item.mount.opfsMeta.synced) {
-          item.mount.opfsMeta.synced.clear();
+        const root = await storageApi.getDirectory();
+        try {
+          await root.removeEntry(namespace, { recursive: true });
+        } catch (error) {
+          if (!error || error.name !== "NotFoundError") {
+            throw error;
+          }
         }
-      }
-      hydratedFromOpfs = false;
-      lastSyncDelta = { written: 0, updated: 0, deleted: 0 };
+        namespaceHandle = await root.getDirectoryHandle(namespace, { create: true });
+        for (const item of mounts) {
+          if (item.mount && item.mount.opfsMeta && item.mount.opfsMeta.synced) {
+            item.mount.opfsMeta.synced.clear();
+          }
+        }
+        hydratedFromOpfs = false;
+        lastSyncDelta = { written: 0, updated: 0, deleted: 0 };
+        lastSyncMs = 0;
+      });
     }
 
-    async function setBackend(mode) {
-      if (mode === "opfs" && !opfsSupported) {
+    function setBackend(mode) {
+      return enqueue(async () => {
+        if (mode === "opfs" && !opfsSupported) {
+          return activeBackend;
+        }
+        const nextBackend = mode === "memfs" ? "memfs" : opfsMode;
+        if (nextBackend === activeBackend) {
+          return activeBackend;
+        }
+        const snapshots = mounts.map((item) => ({
+          mountpath: item.mountpath,
+          key: item.key,
+          rootMode: item.rootMode,
+          files: collectVfsFiles(item.mountpath),
+        }));
+        for (const item of mounts) {
+          try {
+            fsApi.unmount(item.mountpath);
+          } catch {
+          }
+        }
+        activeBackend = nextBackend;
+        mounts = [];
+        for (const snap of snapshots) {
+          mountPoint(snap.mountpath, snap.key, snap.rootMode);
+          for (const [relPath, entry] of snap.files.entries()) {
+            const fullPath = joinPosix(snap.mountpath, relPath);
+            const slash = fullPath.lastIndexOf("/");
+            if (slash > 0) fsApi.mkdirTree(fullPath.slice(0, slash));
+            fsApi.writeFile(fullPath, entry.bytes);
+            fsApi.chmod(fullPath, entry.mode);
+          }
+          if (typeof snap.rootMode === "number") {
+            fsApi.chmod(snap.mountpath, snap.rootMode);
+          }
+        }
+        if (activeBackend !== "memfs") {
+          lastSyncDelta = { written: 0, updated: 0, deleted: 0 };
+          lastSyncMs = 0;
+          for (const item of mounts) {
+            await persistToOpfs(item.mount);
+          }
+        }
         return activeBackend;
-      }
-      const nextBackend = mode === "memfs" ? "memfs" : opfsMode;
-      if (nextBackend === activeBackend) {
-        return activeBackend;
-      }
-      const snapshots = mounts.map((item) => ({
-        mountpath: item.mountpath,
-        key: item.key,
-        rootMode: item.rootMode,
-        files: collectVfsFiles(item.mountpath),
-      }));
-      for (const item of mounts) {
-        try {
-          fsApi.unmount(item.mountpath);
-        } catch {
-        }
-      }
-      activeBackend = nextBackend;
-      mounts = [];
-      for (const snap of snapshots) {
-        mountPoint(snap.mountpath, snap.key, snap.rootMode);
-        for (const [relPath, entry] of snap.files.entries()) {
-          const fullPath = joinPosix(snap.mountpath, relPath);
-          const slash = fullPath.lastIndexOf("/");
-          if (slash > 0) fsApi.mkdirTree(fullPath.slice(0, slash));
-          fsApi.writeFile(fullPath, entry.bytes);
-          fsApi.chmod(fullPath, entry.mode);
-        }
-        if (typeof snap.rootMode === "number") {
-          fsApi.chmod(snap.mountpath, snap.rootMode);
-        }
-      }
-      if (activeBackend !== "memfs") {
-        await syncAll(false);
-      }
-      return activeBackend;
+      });
     }
 
     async function getStats() {
