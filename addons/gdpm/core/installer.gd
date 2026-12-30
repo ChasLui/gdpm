@@ -7,36 +7,93 @@ const CasStoreScript := preload("res://addons/gdpm/core/cas_store.gd")
 const LinkerScript := preload("res://addons/gdpm/core/linker.gd")
 const EditorBridgeScript := preload("res://addons/gdpm/core/editor_bridge.gd")
 
-const RESERVED_WIN_NAMES := [
-	"con", "prn", "aux", "nul",
-	"com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
-	"lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-]
+const MAX_ZIP_ENTRIES := 20000
+const MAX_SINGLE_FILE_BYTES := 268435456
+const MAX_TOTAL_BYTES := 1073741824
+const MAX_COMPRESSION_RATIO := 100
 
 static func validate_safe_rel_path(raw: String) -> RefCounted:
-	if raw.is_empty():
-		return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Empty path")
-	if raw.begins_with("/") or raw.begins_with("\\"):
-		return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Absolute path forbidden: " + raw)
-	if raw.length() >= 2 and raw[1] == ":":
-		return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Drive letter path forbidden: " + raw)
-	if raw.find("\\") != -1:
-		return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Backslash forbidden in ZIP path: " + raw)
-	for char_index in range(raw.length()):
-		if raw.unicode_at(char_index) == 0:
-			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "NUL byte forbidden in path")
-	var parts := raw.split("/")
-	for i in range(parts.size()):
-		var seg: String = parts[i]
-		if seg == ".." or seg == ".":
-			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Unsafe path segment forbidden: " + raw)
-		if seg.is_empty() and i < parts.size() - 1:
-			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Duplicate slash forbidden: " + raw)
-		if not seg.is_empty():
-			var base := seg.split(".")[0].to_lower()
-			if base in RESERVED_WIN_NAMES:
-				return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Windows reserved device name forbidden: " + seg)
+	if not ManifestScript.is_safe_rel_path(raw):
+		return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Unsafe path forbidden: " + raw)
 	return ResultScript.success(true)
+
+static func _inspect_zip_central_directory(zip_path: String) -> RefCounted:
+	var f := FileAccess.open(zip_path, FileAccess.READ)
+	if f == null:
+		return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Cannot read ZIP archive: " + zip_path)
+	var file_len := f.get_length()
+	if file_len < 22:
+		f.close()
+		return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Truncated ZIP archive")
+	var scan_len := mini(file_len, 65557)
+	f.seek(file_len - scan_len)
+	var tail := f.get_buffer(scan_len)
+	var eocd_rel := -1
+	for pos in range(tail.size() - 22, -1, -1):
+		if tail.decode_u32(pos) == 0x06054b50:
+			var comment_len := tail.decode_u16(pos + 20)
+			if pos + 22 + comment_len == tail.size():
+				eocd_rel = pos
+				break
+	if eocd_rel == -1:
+		f.close()
+		return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Missing valid ZIP EOCD record")
+	var entry_count := tail.decode_u16(eocd_rel + 10)
+	var cd_size := tail.decode_u32(eocd_rel + 12)
+	var cd_offset := tail.decode_u32(eocd_rel + 16)
+	if entry_count > MAX_ZIP_ENTRIES:
+		f.close()
+		return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "ZIP Bomb: entry count exceeds limit")
+	if cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF or cd_offset + cd_size > file_len:
+		f.close()
+		return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Invalid ZIP central directory bounds")
+	f.seek(cd_offset)
+	var cd := f.get_buffer(cd_size)
+	f.close()
+	if cd.size() != cd_size:
+		return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Short read of ZIP central directory")
+	var off := 0
+	var total_uncomp := 0
+	var total_comp := 0
+	for _i in range(entry_count):
+		if off + 46 > cd.size() or cd.decode_u32(off) != 0x02014b50:
+			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Corrupt ZIP central directory entry")
+		var version_made_by := cd.decode_u16(off + 4)
+		var method := cd.decode_u16(off + 10)
+		var comp_size := cd.decode_u32(off + 20)
+		var uncomp_size := cd.decode_u32(off + 24)
+		var name_len := cd.decode_u16(off + 28)
+		var extra_len := cd.decode_u16(off + 30)
+		var comment_len := cd.decode_u16(off + 32)
+		var external_attr := cd.decode_u32(off + 38)
+		var next_off := off + 46 + name_len + extra_len + comment_len
+		if next_off > cd.size():
+			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Truncated ZIP entry header")
+		var made_os := version_made_by >> 8
+		var unix_mode := (external_attr >> 16) & 0xF000
+		if (made_os == 3 or made_os == 19) and unix_mode == 0xA000:
+			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "ZIP symlink entry forbidden")
+		if uncomp_size > MAX_SINGLE_FILE_BYTES:
+			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "ZIP Bomb: single file exceeds size limit")
+		if method == 8 and uncomp_size >= 65536 and (comp_size == 0 or uncomp_size > comp_size * MAX_COMPRESSION_RATIO):
+			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "ZIP Bomb: decompression ratio exceeds limit")
+		total_uncomp += uncomp_size
+		total_comp += comp_size
+		if total_uncomp > MAX_TOTAL_BYTES:
+			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "ZIP Bomb: total uncompressed size exceeds limit")
+		if total_uncomp >= 1048576 and (total_comp == 0 or total_uncomp > total_comp * MAX_COMPRESSION_RATIO):
+			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "ZIP Bomb: aggregate decompression ratio exceeds limit")
+		off = next_off
+	return ResultScript.success(true)
+
+static func _synthesize_missing_uids(staging: String, pkg_id: String, files_meta: Dictionary) -> void:
+	for rel_key in files_meta.keys():
+		var rel_str := str(rel_key)
+		if (rel_str.ends_with(".gd") or rel_str.ends_with(".gdshader")) and not files_meta.has(rel_str + ".uid"):
+			var uid_f := FileAccess.open(staging.path_join(rel_str + ".uid"), FileAccess.WRITE)
+			if uid_f != null:
+				uid_f.store_string(ManifestScript.synthesize_godot_uid(pkg_id, rel_str) + "\n")
+				uid_f.close()
 
 static func _sha256_file(abs_path: String) -> String:
 	var f := FileAccess.open(abs_path, FileAccess.READ)
@@ -45,28 +102,34 @@ static func _sha256_file(abs_path: String) -> String:
 	var ctx := HashingContext.new()
 	ctx.start(HashingContext.HASH_SHA256)
 	while f.get_position() < f.get_length():
-		ctx.update(f.get_buffer(65536))
+		var chunk := f.get_buffer(65536)
+		if not chunk.is_empty():
+			ctx.update(chunk)
 	f.close()
 	return ctx.finish().hex_encode()
 
 static func atomic_swap_package(project_root: String, install_root: String, pkg_id: String, staging_dir: String) -> RefCounted:
 	if pkg_id == "gdpm" and EditorBridgeScript.is_editor_runtime():
+		LinkerScript.safe_remove_path(staging_dir)
 		return ResultScript.fail("ERR_SELF_UPDATE_IN_EDITOR", 6, "Cannot hot-upgrade gdpm inside Godot Editor")
 	var dest := install_root.path_join(pkg_id)
-	var backup := project_root.path_join(".godot_pm/backup").path_join("%s_nonce_%d" % [pkg_id, OS.get_process_id()])
+	var backup := project_root.path_join(".godot_pm/backup").path_join("%s_nonce_%d_%d" % [pkg_id, OS.get_process_id(), Time.get_ticks_usec()])
 	DirAccess.make_dir_recursive_absolute(install_root)
 	var had_backup := false
-	if DirAccess.dir_exists_absolute(dest):
-		var parent := DirAccess.open(install_root)
-		if parent != null and parent.is_link(pkg_id):
-			LinkerScript.safe_remove_path(dest)
-		else:
-			DirAccess.make_dir_recursive_absolute(backup.get_base_dir())
-			LinkerScript.safe_remove_path(backup)
-			if DirAccess.rename_absolute(dest, backup) != OK:
-				return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Failed to move existing package to backup")
-			had_backup = true
+	if LinkerScript.is_link_path(dest):
+		var rm_res := LinkerScript.safe_remove_path(dest)
+		if not rm_res.ok:
+			LinkerScript.safe_remove_path(staging_dir)
+			return rm_res
+	elif DirAccess.dir_exists_absolute(dest):
+		DirAccess.make_dir_recursive_absolute(backup.get_base_dir())
+		LinkerScript.safe_remove_path(backup)
+		if DirAccess.rename_absolute(dest, backup) != OK:
+			LinkerScript.safe_remove_path(staging_dir)
+			return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Failed to move existing package to backup")
+		had_backup = true
 	if DirAccess.rename_absolute(staging_dir, dest) != OK:
+		LinkerScript.safe_remove_path(staging_dir)
 		if had_backup:
 			DirAccess.rename_absolute(backup, dest)
 		return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Atomic swap failed; rolled back backup")
@@ -91,12 +154,16 @@ static func extract_and_install_zip(
 	if not expected_archive_sha256.is_empty() and actual_sha != expected_archive_sha256:
 		return ResultScript.fail("ERR_HASH_MISMATCH", 5, "Archive SHA-256 mismatch for " + pkg_id)
 
+	var cd_check := _inspect_zip_central_directory(zip_path)
+	if not cd_check.ok:
+		return cd_check
+
 	var reader := ZIPReader.new()
 	if reader.open(zip_path) != OK:
 		return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Invalid or corrupt ZIP archive: " + zip_path)
 
 	var file_list := reader.get_files()
-	if file_list.size() > 20000:
+	if file_list.size() > MAX_ZIP_ENTRIES:
 		reader.close()
 		return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "ZIP Bomb: entry count exceeds limit")
 
@@ -134,7 +201,7 @@ static func extract_and_install_zip(
 			if all_share:
 				root_prefix = cand
 
-	var staging := project_root.path_join(".godot_pm/staging").path_join("%s_nonce_%d" % [pkg_id, OS.get_process_id()])
+	var staging := project_root.path_join(".godot_pm/staging").path_join("%s_nonce_%d_%d" % [pkg_id, OS.get_process_id(), Time.get_ticks_usec()])
 	LinkerScript.safe_remove_path(staging)
 	DirAccess.make_dir_recursive_absolute(staging)
 
@@ -162,7 +229,7 @@ static func extract_and_install_zip(
 
 		var content := reader.read_file(raw_name)
 		total_bytes += content.size()
-		if content.size() > 268435456 or total_bytes > 1073741824:
+		if content.size() > MAX_SINGLE_FILE_BYTES or total_bytes > MAX_TOTAL_BYTES:
 			reader.close()
 			LinkerScript.safe_remove_path(staging)
 			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "ZIP Bomb: uncompressed size exceeds limit")
@@ -182,8 +249,14 @@ static func extract_and_install_zip(
 			reader.close()
 			LinkerScript.safe_remove_path(staging)
 			return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Failed writing staged file: " + rel)
-		out_f.store_buffer(content)
+		if not content.is_empty():
+			out_f.store_buffer(content)
+		var write_err := out_f.get_error()
 		out_f.close()
+		if write_err != OK:
+			reader.close()
+			LinkerScript.safe_remove_path(staging)
+			return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Failed flushing staged file: " + rel)
 
 		files_meta[rel] = {
 			"sha256": digest,
@@ -192,13 +265,7 @@ static func extract_and_install_zip(
 		}
 	reader.close()
 
-	for rel_key in files_meta.keys():
-		var rel_str := str(rel_key)
-		if (rel_str.ends_with(".gd") or rel_str.ends_with(".gdshader")) and not files_meta.has(rel_str + ".uid"):
-			var uid_f := FileAccess.open(staging.path_join(rel_str + ".uid"), FileAccess.WRITE)
-			if uid_f != null:
-				uid_f.store_string(ManifestScript.synthesize_godot_uid(pkg_id, rel_str) + "\n")
-				uid_f.close()
+	_synthesize_missing_uids(staging, pkg_id, files_meta)
 
 	var swap_res := atomic_swap_package(project_root, install_root, pkg_id, staging)
 	if not swap_res.ok:
@@ -217,7 +284,7 @@ static func install_from_lockfile_cas(
 	pkg_id: String,
 	files_meta: Dictionary
 ) -> RefCounted:
-	var staging := project_root.path_join(".godot_pm/staging").path_join("%s_cas_%d" % [pkg_id, OS.get_process_id()])
+	var staging := project_root.path_join(".godot_pm/staging").path_join("%s_cas_%d_%d" % [pkg_id, OS.get_process_id(), Time.get_ticks_usec()])
 	LinkerScript.safe_remove_path(staging)
 	DirAccess.make_dir_recursive_absolute(staging)
 	var cas_hashes := PackedStringArray()
@@ -227,9 +294,12 @@ static func install_from_lockfile_cas(
 		if not path_check.ok:
 			LinkerScript.safe_remove_path(staging)
 			return path_check
+		if typeof(files_meta[rel_key]) != TYPE_DICTIONARY:
+			LinkerScript.safe_remove_path(staging)
+			return ResultScript.fail("ERR_MANIFEST_INVALID", 2, "Invalid file metadata for " + rel)
 		var fm: Dictionary = files_meta[rel_key]
 		var sha: String = str(fm.get("sha256", ""))
-		if sha.length() != 64:
+		if not ManifestScript.is_hex64(sha):
 			LinkerScript.safe_remove_path(staging)
 			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Invalid sha256 in lockfile for " + rel)
 		var blob := CasStoreScript.blob_path(store_root, sha)
@@ -246,17 +316,16 @@ static func install_from_lockfile_cas(
 		if out_f == null:
 			LinkerScript.safe_remove_path(staging)
 			return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Failed restoring file from CAS: " + rel)
-		out_f.store_buffer(data)
+		if not data.is_empty():
+			out_f.store_buffer(data)
+		var write_err := out_f.get_error()
 		out_f.close()
+		if write_err != OK:
+			LinkerScript.safe_remove_path(staging)
+			return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Failed flushing file from CAS: " + rel)
 		cas_hashes.append(sha)
 
-	for rel_key in files_meta.keys():
-		var rel_str := str(rel_key)
-		if (rel_str.ends_with(".gd") or rel_str.ends_with(".gdshader")) and not files_meta.has(rel_str + ".uid"):
-			var uid_f := FileAccess.open(staging.path_join(rel_str + ".uid"), FileAccess.WRITE)
-			if uid_f != null:
-				uid_f.store_string(ManifestScript.synthesize_godot_uid(pkg_id, rel_str) + "\n")
-				uid_f.close()
+	_synthesize_missing_uids(staging, pkg_id, files_meta)
 
 	var swap_res := atomic_swap_package(project_root, install_root, pkg_id, staging)
 	if not swap_res.ok:

@@ -1,4 +1,5 @@
 use std::ffi::{CStr, CString};
+use std::fmt::Write;
 use std::os::raw::{c_char, c_void};
 
 #[repr(C)]
@@ -13,19 +14,27 @@ pub struct GdpmResultRaw {
     pub json_len: usize,
 }
 
+struct ResultGuard(GdpmResultRaw);
+
+impl Drop for ResultGuard {
+    fn drop(&mut self) {
+        unsafe { gdpm_result_free(&mut self.0) };
+    }
+}
+
 extern "C" {
-    pub fn gdpm_abi_version() -> u32;
-    pub fn gdpm_core_version() -> *const c_char;
-    pub fn gdpm_ctx_create(config_json: *const c_char) -> *mut GdpmCtx;
-    pub fn gdpm_ctx_destroy(ctx: *mut GdpmCtx);
-    pub fn gdpm_cancel(ctx: *mut GdpmCtx);
-    pub fn gdpm_exec_command(
+    fn gdpm_abi_version() -> u32;
+    fn gdpm_core_version() -> *const c_char;
+    fn gdpm_ctx_create(config_json: *const c_char) -> *mut GdpmCtx;
+    fn gdpm_ctx_destroy(ctx: *mut GdpmCtx);
+    fn gdpm_cancel(ctx: *mut GdpmCtx);
+    fn gdpm_exec_command(
         ctx: *mut GdpmCtx,
         req_json: *const c_char,
-        progress_cb: *const c_void,
+        progress_cb: Option<extern "C" fn(*const c_char, u64, u64, *mut c_void)>,
         user_data: *mut c_void,
     ) -> GdpmResultRaw;
-    pub fn gdpm_result_free(res: *mut GdpmResultRaw);
+    fn gdpm_result_free(res: *mut GdpmResultRaw);
 }
 
 fn escape_json_string(raw: &str) -> String {
@@ -34,13 +43,76 @@ fn escape_json_string(raw: &str) -> String {
         match ch {
             '"' => escaped.push_str("\\\""),
             '\\' => escaped.push_str("\\\\"),
+            '\u{08}' => escaped.push_str("\\b"),
+            '\u{0C}' => escaped.push_str("\\f"),
             '\n' => escaped.push_str("\\n"),
             '\r' => escaped.push_str("\\r"),
             '\t' => escaped.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(&mut escaped, "\\u{:04x}", c as u32);
+            }
             _ => escaped.push(ch),
         }
     }
     escaped
+}
+
+struct JsonBuilder {
+    buf: String,
+    first: bool,
+}
+
+impl JsonBuilder {
+    fn new() -> Self {
+        Self {
+            buf: String::from("{"),
+            first: true,
+        }
+    }
+
+    fn key(&mut self, name: &str) {
+        if !self.first {
+            self.buf.push(',');
+        }
+        self.first = false;
+        self.buf.push('"');
+        self.buf.push_str(&escape_json_string(name));
+        self.buf.push_str("\":");
+    }
+
+    fn str_field(mut self, name: &str, value: &str) -> Self {
+        self.key(name);
+        self.buf.push('"');
+        self.buf.push_str(&escape_json_string(value));
+        self.buf.push('"');
+        self
+    }
+
+    fn bool_field(mut self, name: &str, value: bool) -> Self {
+        self.key(name);
+        self.buf.push_str(if value { "true" } else { "false" });
+        self
+    }
+
+    fn str_array_field(mut self, name: &str, values: &[&str]) -> Self {
+        self.key(name);
+        self.buf.push('[');
+        for (idx, value) in values.iter().enumerate() {
+            if idx > 0 {
+                self.buf.push(',');
+            }
+            self.buf.push('"');
+            self.buf.push_str(&escape_json_string(value));
+            self.buf.push('"');
+        }
+        self.buf.push(']');
+        self
+    }
+
+    fn finish(mut self) -> String {
+        self.buf.push('}');
+        self.buf
+    }
 }
 
 pub struct Client {
@@ -84,25 +156,25 @@ impl Client {
 
     pub fn exec_command(&self, req_json: &str) -> Result<(i32, String), String> {
         let c_req = CString::new(req_json).map_err(|e| e.to_string())?;
-        let mut raw = unsafe {
-            gdpm_exec_command(self.ctx, c_req.as_ptr(), std::ptr::null(), std::ptr::null_mut())
-        };
-        let out = if raw.json_envelope.is_null() {
+        let guard = ResultGuard(unsafe {
+            gdpm_exec_command(self.ctx, c_req.as_ptr(), None, std::ptr::null_mut())
+        });
+        let out = if guard.0.json_envelope.is_null() {
             "{}".to_string()
         } else {
-            unsafe { CStr::from_ptr(raw.json_envelope).to_string_lossy().into_owned() }
+            let bytes = unsafe {
+                std::slice::from_raw_parts(guard.0.json_envelope.cast::<u8>(), guard.0.json_len)
+            };
+            String::from_utf8_lossy(bytes).into_owned()
         };
-        let code = raw.exit_code;
-        unsafe { gdpm_result_free(&mut raw) };
-        Ok((code, out))
+        Ok((guard.0.exit_code, out))
     }
 
     fn exec_project_command(&self, command: &str, project: &str) -> Result<(i32, String), String> {
-        let payload = format!(
-            "{{\"command\":\"{}\",\"project\":\"{}\"}}",
-            escape_json_string(command),
-            escape_json_string(project)
-        );
+        let payload = JsonBuilder::new()
+            .str_field("command", command)
+            .str_field("project", project)
+            .finish();
         self.exec_command(&payload)
     }
 
@@ -111,21 +183,23 @@ impl Client {
     }
 
     pub fn add(&self, project: &str, spec: &str) -> Result<(i32, String), String> {
-        let payload = format!(
-            "{{\"command\":\"add\",\"project\":\"{}\",\"spec\":\"{}\"}}",
-            escape_json_string(project),
-            escape_json_string(spec)
-        );
-        self.exec_command(&payload)
+        self.exec_command(
+            &JsonBuilder::new()
+                .str_field("command", "add")
+                .str_field("project", project)
+                .str_field("spec", spec)
+                .finish(),
+        )
     }
 
     pub fn remove(&self, project: &str, pkg: &str) -> Result<(i32, String), String> {
-        let payload = format!(
-            "{{\"command\":\"remove\",\"project\":\"{}\",\"pkg\":\"{}\"}}",
-            escape_json_string(project),
-            escape_json_string(pkg)
-        );
-        self.exec_command(&payload)
+        self.exec_command(
+            &JsonBuilder::new()
+                .str_field("command", "remove")
+                .str_field("project", project)
+                .str_field("pkg", pkg)
+                .finish(),
+        )
     }
 
     pub fn update(&self, project: &str) -> Result<(i32, String), String> {
@@ -137,40 +211,44 @@ impl Client {
     }
 
     pub fn search(&self, project: &str, query: &str) -> Result<(i32, String), String> {
-        let payload = format!(
-            "{{\"command\":\"search\",\"project\":\"{}\",\"query\":\"{}\"}}",
-            escape_json_string(project),
-            escape_json_string(query)
-        );
-        self.exec_command(&payload)
+        self.exec_command(
+            &JsonBuilder::new()
+                .str_field("command", "search")
+                .str_field("project", project)
+                .str_field("query", query)
+                .finish(),
+        )
     }
 
     pub fn override_pkg(&self, project: &str, pkg: &str, version: &str) -> Result<(i32, String), String> {
-        let payload = format!(
-            "{{\"command\":\"override\",\"project\":\"{}\",\"pkg\":\"{}\",\"version\":\"{}\"}}",
-            escape_json_string(project),
-            escape_json_string(pkg),
-            escape_json_string(version)
-        );
-        self.exec_command(&payload)
+        self.exec_command(
+            &JsonBuilder::new()
+                .str_field("command", "override")
+                .str_field("project", project)
+                .str_field("pkg", pkg)
+                .str_field("version", version)
+                .finish(),
+        )
     }
 
     pub fn eject(&self, project: &str, pkg: &str) -> Result<(i32, String), String> {
-        let payload = format!(
-            "{{\"command\":\"eject\",\"project\":\"{}\",\"pkg\":\"{}\"}}",
-            escape_json_string(project),
-            escape_json_string(pkg)
-        );
-        self.exec_command(&payload)
+        self.exec_command(
+            &JsonBuilder::new()
+                .str_field("command", "eject")
+                .str_field("project", project)
+                .str_field("pkg", pkg)
+                .finish(),
+        )
     }
 
     pub fn export_prepare(&self, project: &str, dereference: bool) -> Result<(i32, String), String> {
-        let payload = format!(
-            "{{\"command\":\"export_prepare\",\"project\":\"{}\",\"dereference\":{}}}",
-            escape_json_string(project),
-            if dereference { "true" } else { "false" }
-        );
-        self.exec_command(&payload)
+        self.exec_command(
+            &JsonBuilder::new()
+                .str_field("command", "export_prepare")
+                .str_field("project", project)
+                .bool_field("dereference", dereference)
+                .finish(),
+        )
     }
 
     pub fn list(&self, project: &str) -> Result<(i32, String), String> {
@@ -194,78 +272,97 @@ impl Client {
     }
 
     pub fn validate(&self, project: &str, file: &str) -> Result<(i32, String), String> {
-        let payload = format!(
-            "{{\"command\":\"validate\",\"project\":\"{}\",\"file\":\"{}\"}}",
-            escape_json_string(project),
-            escape_json_string(file)
-        );
-        self.exec_command(&payload)
+        self.exec_command(
+            &JsonBuilder::new()
+                .str_field("command", "validate")
+                .str_field("project", project)
+                .str_field("file", file)
+                .finish(),
+        )
+    }
+
+    pub fn validate_many(&self, project: &str, files: &[&str], schema: &str) -> Result<(i32, String), String> {
+        let mut builder = JsonBuilder::new()
+            .str_field("command", "validate")
+            .str_field("project", project)
+            .str_array_field("files", files);
+        if !schema.is_empty() {
+            builder = builder.str_field("schema", schema);
+        }
+        self.exec_command(&builder.finish())
     }
 
     pub fn store_status(&self, project: &str, store_dir: &str) -> Result<(i32, String), String> {
-        let payload = format!(
-            "{{\"command\":\"store_status\",\"project\":\"{}\",\"store_dir\":\"{}\"}}",
-            escape_json_string(project),
-            escape_json_string(store_dir)
-        );
-        self.exec_command(&payload)
+        self.exec_command(
+            &JsonBuilder::new()
+                .str_field("command", "store_status")
+                .str_field("project", project)
+                .str_field("store_dir", store_dir)
+                .finish(),
+        )
     }
 
     pub fn store_verify(&self, project: &str, store_dir: &str, fast: bool) -> Result<(i32, String), String> {
-        let payload = format!(
-            "{{\"command\":\"store_verify\",\"project\":\"{}\",\"store_dir\":\"{}\",\"fast\":{}}}",
-            escape_json_string(project),
-            escape_json_string(store_dir),
-            if fast { "true" } else { "false" }
-        );
-        self.exec_command(&payload)
+        self.exec_command(
+            &JsonBuilder::new()
+                .str_field("command", "store_verify")
+                .str_field("project", project)
+                .str_field("store_dir", store_dir)
+                .bool_field("fast", fast)
+                .finish(),
+        )
     }
 
     pub fn store_prune(&self, project: &str, store_dir: &str, dry_run: bool) -> Result<(i32, String), String> {
-        let payload = format!(
-            "{{\"command\":\"store_prune\",\"project\":\"{}\",\"store_dir\":\"{}\",\"dry_run\":{}}}",
-            escape_json_string(project),
-            escape_json_string(store_dir),
-            if dry_run { "true" } else { "false" }
-        );
-        self.exec_command(&payload)
+        self.exec_command(
+            &JsonBuilder::new()
+                .str_field("command", "store_prune")
+                .str_field("project", project)
+                .str_field("store_dir", store_dir)
+                .bool_field("dry_run", dry_run)
+                .finish(),
+        )
     }
 
     pub fn pack(&self, project: &str, dry_run: bool) -> Result<(i32, String), String> {
-        let payload = format!(
-            "{{\"command\":\"pack\",\"project\":\"{}\",\"dry_run\":{}}}",
-            escape_json_string(project),
-            if dry_run { "true" } else { "false" }
-        );
-        self.exec_command(&payload)
+        self.exec_command(
+            &JsonBuilder::new()
+                .str_field("command", "pack")
+                .str_field("project", project)
+                .bool_field("dry_run", dry_run)
+                .finish(),
+        )
     }
 
     pub fn schema(&self, target: &str, format: &str) -> Result<(i32, String), String> {
-        let payload = format!(
-            "{{\"command\":\"schema\",\"target\":\"{}\",\"format\":\"{}\"}}",
-            escape_json_string(target),
-            escape_json_string(format)
-        );
-        self.exec_command(&payload)
+        self.exec_command(
+            &JsonBuilder::new()
+                .str_field("command", "schema")
+                .str_field("target", target)
+                .str_field("format", format)
+                .finish(),
+        )
     }
 
     pub fn dlx(&self, project: &str, tool: &str, yes: bool) -> Result<(i32, String), String> {
-        let payload = format!(
-            "{{\"command\":\"dlx\",\"project\":\"{}\",\"tool\":\"{}\",\"yes\":{}}}",
-            escape_json_string(project),
-            escape_json_string(tool),
-            if yes { "true" } else { "false" }
-        );
-        self.exec_command(&payload)
+        self.exec_command(
+            &JsonBuilder::new()
+                .str_field("command", "dlx")
+                .str_field("project", project)
+                .str_field("tool", tool)
+                .bool_field("yes", yes)
+                .finish(),
+        )
     }
 
     pub fn exec_tool(&self, project: &str, tool: &str) -> Result<(i32, String), String> {
-        let payload = format!(
-            "{{\"command\":\"exec\",\"project\":\"{}\",\"tool\":\"{}\"}}",
-            escape_json_string(project),
-            escape_json_string(tool)
-        );
-        self.exec_command(&payload)
+        self.exec_command(
+            &JsonBuilder::new()
+                .str_field("command", "exec")
+                .str_field("project", project)
+                .str_field("tool", tool)
+                .finish(),
+        )
     }
 }
 
@@ -307,5 +404,11 @@ mod tests {
             }
         }
         client.cancel();
+    }
+
+    #[test]
+    fn escapes_rfc8259_control_chars() {
+        let escaped = escape_json_string("a\u{08}b\u{0C}c\u{01}d\ne");
+        assert_eq!(escaped, r#"a\bb\fc\u0001d\ne"#);
     }
 }

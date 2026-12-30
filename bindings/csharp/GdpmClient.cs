@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace Gdpm.Bindings;
 
@@ -14,9 +15,23 @@ internal struct GdpmNativeResult
 [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
 internal delegate void GdpmNativeProgressCallback(IntPtr stage, ulong current, ulong total, IntPtr userData);
 
+internal sealed class GdpmContextHandle : SafeHandleZeroOrMinusOneIsInvalid
+{
+    public GdpmContextHandle() : base(ownsHandle: true)
+    {
+    }
+
+    protected override bool ReleaseHandle()
+    {
+        GdpmClient.DestroyNativeContext(handle);
+        return true;
+    }
+}
+
 public sealed class GdpmClient : IDisposable
 {
-    private IntPtr _ctx;
+    private readonly GdpmContextHandle _ctx;
+    private readonly object _sync = new();
     private bool _disposed;
 
     [DllImport("gdpm_core", CallingConvention = CallingConvention.Cdecl)]
@@ -26,7 +41,7 @@ public sealed class GdpmClient : IDisposable
     private static extern IntPtr gdpm_core_version();
 
     [DllImport("gdpm_core", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr gdpm_ctx_create([MarshalAs(UnmanagedType.LPUTF8Str)] string configJson);
+    private static extern GdpmContextHandle gdpm_ctx_create([MarshalAs(UnmanagedType.LPUTF8Str)] string configJson);
 
     [DllImport("gdpm_core", CallingConvention = CallingConvention.Cdecl)]
     private static extern void gdpm_ctx_destroy(IntPtr ctx);
@@ -45,18 +60,45 @@ public sealed class GdpmClient : IDisposable
     [DllImport("gdpm_core", CallingConvention = CallingConvention.Cdecl)]
     private static extern void gdpm_result_free(ref GdpmNativeResult res);
 
+    internal static void DestroyNativeContext(IntPtr handle)
+    {
+        if (handle != IntPtr.Zero)
+        {
+            gdpm_ctx_destroy(handle);
+        }
+    }
+
     static GdpmClient()
     {
-        NativeLibrary.SetDllImportResolver(typeof(GdpmClient).Assembly, (name, assembly, searchPath) =>
+        try
         {
-            if (name == "gdpm_core")
+            NativeLibrary.SetDllImportResolver(typeof(GdpmClient).Assembly, (name, assembly, searchPath) =>
             {
+                if (name != "gdpm_core")
+                {
+                    return IntPtr.Zero;
+                }
                 var envPath = Environment.GetEnvironmentVariable("GDPM_CORE_LIB");
-                if (!string.IsNullOrEmpty(envPath) && NativeLibrary.TryLoad(envPath, out var h))
-                    return h;
-            }
-            return IntPtr.Zero;
-        });
+                if (!string.IsNullOrEmpty(envPath) && NativeLibrary.TryLoad(envPath, out var envHandle))
+                {
+                    return envHandle;
+                }
+                string libName = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                    ? "gdpm_core.dll"
+                    : RuntimeInformation.IsOSPlatform(OSPlatform.OSX)
+                        ? "libgdpm_core.dylib"
+                        : "libgdpm_core.so";
+                string candidate = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, libName));
+                if (File.Exists(candidate) && NativeLibrary.TryLoad(candidate, out var localHandle))
+                {
+                    return localHandle;
+                }
+                return IntPtr.Zero;
+            });
+        }
+        catch (InvalidOperationException)
+        {
+        }
     }
 
     public uint AbiVersion => gdpm_abi_version();
@@ -68,39 +110,70 @@ public sealed class GdpmClient : IDisposable
         if (gdpm_abi_version() != 1)
             throw new InvalidOperationException("Unsupported gdpm ABI version");
         _ctx = gdpm_ctx_create(configJson);
+        if (_ctx.IsInvalid)
+            throw new InvalidOperationException("gdpm_ctx_create returned null");
     }
 
     public void Cancel()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_ctx != IntPtr.Zero)
-            gdpm_cancel(_ctx);
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            bool added = false;
+            try
+            {
+                _ctx.DangerousAddRef(ref added);
+                gdpm_cancel(_ctx.DangerousGetHandle());
+            }
+            finally
+            {
+                if (added) _ctx.DangerousRelease();
+            }
+        }
     }
 
     public (int ExitCode, string JsonEnvelope) ExecCommand(string reqJson, Action<string, ulong, ulong>? progressCallback = null)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        GdpmNativeProgressCallback? nativeCallback = null;
-        if (progressCallback != null)
+        lock (_sync)
         {
-            nativeCallback = (stagePtr, current, total, _) =>
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            GdpmNativeProgressCallback? nativeCallback = null;
+            if (progressCallback != null)
             {
-                string stage = stagePtr != IntPtr.Zero ? Marshal.PtrToStringUTF8(stagePtr) ?? string.Empty : string.Empty;
-                progressCallback(stage, current, total);
-            };
-        }
-        var res = gdpm_exec_command(_ctx, reqJson, nativeCallback, IntPtr.Zero);
-        GC.KeepAlive(nativeCallback);
-        try
-        {
-            string json = res.JsonEnvelope != IntPtr.Zero
-                ? Marshal.PtrToStringUTF8(res.JsonEnvelope, (int)res.JsonLen) ?? "{}"
-                : "{}";
-            return (res.ExitCode, json);
-        }
-        finally
-        {
-            gdpm_result_free(ref res);
+                nativeCallback = (stagePtr, current, total, _) =>
+                {
+                    try
+                    {
+                        string stage = stagePtr != IntPtr.Zero ? Marshal.PtrToStringUTF8(stagePtr) ?? string.Empty : string.Empty;
+                        progressCallback(stage, current, total);
+                    }
+                    catch
+                    {
+                    }
+                };
+            }
+            bool added = false;
+            try
+            {
+                _ctx.DangerousAddRef(ref added);
+                var res = gdpm_exec_command(_ctx.DangerousGetHandle(), reqJson, nativeCallback, IntPtr.Zero);
+                GC.KeepAlive(nativeCallback);
+                try
+                {
+                    string json = res.JsonEnvelope != IntPtr.Zero
+                        ? Marshal.PtrToStringUTF8(res.JsonEnvelope, checked((int)res.JsonLen)) ?? "{}"
+                        : "{}";
+                    return (res.ExitCode, json);
+                }
+                finally
+                {
+                    gdpm_result_free(ref res);
+                }
+            }
+            finally
+            {
+                if (added) _ctx.DangerousRelease();
+            }
         }
     }
 
@@ -166,14 +239,29 @@ public sealed class GdpmClient : IDisposable
     public (int ExitCode, string JsonEnvelope) Validate(string project, string file) =>
         ExecProjectCommand("validate", project, new Dictionary<string, object?> { ["file"] = file });
 
-    public (int ExitCode, string JsonEnvelope) StoreStatus(string project, string storeDir) =>
-        ExecProjectCommand("store_status", project, new Dictionary<string, object?> { ["store_dir"] = storeDir });
+    public (int ExitCode, string JsonEnvelope) ValidateMany(string project, string[] files, string schema = "")
+    {
+        var extras = new Dictionary<string, object?> { ["files"] = files };
+        if (!string.IsNullOrEmpty(schema)) extras["schema"] = schema;
+        return ExecProjectCommand("validate", project, extras);
+    }
 
-    public (int ExitCode, string JsonEnvelope) StoreVerify(string project, string storeDir, bool fast = false, bool quarantine = false, bool repair = false) =>
-        ExecProjectCommand("store_verify", project, new Dictionary<string, object?> { ["store_dir"] = storeDir, ["fast"] = fast, ["quarantine"] = quarantine, ["repair"] = repair });
+    public (int ExitCode, string JsonEnvelope) StoreStatus(string project, string? storeDir = null) =>
+        ExecProjectCommand("store_status", project, string.IsNullOrEmpty(storeDir) ? null : new Dictionary<string, object?> { ["store_dir"] = storeDir });
 
-    public (int ExitCode, string JsonEnvelope) StorePrune(string project, string storeDir, bool dryRun = true, int maxAgeDays = 14, bool force = false) =>
-        ExecProjectCommand("store_prune", project, new Dictionary<string, object?> { ["store_dir"] = storeDir, ["dry_run"] = dryRun, ["max_age_days"] = maxAgeDays, ["force"] = force });
+    public (int ExitCode, string JsonEnvelope) StoreVerify(string project, string? storeDir = null, bool fast = false, bool quarantine = false, bool repair = false, Action<string, ulong, ulong>? progressCallback = null)
+    {
+        var extras = new Dictionary<string, object?> { ["fast"] = fast, ["quarantine"] = quarantine, ["repair"] = repair };
+        if (!string.IsNullOrEmpty(storeDir)) extras["store_dir"] = storeDir;
+        return ExecProjectCommand("store_verify", project, extras, progressCallback);
+    }
+
+    public (int ExitCode, string JsonEnvelope) StorePrune(string project, string? storeDir = null, bool dryRun = true, int maxAgeDays = 14, bool force = false)
+    {
+        var extras = new Dictionary<string, object?> { ["dry_run"] = dryRun, ["max_age_days"] = maxAgeDays, ["force"] = force };
+        if (!string.IsNullOrEmpty(storeDir)) extras["store_dir"] = storeDir;
+        return ExecProjectCommand("store_prune", project, extras);
+    }
 
     public (int ExitCode, string JsonEnvelope) Pack(string project, string outDir = "", bool strict = false, bool dryRun = false) =>
         ExecProjectCommand("pack", project, new Dictionary<string, object?> { ["out"] = outDir, ["strict"] = strict, ["dry_run"] = dryRun });
@@ -189,15 +277,13 @@ public sealed class GdpmClient : IDisposable
 
     public void Dispose()
     {
-        if (!_disposed)
+        lock (_sync)
         {
-            if (_ctx != IntPtr.Zero)
+            if (!_disposed)
             {
-                gdpm_ctx_destroy(_ctx);
-                _ctx = IntPtr.Zero;
+                _ctx.Dispose();
+                _disposed = true;
             }
-            _disposed = true;
         }
-        GC.SuppressFinalize(this);
     }
 }

@@ -8,11 +8,14 @@ const LinkerScript := preload("res://addons/gdpm/core/linker.gd")
 const InstallerScript := preload("res://addons/gdpm/core/installer.gd")
 const SemVerScript := preload("res://addons/gdpm/core/semver.gd")
 const GdxRunnerScript := preload("res://addons/gdpm/core/gdx_runner.gd")
+const ResolverScript := preload("res://addons/gdpm/core/resolver.gd")
+const RegistryAdapterScript := preload("res://addons/gdpm/registries/registry_adapter.gd")
+const EditorBridgeScript := preload("res://addons/gdpm/core/editor_bridge.gd")
 
 func _initialize() -> void:
 	call_deferred("_run_async")
 
-func _resolve_store_dir(project_root: String, manifest: Dictionary, override_dir: String) -> String:
+func _resolve_store_dir(manifest: Dictionary, override_dir: String) -> String:
 	if not override_dir.is_empty():
 		return override_dir
 	var env_store := OS.get_environment("GDPM_STORE_DIR")
@@ -21,7 +24,7 @@ func _resolve_store_dir(project_root: String, manifest: Dictionary, override_dir
 	var manifest_store := str(manifest.get("store_dir", ""))
 	if not manifest_store.is_empty():
 		return manifest_store
-	return OS.get_cache_dir().path_join("gdpm/store")
+	return CasStoreScript.default_store_dir()
 
 func _resolve_install_root(project_root: String, manifest: Dictionary) -> String:
 	var ir := str(manifest.get("install_root", "res://addons"))
@@ -29,21 +32,90 @@ func _resolve_install_root(project_root: String, manifest: Dictionary) -> String
 		ir = ir.substr(6)
 	return project_root.path_join(ir)
 
+func _write_json_atomic(abs_path: String, doc: Variant) -> RefCounted:
+	DirAccess.make_dir_recursive_absolute(abs_path.get_base_dir())
+	var tmp := "%s.tmp.%d.%d" % [abs_path, OS.get_process_id(), Time.get_ticks_usec()]
+	var f := FileAccess.open(tmp, FileAccess.WRITE)
+	if f == null:
+		return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Cannot write temp file: " + abs_path)
+	f.store_string(JSON.stringify(doc, "  ", true) + "\n")
+	var write_err := f.get_error()
+	f.close()
+	if write_err != OK:
+		DirAccess.remove_absolute(tmp)
+		return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Failed writing temp file: " + abs_path)
+	if DirAccess.rename_absolute(tmp, abs_path) != OK:
+		DirAccess.remove_absolute(tmp)
+		return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Atomic rename failed: " + abs_path)
+	return ResultScript.success(abs_path)
+
+func _parse_nonneg_int(raw: String) -> int:
+	if raw.is_empty():
+		return -1
+	for i in range(raw.length()):
+		var c := raw.unicode_at(i)
+		if c < 48 or c > 57:
+			return -1
+	return int(raw)
+
+func _host_godot_version() -> String:
+	var info := Engine.get_version_info()
+	return "%d.%d.%d" % [int(info.get("major", 4)), int(info.get("minor", 7)), int(info.get("patch", 0))]
+
+func _host_engine_flavor(manifest: Dictionary) -> String:
+	var declared := str(manifest.get("engine_flavor", "any"))
+	if declared != "any":
+		return declared
+	return "mono" if OS.has_feature("dotnet") else "standard"
+
 func _collect_files_recursive(dir_path: String, out_files: Array[String]) -> void:
 	var d := DirAccess.open(dir_path)
 	if d == null:
 		return
+	d.include_hidden = true
 	d.list_dir_begin()
 	var name := d.get_next()
 	while not name.is_empty():
 		if name != "." and name != "..":
 			var child := dir_path.path_join(name)
+			if d.is_link(name):
+				name = d.get_next()
+				continue
 			if d.current_is_dir():
 				_collect_files_recursive(child, out_files)
 			else:
 				out_files.append(child)
 		name = d.get_next()
 	d.list_dir_end()
+
+func _copy_dir_recursive(src_dir: String, dst_dir: String) -> RefCounted:
+	var files: Array[String] = []
+	_collect_files_recursive(src_dir, files)
+	DirAccess.make_dir_recursive_absolute(dst_dir)
+	for sf in files:
+		var rel := sf.substr(src_dir.length()).trim_prefix("/")
+		var target := dst_dir.path_join(rel)
+		DirAccess.make_dir_recursive_absolute(target.get_base_dir())
+		var rf := FileAccess.get_file_as_bytes(sf)
+		var wf := FileAccess.open(target, FileAccess.WRITE)
+		if wf == null:
+			return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Cannot write copied file: " + target)
+		if not rf.is_empty():
+			wf.store_buffer(rf)
+		var err := wf.get_error()
+		wf.close()
+		if err != OK:
+			return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Failed copying file: " + target)
+	return ResultScript.success(dst_dir)
+
+func _load_ejected_set(project_root: String) -> Dictionary:
+	var ej_file := project_root.path_join(".godot_pm/ejected.json")
+	if not FileAccess.file_exists(ej_file):
+		return {}
+	var parsed = JSON.parse_string(FileAccess.get_file_as_string(ej_file))
+	if typeof(parsed) != TYPE_DICTIONARY:
+		return {}
+	return parsed
 
 func _insert_dotted(target: Dictionary, dotted_path: String, val: Variant) -> void:
 	var parts := dotted_path.split(".", false)
@@ -119,6 +191,8 @@ func _load_registry_pkg_meta(reg_url: String, pkg_id: String) -> RefCounted:
 	if layout == "sharded":
 		var tmpl := str(idx_doc.get("packages_path_template", "packages/{name}.json"))
 		var shard_rel := tmpl.replace("{name}", pkg_id)
+		if not ManifestScript.is_safe_rel_path(shard_rel):
+			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Unsafe registry shard path")
 		var shard_path := idx_path.get_base_dir().path_join(shard_rel)
 		if not FileAccess.file_exists(shard_path):
 			return ResultScript.fail("ERR_REGISTRY_NOT_FOUND", 4, "Sharded package metadata not found: " + pkg_id)
@@ -128,13 +202,32 @@ func _load_registry_pkg_meta(reg_url: String, pkg_id: String) -> RefCounted:
 		return ResultScript.success(shard_doc)
 	return ResultScript.fail("ERR_SCHEMA_INVALID", 4, "Unknown registry layout: " + layout)
 
+func _install_local_pkg(project_root: String, install_root: String, pkg_id: String, local_rel: String, use_link: bool) -> RefCounted:
+	var local_abs := project_root.path_join(local_rel).simplify_path()
+	if not DirAccess.dir_exists_absolute(local_abs):
+		return ResultScript.fail("ERR_LOCAL_DEP_MISSING", 6, "Local dependency path not found: " + local_abs)
+	var dst := install_root.path_join(pkg_id)
+	DirAccess.make_dir_recursive_absolute(install_root)
+	if use_link:
+		var rm_res := LinkerScript.safe_remove_path(dst)
+		if not rm_res.ok:
+			return rm_res
+		return LinkerScript.create_dir_link(dst, local_abs)
+	var staging := project_root.path_join(".godot_pm/staging").path_join("%s_local_%d_%d" % [pkg_id, OS.get_process_id(), Time.get_ticks_usec()])
+	LinkerScript.safe_remove_path(staging)
+	var cp_res := _copy_dir_recursive(local_abs, staging)
+	if not cp_res.ok:
+		LinkerScript.safe_remove_path(staging)
+		return cp_res
+	return InstallerScript.atomic_swap_package(project_root, install_root, pkg_id, staging)
+
 func _cmd_install(project_root: String, store_override: String, is_ci: bool, offline: bool, dry_run: bool, production: bool) -> RefCounted:
 	var mres := ManifestScript.load_from_file(project_root.path_join("godot.json"))
 	if not mres.ok:
 		return mres
 	var manifest: Dictionary = mres.value
 	var mhash := ManifestScript.compute_manifest_hash(manifest)
-	var store_root := _resolve_store_dir(project_root, manifest, store_override)
+	var store_root := _resolve_store_dir(manifest, store_override)
 	var install_root := _resolve_install_root(project_root, manifest)
 	CasStoreScript.ensure_gdignore(project_root.path_join(".godot_pm"))
 
@@ -157,6 +250,7 @@ func _cmd_install(project_root: String, store_override: String, is_ci: bool, off
 				combined_deps[k] = {"spec": dev_deps[k], "is_dev": true}
 	var registries: Dictionary = manifest.get("registries", {})
 	var overrides: Dictionary = manifest.get("overrides", {})
+	var ejected := _load_ejected_set(project_root)
 
 	if dry_run:
 		var ops: Array = []
@@ -174,29 +268,29 @@ func _cmd_install(project_root: String, store_override: String, is_ci: bool, off
 	var new_packages: Dictionary = {}
 	var root_deps: Dictionary = {}
 	var all_hashes := PackedStringArray()
+	var warnings: Array[String] = []
 	var installed_count: int = 0
 	var cas_hits: int = 0
 	var downloaded_count: int = 0
+	var host_ver := _host_godot_version()
+	var host_flavor := _host_engine_flavor(manifest)
+	var locked_pkgs_map: Dictionary = lock_res.value.get("packages", {}) if lock_res.ok else {}
 
 	if offline and lock_res.ok:
-		var locked_pkgs: Dictionary = lock_res.value.get("packages", {})
-		for pkg_key in locked_pkgs.keys():
+		for pkg_key in locked_pkgs_map.keys():
 			var pkg_id := str(pkg_key)
-			var lp: Dictionary = locked_pkgs[pkg_key]
+			if not ManifestScript.is_valid_pkg_id(pkg_id):
+				return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Invalid package id in lockfile: " + pkg_id)
+			if ejected.has(pkg_id):
+				warnings.append("Skipped ejected package: " + pkg_id)
+				continue
+			var lp: Dictionary = locked_pkgs_map[pkg_key]
 			if production and bool(lp.get("dev", false)):
 				continue
 			if str(lp.get("source", "registry")) == "local":
-				var local_rel := str(lp.get("local_path", ""))
-				var local_abs := project_root.path_join(local_rel).simplify_path()
-				if not DirAccess.dir_exists_absolute(local_abs):
-					return ResultScript.fail("ERR_LOCAL_DEP_MISSING", 6, "Local dependency missing: " + local_abs)
-				var dst := install_root.path_join(pkg_id)
-				LinkerScript.safe_remove_path(dst)
-				DirAccess.make_dir_recursive_absolute(install_root)
-				if bool(lp.get("link", false)):
-					var lr := LinkerScript.create_dir_link(dst, local_abs)
-					if not lr.ok:
-						return lr
+				var loc_res := _install_local_pkg(project_root, install_root, pkg_id, str(lp.get("local_path", "")), bool(lp.get("link", false)))
+				if not loc_res.ok:
+					return loc_res
 				installed_count += 1
 				continue
 			var files_meta: Dictionary = lp.get("files", {})
@@ -214,32 +308,18 @@ func _cmd_install(project_root: String, store_override: String, is_ci: bool, off
 			var spec: Dictionary = entry_info["spec"]
 			var is_dev: bool = bool(entry_info["is_dev"])
 			var source := str(spec.get("source", "registry"))
+			if ejected.has(pkg_id):
+				warnings.append("Skipped ejected package: " + pkg_id)
+				if locked_pkgs_map.has(pkg_id):
+					new_packages[pkg_id] = locked_pkgs_map[pkg_id]
+				root_deps[pkg_id] = ("local:" + str(spec.get("path", ""))) if source == "local" else str(spec.get("version", "*"))
+				continue
 			if source == "local":
 				var local_rel := str(spec.get("path", ""))
-				var local_abs := project_root.path_join(local_rel).simplify_path()
-				if not DirAccess.dir_exists_absolute(local_abs):
-					return ResultScript.fail("ERR_LOCAL_DEP_MISSING", 6, "Local dependency path not found: " + local_abs)
 				root_deps[pkg_id] = "local:" + local_rel
-				var dst := install_root.path_join(pkg_id)
-				LinkerScript.safe_remove_path(dst)
-				DirAccess.make_dir_recursive_absolute(install_root)
-				if bool(spec.get("link", false)):
-					var link_res := LinkerScript.create_dir_link(dst, local_abs)
-					if not link_res.ok:
-						return link_res
-				else:
-					var src_files: Array[String] = []
-					_collect_files_recursive(local_abs, src_files)
-					DirAccess.make_dir_recursive_absolute(dst)
-					for sf in src_files:
-						var rel_local := sf.substr(local_abs.length()).trim_prefix("/")
-						var target_local := dst.path_join(rel_local)
-						DirAccess.make_dir_recursive_absolute(target_local.get_base_dir())
-						var rf := FileAccess.get_file_as_bytes(sf)
-						var wf := FileAccess.open(target_local, FileAccess.WRITE)
-						if wf != null:
-							wf.store_buffer(rf)
-							wf.close()
+				var loc_res := _install_local_pkg(project_root, install_root, pkg_id, local_rel, bool(spec.get("link", false)))
+				if not loc_res.ok:
+					return loc_res
 				var loc_entry: Dictionary = {
 					"auto_enable": bool(spec.get("auto_enable", false)),
 					"dependencies": {},
@@ -267,24 +347,18 @@ func _cmd_install(project_root: String, store_override: String, is_ci: bool, off
 			if overrides.has(pkg_id) and typeof(overrides[pkg_id]) == TYPE_STRING:
 				effective_range = str(overrides[pkg_id])
 				is_overridden = true
+			var locked_ver := ""
+			if is_ci and locked_pkgs_map.has(pkg_id) and typeof(locked_pkgs_map[pkg_id]) == TYPE_DICTIONARY:
+				locked_ver = str(locked_pkgs_map[pkg_id].get("version", ""))
 			var versions: Dictionary = pkg_meta.get("versions", {})
-			var best_ver := ""
-			var best_sv: RefCounted = null
-			var best_meta: Dictionary = {}
-			for vstr in versions.keys():
-				var vmeta: Dictionary = versions[vstr]
-				if bool(vmeta.get("yanked", false)):
-					continue
-				var sv := SemVerScript.parse(str(vstr))
-				if sv == null or not SemVerScript.satisfies(str(vstr), effective_range):
-					continue
-				if best_sv == null or sv.compare(best_sv) > 0:
-					best_sv = sv
-					best_ver = str(vstr)
-					best_meta = vmeta
-			if best_sv == null:
-				return ResultScript.fail("ERR_SEMVER_CONFLICT", 3, "No matching version for " + pkg_id)
+			var constraints: Array[String] = [locked_ver if (is_ci and not locked_ver.is_empty()) else effective_range]
+			var sel_res := ResolverScript.select_best_version(versions, constraints, host_ver, host_flavor, locked_ver)
+			if not sel_res.ok:
+				return sel_res
+			var best_ver: String = str(sel_res.value["version"])
+			var best_meta: Dictionary = sel_res.value["meta"]
 			var dl_url := str(best_meta.get("download_url", ""))
+			var _safe_headers := RegistryAdapterScript.strip_cross_host_auth(PackedStringArray(), reg_url, dl_url)
 			if not dl_url.begins_with("file://"):
 				return ResultScript.fail("ERR_UNSUPPORTED_OPERATION", 4, "Fallback CLI only handles file:// registries synchronously")
 			var zip_path := dl_url.substr(7)
@@ -355,7 +429,7 @@ func _cmd_install(project_root: String, store_override: String, is_ci: bool, off
 		"cas_hits": int(cas_hits),
 		"downloaded": int(downloaded_count),
 		"manifest_hash": mhash,
-	})
+	}, warnings)
 
 func _paginate_dict(source_dict: Dictionary, limit: int, cursor: int) -> Dictionary:
 	var keys := source_dict.keys()
@@ -375,533 +449,586 @@ func _paginate_dict(source_dict: Dictionary, limit: int, cursor: int) -> Diction
 		"next_cursor": int(end_idx) if truncated else null,
 	}
 
-func _run_async() -> void:
-	var t0 := Time.get_ticks_msec()
-	var args := OS.get_cmdline_user_args()
-	var json_mode := false
-	var offline := false
-	var dry_run := false
-	var force := false
-	var production := false
-	var is_dev := false
-	var use_link := false
-	var remove_flag := false
-	var strict := false
-	var has_pagination := false
-	var limit_val: int = 50
-	var cursor_val: int = 0
-	var max_age_days: int = 14
-	var project_root := ProjectSettings.globalize_path("res://")
-	var store_override := ""
-	var fields_csv := ""
-	var local_path := ""
-	var out_dir := ""
-	var positionals: Array[String] = []
+func _cmd_init(opts: Dictionary) -> RefCounted:
+	var project_root: String = opts["project_root"]
+	var manifest_path := project_root.path_join("godot.json")
+	if not opts["force"] and FileAccess.file_exists(manifest_path):
+		return ResultScript.fail("ERR_USER_REJECTED", 5, "godot.json already exists; pass --force to overwrite")
+	CasStoreScript.ensure_gdignore(project_root.path_join(".godot_pm"))
+	var init_doc := {
+		"$schema": "./.godot_pm/schemas/godot.schema.json",
+		"name": "my-godot-game",
+		"version": "0.1.0",
+		"godot_version": ">=4.7.0 <5.0.0",
+		"engine_flavor": "any",
+		"runtime": "gdscript",
+		"install_root": "res://addons",
+		"cache_dir": ".godot_pm/cache",
+		"store_dir": "",
+		"import_method": "auto",
+		"registries": {},
+		"dependencies": {},
+		"dev_dependencies": {},
+		"overrides": {},
+	}
+	var wres := _write_json_atomic(manifest_path, init_doc)
+	return ResultScript.success({"manifest": manifest_path}) if wres.ok else wres
 
+func _cmd_validate(opts: Dictionary) -> RefCounted:
+	var pos: Array = opts["positionals"]
+	var target: String = str(pos[1]) if pos.size() > 1 else str(opts["project_root"]).path_join("godot.json")
+	if target.get_file() == "godot-lock.json":
+		if not FileAccess.file_exists(target):
+			return ResultScript.fail("ERR_MANIFEST_INVALID", 2, "Cannot read file: " + target)
+		var parsed = JSON.parse_string(FileAccess.get_file_as_string(target))
+		if typeof(parsed) != TYPE_DICTIONARY:
+			return ResultScript.fail("ERR_MANIFEST_INVALID", 2, "Invalid lockfile JSON")
+		var lval := ManifestScript.validate_lockfile(parsed)
+		return ResultScript.success({"file": target, "schema": "lock", "valid": true}) if lval.ok else lval
+	var vres := ManifestScript.load_from_file(target)
+	return ResultScript.success({"file": target, "schema": "godot", "valid": true}) if vres.ok else vres
+
+func _cmd_list(opts: Dictionary) -> RefCounted:
+	var project_root: String = opts["project_root"]
+	var mres := ManifestScript.load_from_file(project_root.path_join("godot.json"))
+	if not mres.ok:
+		return mres
+	var mhash := ManifestScript.compute_manifest_hash(mres.value)
+	var lock_res := LockfileScript.load_from_file(project_root.path_join("godot-lock.json"))
+	var synced: bool = bool(lock_res.ok) and str(lock_res.value.get("manifest_hash", "")) == mhash
+	var pkgs: Dictionary = lock_res.value.get("packages", {}) if lock_res.ok else {}
+	var payload: Dictionary = {
+		"name": mres.value.get("name"),
+		"version": mres.value.get("version"),
+		"manifest_hash": mhash,
+		"lockfile_synced": synced,
+	}
+	if opts["has_pagination"]:
+		var page := _paginate_dict(pkgs, opts["limit"], opts["cursor"])
+		payload["packages"] = page["items"]
+		payload["total_count"] = page["total_count"]
+		payload["truncated"] = page["truncated"]
+		payload["next_cursor"] = page["next_cursor"]
+	else:
+		payload["packages"] = pkgs
+	return ResultScript.success(payload)
+
+func _cmd_add(opts: Dictionary) -> RefCounted:
+	var pos: Array = opts["positionals"]
+	if pos.size() < 2:
+		return ResultScript.fail("ERR_INVALID_ARGS", 2, "Usage: add <pkg>[@range] [--dev] [--local <path>]")
+	var spec_raw := str(pos[1])
+	var pkg_id := spec_raw
+	var ver_range := "^1.0.0"
+	var at_pos := spec_raw.find("@")
+	if at_pos != -1:
+		pkg_id = spec_raw.substr(0, at_pos)
+		ver_range = spec_raw.substr(at_pos + 1)
+	if not ManifestScript.is_valid_pkg_id(pkg_id):
+		return ResultScript.fail("ERR_INVALID_ARGS", 2, "Invalid package id: " + pkg_id)
+	var project_root: String = opts["project_root"]
+	var mpath := project_root.path_join("godot.json")
+	var mres := ManifestScript.load_from_file(mpath)
+	if not mres.ok:
+		return mres
+	var target_field := "dev_dependencies" if opts["is_dev"] else "dependencies"
+	var local_path: String = opts["local_path"]
+	if opts["dry_run"]:
+		return ResultScript.success({
+			"dry_run": true,
+			"action": "add",
+			"package": pkg_id,
+			"version_range": ver_range,
+			"target_field": target_field,
+			"source": "registry" if local_path.is_empty() else "local",
+		})
+	var old_raw := FileAccess.get_file_as_string(mpath)
+	var manifest: Dictionary = mres.value
+	if not manifest.has(target_field) or typeof(manifest[target_field]) != TYPE_DICTIONARY:
+		manifest[target_field] = {}
+	if not local_path.is_empty():
+		manifest[target_field][pkg_id] = {"source": "local", "path": local_path, "link": opts["use_link"], "auto_enable": false}
+	else:
+		manifest[target_field][pkg_id] = {"source": "registry", "version": ver_range, "auto_enable": false}
+	var wres := _write_json_atomic(mpath, manifest)
+	if not wres.ok:
+		return wres
+	var ires := _cmd_install(project_root, opts["store_override"], false, opts["offline"], false, opts["production"])
+	if not ires.ok:
+		var rb := FileAccess.open(mpath, FileAccess.WRITE)
+		if rb != null:
+			rb.store_string(old_raw)
+			rb.close()
+	return ires
+
+func _cmd_override(opts: Dictionary) -> RefCounted:
+	var pos: Array = opts["positionals"]
+	var remove_flag: bool = opts["remove_flag"]
+	if pos.size() < 2 or (not remove_flag and pos.size() < 3):
+		return ResultScript.fail("ERR_INVALID_ARGS", 2, "Usage: override <pkg> <version> [--remove]")
+	var ov_pkg := str(pos[1])
+	var ov_ver := str(pos[2]) if pos.size() >= 3 else ""
+	var mpath := str(opts["project_root"]).path_join("godot.json")
+	var mres := ManifestScript.load_from_file(mpath)
+	if not mres.ok:
+		return mres
+	if not ManifestScript.is_valid_pkg_id(ov_pkg):
+		return ResultScript.fail("ERR_INVALID_ARGS", 2, "Invalid package id: " + ov_pkg)
+	var manifest: Dictionary = mres.value
+	if not manifest.has("overrides") or typeof(manifest["overrides"]) != TYPE_DICTIONARY:
+		manifest["overrides"] = {}
+	if remove_flag:
+		manifest["overrides"].erase(ov_pkg)
+	else:
+		manifest["overrides"][ov_pkg] = ov_ver
+	var wres := _write_json_atomic(mpath, manifest)
+	if not wres.ok:
+		return wres
+	var out_ov: Dictionary = {"package": ov_pkg, "removed": remove_flag}
+	if not remove_flag:
+		out_ov["version"] = ov_ver
+	return ResultScript.success(out_ov)
+
+func _cmd_eject(opts: Dictionary) -> RefCounted:
+	var pos: Array = opts["positionals"]
+	if pos.size() < 2:
+		return ResultScript.fail("ERR_INVALID_ARGS", 2, "Usage: eject <pkg>")
+	var ej_pkg := str(pos[1])
+	if not ManifestScript.is_valid_pkg_id(ej_pkg):
+		return ResultScript.fail("ERR_INVALID_ARGS", 2, "Invalid package id: " + ej_pkg)
+	var project_root: String = opts["project_root"]
+	var mres := ManifestScript.load_from_file(project_root.path_join("godot.json"))
+	var manifest: Dictionary = mres.value if mres.ok else {}
+	var install_root := _resolve_install_root(project_root, manifest)
+	var pkg_dir := install_root.path_join(ej_pkg)
+	if not DirAccess.dir_exists_absolute(pkg_dir) and not LinkerScript.is_link_path(pkg_dir):
+		return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Package not installed: " + ej_pkg)
+	if opts["dry_run"]:
+		return ResultScript.success({"dry_run": true, "action": "eject", "package": ej_pkg, "path": pkg_dir})
+	var staging := project_root.path_join(".godot_pm/staging").path_join("%s_eject_%d_%d" % [ej_pkg, OS.get_process_id(), Time.get_ticks_usec()])
+	LinkerScript.safe_remove_path(staging)
+	var cp_res := _copy_dir_recursive(pkg_dir, staging)
+	if not cp_res.ok:
+		LinkerScript.safe_remove_path(staging)
+		return cp_res
+	var swap_res := InstallerScript.atomic_swap_package(project_root, install_root, ej_pkg, staging)
+	if not swap_res.ok:
+		return swap_res
+	CasStoreScript.ensure_gdignore(project_root.path_join(".godot_pm"))
+	var ej_file := project_root.path_join(".godot_pm/ejected.json")
+	var ej_doc := _load_ejected_set(project_root)
+	ej_doc[ej_pkg] = Time.get_datetime_string_from_system(true) + "Z"
+	var wres := _write_json_atomic(ej_file, ej_doc)
+	if not wres.ok:
+		return wres
+	return ResultScript.success({"ejected": ej_pkg, "path": pkg_dir})
+
+func _cmd_search(opts: Dictionary) -> RefCounted:
+	var pos: Array = opts["positionals"]
+	var query := (str(pos[1]) if pos.size() > 1 else "").to_lower()
+	var mres := ManifestScript.load_from_file(str(opts["project_root"]).path_join("godot.json"))
+	if not mres.ok:
+		return mres
+	var reg_url := str(mres.value.get("registries", {}).get("default", ""))
+	if not reg_url.begins_with("file://"):
+		return ResultScript.fail("ERR_UNSUPPORTED_OPERATION", 4, "Fallback search only handles file:// registries")
+	var idx_path := reg_url.substr(7)
+	if not FileAccess.file_exists(idx_path):
+		return ResultScript.fail("ERR_REGISTRY_NOT_FOUND", 4, "Registry index not found")
+	var idx_doc = JSON.parse_string(FileAccess.get_file_as_string(idx_path))
+	var pkgs_idx: Dictionary = idx_doc.get("packages", {}) if typeof(idx_doc) == TYPE_DICTIONARY else {}
+	var matches: Array = []
+	var sorted_names := pkgs_idx.keys()
+	sorted_names.sort()
+	for pname in sorted_names:
+		var pinfo: Dictionary = pkgs_idx[pname]
+		var hay := (str(pname) + " " + str(pinfo.get("description", ""))).to_lower()
+		if query.is_empty() or hay.find(query) != -1:
+			matches.append({"name": str(pname), "latest": str(pinfo.get("latest", "")), "description": str(pinfo.get("description", ""))})
+	var total := matches.size()
+	var start_idx := mini(maxi(0, opts["cursor"]), total)
+	var end_idx := mini(start_idx + maxi(0, opts["limit"]), total)
+	var slice: Array = []
+	for i in range(start_idx, end_idx):
+		slice.append(matches[i])
+	var truncated: bool = end_idx < total
+	return ResultScript.success({
+		"query": query,
+		"results": slice,
+		"total_count": int(total),
+		"truncated": truncated,
+		"next_cursor": int(end_idx) if truncated else null,
+	})
+
+func _cmd_pack(opts: Dictionary) -> RefCounted:
+	var project_root: String = opts["project_root"]
+	var mres := ManifestScript.load_from_file(project_root.path_join("godot.json"))
+	if not mres.ok:
+		return mres
+	var manifest: Dictionary = mres.value
+	var pkg_name := str(manifest.get("name", "pkg"))
+	var pkg_ver := str(manifest.get("version", "0.1.0"))
+	var out_dir: String = opts["out_dir"]
+	var dest_dir := out_dir if not out_dir.is_empty() else project_root.path_join("dist")
+	var dest_norm := CasStoreScript.normalize_path_key(dest_dir)
+	var all_files: Array[String] = []
+	_collect_files_recursive(project_root, all_files)
+	var warns: Array[String] = []
+	var files_meta: Dictionary = {}
+	var entries_to_pack: Array = []
+	for fp in all_files:
+		var rel := fp.substr(project_root.length()).trim_prefix("/")
+		var base_name := rel.get_file()
+		if rel.begins_with(".git/") or rel.begins_with(".godot/") or rel.begins_with(".godot_pm/") or rel.begins_with("dist/"):
+			continue
+		if base_name == ".gdpmrc" or base_name == ".env" or base_name.begins_with(".env."):
+			continue
+		if CasStoreScript.normalize_path_key(fp).begins_with(dest_norm + "/"):
+			continue
+		if rel.ends_with(".gd") and not FileAccess.file_exists(fp + ".uid"):
+			warns.append("Missing .uid companion for " + rel)
+			if opts["strict"]:
+				return ResultScript.fail("ERR_MANIFEST_INVALID", 2, "Strict pack failed: missing .uid for " + rel)
+		var raw_bytes := FileAccess.get_file_as_bytes(fp)
+		files_meta[rel] = {
+			"sha256": CasStoreScript.sha256_bytes(raw_bytes),
+			"size": int(raw_bytes.size()),
+			"executable": false,
+		}
+		entries_to_pack.append({"arc": "%s-%s/%s" % [pkg_name, pkg_ver, rel], "bytes": raw_bytes})
+	var zip_out := dest_dir.path_join("%s-%s.zip" % [pkg_name, pkg_ver])
+	var arch_sha := ""
+	if not opts["dry_run"]:
+		DirAccess.make_dir_recursive_absolute(dest_dir)
+		var packer := ZIPPacker.new()
+		if packer.open(zip_out) != OK:
+			return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Failed creating ZIP archive: " + zip_out)
+		for entry in entries_to_pack:
+			packer.start_file(entry["arc"])
+			packer.write_file(entry["bytes"])
+			packer.close_file()
+		packer.close()
+		arch_sha = CasStoreScript.sha256_bytes(FileAccess.get_file_as_bytes(zip_out))
+	var pack_data: Dictionary = {
+		"archive": zip_out,
+		"archive_sha256": arch_sha,
+		"file_count": int(entries_to_pack.size()),
+		"files": files_meta,
+	}
+	if opts["dry_run"]:
+		pack_data["dry_run"] = true
+	return ResultScript.success(pack_data, warns)
+
+func _cmd_export_prepare(opts: Dictionary) -> RefCounted:
+	var project_root: String = opts["project_root"]
+	var mres := ManifestScript.load_from_file(project_root.path_join("godot.json"))
+	var install_root := _resolve_install_root(project_root, mres.value if mres.ok else {})
+	var symlinks: Array[String] = []
+	var case_conflicts: Array[String] = []
+	var seen_lower: Dictionary = {}
+	var parent := DirAccess.open(install_root)
+	if parent != null:
+		parent.list_dir_begin()
+		var entry_name := parent.get_next()
+		while not entry_name.is_empty():
+			if entry_name != "." and entry_name != "..":
+				var low := entry_name.to_lower()
+				if seen_lower.has(low):
+					case_conflicts.append(entry_name)
+				seen_lower[low] = true
+				if parent.is_link(entry_name):
+					symlinks.append(install_root.path_join(entry_name))
+			entry_name = parent.get_next()
+		parent.list_dir_end()
+	return ResultScript.success({
+		"symlinks": symlinks,
+		"case_conflicts": case_conflicts,
+		"missing_gdextension_libs": [],
+		"dereferenced": false,
+	})
+
+func _cmd_remove(opts: Dictionary) -> RefCounted:
+	var pos: Array = opts["positionals"]
+	if pos.size() < 2:
+		return ResultScript.fail("ERR_INVALID_ARGS", 2, "Usage: remove <pkg>")
+	var pkg_id := str(pos[1])
+	if not ManifestScript.is_valid_pkg_id(pkg_id):
+		return ResultScript.fail("ERR_INVALID_ARGS", 2, "Invalid package id: " + pkg_id)
+	if pkg_id == "gdpm" and EditorBridgeScript.is_editor_runtime():
+		return ResultScript.fail("ERR_SELF_UPDATE_IN_EDITOR", 6, "Cannot remove gdpm inside Godot Editor")
+	var project_root: String = opts["project_root"]
+	var mres := ManifestScript.load_from_file(project_root.path_join("godot.json"))
+	if not mres.ok:
+		return mres
+	var manifest: Dictionary = mres.value
+	if manifest.has("dependencies") and typeof(manifest["dependencies"]) == TYPE_DICTIONARY:
+		manifest["dependencies"].erase(pkg_id)
+	if manifest.has("dev_dependencies") and typeof(manifest["dev_dependencies"]) == TYPE_DICTIONARY:
+		manifest["dev_dependencies"].erase(pkg_id)
+	var target_dir := _resolve_install_root(project_root, manifest).path_join(pkg_id)
+	if opts["dry_run"]:
+		return ResultScript.success({"dry_run": true, "action": "remove", "package": pkg_id, "installed": DirAccess.dir_exists_absolute(target_dir) or LinkerScript.is_link_path(target_dir)})
+	var rm_res := LinkerScript.safe_remove_path(target_dir)
+	if not rm_res.ok:
+		return rm_res
+	var wres := _write_json_atomic(project_root.path_join("godot.json"), manifest)
+	if not wres.ok:
+		return wres
+	var lock_path := project_root.path_join("godot-lock.json")
+	var lock_res := LockfileScript.load_from_file(lock_path)
+	if lock_res.ok:
+		var lock_doc: Dictionary = lock_res.value
+		lock_doc["manifest_hash"] = ManifestScript.compute_manifest_hash(manifest)
+		if lock_doc.has("root_dependencies") and typeof(lock_doc["root_dependencies"]) == TYPE_DICTIONARY:
+			lock_doc["root_dependencies"].erase(pkg_id)
+		if lock_doc.has("packages") and typeof(lock_doc["packages"]) == TYPE_DICTIONARY:
+			lock_doc["packages"].erase(pkg_id)
+		LockfileScript.save_to_file(lock_path, lock_doc)
+	return ResultScript.success({"removed": pkg_id})
+
+func _cmd_exec(cmd: String, opts: Dictionary) -> RefCounted:
+	var pos: Array = opts["positionals"]
+	if pos.size() < 2:
+		return ResultScript.fail("ERR_INVALID_ARGS", 2, "Usage: exec <tool>")
+	var tool_name := str(pos[1])
+	var local_bin := GdxRunnerScript.find_tier1_local_bin(opts["project_root"], tool_name)
+	if not local_bin.is_empty():
+		return ResultScript.success({
+			"tool": tool_name,
+			"mode": cmd,
+			"tier": "tier1_local",
+			"entry_script": local_bin,
+			"approved": true,
+		})
+	return ResultScript.fail("ERR_USER_REJECTED", 5, "Remote gdx execution requires native CLI or interactive confirmation")
+
+func _cmd_store(opts: Dictionary) -> RefCounted:
+	var pos: Array = opts["positionals"]
+	var sub := str(pos[1]) if pos.size() > 1 else ""
+	var project_root: String = opts["project_root"]
+	var m_opt := ManifestScript.load_from_file(project_root.path_join("godot.json"))
+	var store_root := _resolve_store_dir(m_opt.value if m_opt.ok else {}, opts["store_override"])
+	if sub == "status":
+		var files: Array[String] = []
+		_collect_files_recursive(store_root.path_join("files"), files)
+		var total_bytes: int = 0
+		for fp in files:
+			total_bytes += FileAccess.get_size(fp)
+		return ResultScript.success({
+			"store_root": store_root,
+			"objects": int(files.size()),
+			"total_bytes": int(total_bytes),
+		})
+	if sub == "verify":
+		var files: Array[String] = []
+		_collect_files_recursive(store_root.path_join("files"), files)
+		var bad: Array[String] = []
+		for fp in files:
+			var expected := fp.get_base_dir().get_file() + fp.get_file()
+			var actual := CasStoreScript.sha256_bytes(FileAccess.get_file_as_bytes(fp))
+			if actual != expected:
+				bad.append(expected)
+		if bad.is_empty():
+			return ResultScript.success({
+				"store_root": store_root,
+				"checked": int(files.size()),
+				"corrupted": int(0),
+			})
+		return ResultScript.fail("ERR_HASH_MISMATCH", 5, "Corrupted CAS blobs detected", {"corrupted": bad})
+	if sub == "prune":
+		var live_hashes: Dictionary = {}
+		var proj_dir := store_root.path_join("projects")
+		var pdir := DirAccess.open(proj_dir)
+		if pdir != null:
+			pdir.list_dir_begin()
+			var pfile := pdir.get_next()
+			while not pfile.is_empty():
+				if pfile.ends_with(".json"):
+					var pdoc = JSON.parse_string(FileAccess.get_file_as_string(proj_dir.path_join(pfile)))
+					if typeof(pdoc) == TYPE_DICTIONARY and FileAccess.file_exists(str(pdoc.get("lockfile", ""))):
+						for h in pdoc.get("referenced_hashes", []):
+							live_hashes[str(h)] = true
+				pfile = pdir.get_next()
+			pdir.list_dir_end()
+		var files: Array[String] = []
+		_collect_files_recursive(store_root.path_join("files"), files)
+		var now_unix := int(Time.get_unix_time_from_system())
+		var max_age_days: int = opts["max_age_days"]
+		var min_age := 600 if opts["force"] else maxi(600, max_age_days * 86400)
+		var pruned: int = 0
+		var retained: int = 0
+		var errors: int = 0
+		for fp in files:
+			var sha := fp.get_base_dir().get_file() + fp.get_file()
+			if live_hashes.has(sha):
+				continue
+			var mtime := int(FileAccess.get_modified_time(fp))
+			if mtime <= 0:
+				retained += 1
+				continue
+			var age := now_unix - mtime
+			if age < min_age:
+				retained += 1
+				continue
+			if not opts["dry_run"]:
+				if DirAccess.remove_absolute(fp) != OK:
+					errors += 1
+					continue
+			pruned += 1
+		var out_prune: Dictionary = {
+			"pruned": int(pruned),
+			"retained_active_window": int(retained),
+			"errors": int(errors),
+			"dry_run": opts["dry_run"],
+		}
+		if errors > 0:
+			return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Failed removing one or more CAS blobs", out_prune)
+		return ResultScript.success(out_prune)
+	return ResultScript.fail("ERR_INVALID_ARGS", 2, "Usage: gdpm store <status|verify|prune>")
+
+func _cmd_semver_check(opts: Dictionary) -> RefCounted:
+	var pos: Array = opts["positionals"]
+	if pos.size() < 3:
+		return ResultScript.fail("ERR_INVALID_ARGS", 2, "Usage: semver_check <left> <right>")
+	var left_sv := SemVerScript.parse(str(pos[1]))
+	var right_sv := SemVerScript.parse(str(pos[2]))
+	if left_sv == null or right_sv == null:
+		return ResultScript.fail("ERR_INVALID_ARGS", 2, "Invalid SemVer literal")
+	return ResultScript.success({"compare": int(left_sv.compare(right_sv))})
+
+func _parse_args(args: PackedStringArray) -> Dictionary:
+	var opts := {
+		"json_mode": false,
+		"offline": false,
+		"dry_run": false,
+		"force": false,
+		"production": false,
+		"is_dev": false,
+		"use_link": false,
+		"remove_flag": false,
+		"strict": false,
+		"has_pagination": false,
+		"limit": 50,
+		"cursor": 0,
+		"max_age_days": 14,
+		"project_root": ProjectSettings.globalize_path("res://"),
+		"store_override": "",
+		"fields_csv": "",
+		"local_path": "",
+		"out_dir": "",
+		"positionals": [],
+		"error": "",
+	}
 	var idx := 0
 	while idx < args.size():
 		var arg: String = args[idx]
 		if arg == "--json":
-			json_mode = true
+			opts["json_mode"] = true
 		elif arg == "--offline":
-			offline = true
+			opts["offline"] = true
 		elif arg == "--dry-run":
-			dry_run = true
+			opts["dry_run"] = true
 		elif arg == "--force":
-			force = true
+			opts["force"] = true
 		elif arg == "--production":
-			production = true
+			opts["production"] = true
 		elif arg == "--dev":
-			is_dev = true
+			opts["is_dev"] = true
 		elif arg == "--link":
-			use_link = true
+			opts["use_link"] = true
 		elif arg == "--remove":
-			remove_flag = true
+			opts["remove_flag"] = true
 		elif arg == "--strict":
-			strict = true
-		elif arg == "--project" and idx + 1 < args.size():
+			opts["strict"] = true
+		elif arg in ["--project", "--store-dir", "--fields", "--local", "--out", "--limit", "--cursor", "--max-age"]:
+			if idx + 1 >= args.size():
+				opts["error"] = "Missing value for flag: " + arg
+				return opts
 			idx += 1
-			project_root = args[idx]
-		elif arg == "--store-dir" and idx + 1 < args.size():
-			idx += 1
-			store_override = args[idx]
-		elif arg == "--fields" and idx + 1 < args.size():
-			idx += 1
-			fields_csv = args[idx]
-		elif arg == "--local" and idx + 1 < args.size():
-			idx += 1
-			local_path = args[idx]
-		elif arg == "--out" and idx + 1 < args.size():
-			idx += 1
-			out_dir = args[idx]
-		elif arg == "--limit" and idx + 1 < args.size():
-			idx += 1
-			limit_val = int(args[idx])
-			has_pagination = true
-		elif arg == "--cursor" and idx + 1 < args.size():
-			idx += 1
-			cursor_val = int(args[idx])
-			has_pagination = true
-		elif arg == "--max-age" and idx + 1 < args.size():
-			idx += 1
-			max_age_days = int(args[idx])
+			var val: String = args[idx]
+			if arg == "--project":
+				opts["project_root"] = val
+			elif arg == "--store-dir":
+				opts["store_override"] = val
+			elif arg == "--fields":
+				opts["fields_csv"] = val
+			elif arg == "--local":
+				opts["local_path"] = val
+			elif arg == "--out":
+				opts["out_dir"] = val
+			else:
+				var parsed_int := _parse_nonneg_int(val)
+				if parsed_int < 0:
+					opts["error"] = "Expected non-negative integer for %s: %s" % [arg, val]
+					return opts
+				if arg == "--limit":
+					opts["limit"] = parsed_int
+					opts["has_pagination"] = true
+				elif arg == "--cursor":
+					opts["cursor"] = parsed_int
+					opts["has_pagination"] = true
+				elif arg == "--max-age":
+					opts["max_age_days"] = parsed_int
 		else:
-			positionals.append(arg)
+			opts["positionals"].append(arg)
 		idx += 1
+	return opts
 
-	var cmd := positionals[0] if positionals.size() > 0 else "help"
+func _run_async() -> void:
+	var t0 := Time.get_ticks_msec()
+	var opts := _parse_args(OS.get_cmdline_user_args())
+	var pos: Array = opts["positionals"]
+	var cmd := str(pos[0]) if not pos.is_empty() else "help"
 	var res: RefCounted
-	match cmd:
-		"help", "--help", "-h":
-			print("gdpm 0.1.0 (Pure GDScript Fallback CLI)")
-			quit(0)
-			return
-		"init":
-			var manifest_path := project_root.path_join("godot.json")
-			if not force and FileAccess.file_exists(manifest_path):
-				res = ResultScript.fail("ERR_USER_REJECTED", 5, "godot.json already exists; pass --force to overwrite")
-			else:
-				CasStoreScript.ensure_gdignore(project_root.path_join(".godot_pm"))
-				var init_doc := {
-					"$schema": "./.godot_pm/schemas/godot.schema.json",
-					"name": "my-godot-game",
-					"version": "0.1.0",
-					"godot_version": ">=4.7.0 <5.0.0",
-					"engine_flavor": "any",
-					"runtime": "gdscript",
-					"install_root": "res://addons",
-					"cache_dir": ".godot_pm/cache",
-					"store_dir": "",
-					"import_method": "auto",
-					"registries": {},
-					"dependencies": {},
-					"dev_dependencies": {},
-					"overrides": {},
-				}
-				var out_f := FileAccess.open(manifest_path, FileAccess.WRITE)
-				if out_f == null:
-					res = ResultScript.fail("ERR_FS_IO_FAILED", 6, "Cannot write godot.json")
-				else:
-					out_f.store_string(JSON.stringify(init_doc, "  ", true) + "\n")
-					out_f.close()
-					res = ResultScript.success({"manifest": manifest_path})
-		"validate":
-			var target := positionals[1] if positionals.size() > 1 else project_root.path_join("godot.json")
-			if target.get_file() == "godot-lock.json":
-				if not FileAccess.file_exists(target):
-					res = ResultScript.fail("ERR_MANIFEST_INVALID", 2, "Cannot read file: " + target)
-				else:
-					var parsed = JSON.parse_string(FileAccess.get_file_as_string(target))
-					if typeof(parsed) != TYPE_DICTIONARY:
-						res = ResultScript.fail("ERR_MANIFEST_INVALID", 2, "Invalid lockfile JSON")
-					else:
-						var lval := ManifestScript.validate_lockfile(parsed)
-						res = ResultScript.success({"file": target, "schema": "lock", "valid": true}) if lval.ok else lval
-			else:
-				var vres := ManifestScript.load_from_file(target)
-				res = ResultScript.success({"file": target, "schema": "godot", "valid": true}) if vres.ok else vres
-		"list", "inspect":
-			var mres := ManifestScript.load_from_file(project_root.path_join("godot.json"))
-			if not mres.ok:
-				res = mres
-			else:
-				var mhash := ManifestScript.compute_manifest_hash(mres.value)
-				var lock_res := LockfileScript.load_from_file(project_root.path_join("godot-lock.json"))
-				var synced: bool = bool(lock_res.ok) and str(lock_res.value.get("manifest_hash", "")) == mhash
-				var pkgs: Dictionary = lock_res.value.get("packages", {}) if lock_res.ok else {}
-				var payload: Dictionary = {
-					"name": mres.value.get("name"),
-					"version": mres.value.get("version"),
-					"manifest_hash": mhash,
-					"lockfile_synced": synced,
-				}
-				if has_pagination:
-					var page := _paginate_dict(pkgs, limit_val, cursor_val)
-					payload["packages"] = page["items"]
-					payload["total_count"] = page["total_count"]
-					payload["truncated"] = page["truncated"]
-					payload["next_cursor"] = page["next_cursor"]
-				else:
-					payload["packages"] = pkgs
-				res = ResultScript.success(payload)
-		"plan":
-			res = _cmd_install(project_root, store_override, false, offline, true, production)
-		"install", "i":
-			res = _cmd_install(project_root, store_override, false, offline, dry_run, production)
-		"ci-install", "ci":
-			res = _cmd_install(project_root, store_override, true, offline, dry_run, production)
-		"add":
-			if positionals.size() < 2:
-				res = ResultScript.fail("ERR_INVALID_ARGS", 2, "Usage: add <pkg>[@range] [--dev] [--local <path>]")
-			else:
-				var spec_raw: String = positionals[1]
-				var pkg_id := spec_raw
-				var ver_range := "^1.0.0"
-				var at_pos := spec_raw.find("@")
-				if at_pos != -1:
-					pkg_id = spec_raw.substr(0, at_pos)
-					ver_range = spec_raw.substr(at_pos + 1)
-				if not ManifestScript.is_valid_pkg_id(pkg_id):
-					res = ResultScript.fail("ERR_INVALID_ARGS", 2, "Invalid package id: " + pkg_id)
-				else:
-					var mpath := project_root.path_join("godot.json")
-					var mres := ManifestScript.load_from_file(mpath)
-					if not mres.ok:
-						res = mres
-					else:
-						var target_field := "dev_dependencies" if is_dev else "dependencies"
-						if dry_run:
-							res = ResultScript.success({
-								"dry_run": true,
-								"action": "add",
-								"package": pkg_id,
-								"version_range": ver_range,
-								"target_field": target_field,
-								"source": "registry" if local_path.is_empty() else "local",
-							})
-						else:
-							var old_raw := FileAccess.get_file_as_string(mpath)
-							var manifest: Dictionary = mres.value
-							if not manifest.has(target_field) or typeof(manifest[target_field]) != TYPE_DICTIONARY:
-								manifest[target_field] = {}
-							if not local_path.is_empty():
-								manifest[target_field][pkg_id] = {"source": "local", "path": local_path, "link": use_link, "auto_enable": false}
-							else:
-								manifest[target_field][pkg_id] = {"source": "registry", "version": ver_range, "auto_enable": false}
-							var wf := FileAccess.open(mpath, FileAccess.WRITE)
-							if wf == null:
-								res = ResultScript.fail("ERR_FS_IO_FAILED", 6, "Cannot write godot.json")
-							else:
-								wf.store_string(JSON.stringify(manifest, "  ", true) + "\n")
-								wf.close()
-								res = _cmd_install(project_root, store_override, false, offline, false, production)
-								if not res.ok:
-									var rb := FileAccess.open(mpath, FileAccess.WRITE)
-									if rb != null:
-										rb.store_string(old_raw)
-										rb.close()
-		"override":
-			if positionals.size() < 2 or (not remove_flag and positionals.size() < 3):
-				res = ResultScript.fail("ERR_INVALID_ARGS", 2, "Usage: override <pkg> <version> [--remove]")
-			else:
-				var ov_pkg: String = positionals[1]
-				var ov_ver: String = positionals[2] if positionals.size() >= 3 else ""
-				var mpath := project_root.path_join("godot.json")
-				var mres := ManifestScript.load_from_file(mpath)
-				if not mres.ok:
-					res = mres
-				elif not ManifestScript.is_valid_pkg_id(ov_pkg):
-					res = ResultScript.fail("ERR_INVALID_ARGS", 2, "Invalid package id: " + ov_pkg)
-				else:
-					var manifest: Dictionary = mres.value
-					if not manifest.has("overrides") or typeof(manifest["overrides"]) != TYPE_DICTIONARY:
-						manifest["overrides"] = {}
-					if remove_flag:
-						manifest["overrides"].erase(ov_pkg)
-					else:
-						manifest["overrides"][ov_pkg] = ov_ver
-					var wf := FileAccess.open(mpath, FileAccess.WRITE)
-					if wf == null:
-						res = ResultScript.fail("ERR_FS_IO_FAILED", 6, "Cannot write godot.json")
-					else:
-						wf.store_string(JSON.stringify(manifest, "  ", true) + "\n")
-						wf.close()
-						var out_ov: Dictionary = {"package": ov_pkg, "removed": remove_flag}
-						if not remove_flag:
-							out_ov["version"] = ov_ver
-						res = ResultScript.success(out_ov)
-		"eject":
-			if positionals.size() < 2:
-				res = ResultScript.fail("ERR_INVALID_ARGS", 2, "Usage: eject <pkg>")
-			else:
-				var ej_pkg: String = positionals[1]
-				var mres := ManifestScript.load_from_file(project_root.path_join("godot.json"))
-				var manifest: Dictionary = mres.value if mres.ok else {}
-				var pkg_dir := _resolve_install_root(project_root, manifest).path_join(ej_pkg)
-				if not DirAccess.dir_exists_absolute(pkg_dir):
-					res = ResultScript.fail("ERR_FS_IO_FAILED", 6, "Package not installed: " + ej_pkg)
-				elif dry_run:
-					res = ResultScript.success({"dry_run": true, "action": "eject", "package": ej_pkg, "path": pkg_dir})
-				else:
-					var ej_file := project_root.path_join(".godot_pm/ejected.json")
-					CasStoreScript.ensure_gdignore(project_root.path_join(".godot_pm"))
-					var ej_doc: Dictionary = {}
-					if FileAccess.file_exists(ej_file):
-						var parsed_ej = JSON.parse_string(FileAccess.get_file_as_string(ej_file))
-						if typeof(parsed_ej) == TYPE_DICTIONARY:
-							ej_doc = parsed_ej
-					ej_doc[ej_pkg] = Time.get_datetime_string_from_system(true) + "Z"
-					var ef := FileAccess.open(ej_file, FileAccess.WRITE)
-					if ef == null:
-						res = ResultScript.fail("ERR_FS_IO_FAILED", 6, "Cannot write ejected.json")
-					else:
-						ef.store_string(JSON.stringify(ej_doc, "  ", true) + "\n")
-						ef.close()
-						res = ResultScript.success({"ejected": ej_pkg, "path": pkg_dir})
-		"search":
-			var query := (positionals[1] if positionals.size() > 1 else "").to_lower()
-			var mres := ManifestScript.load_from_file(project_root.path_join("godot.json"))
-			if not mres.ok:
-				res = mres
-			else:
-				var reg_url := str(mres.value.get("registries", {}).get("default", ""))
-				if not reg_url.begins_with("file://"):
-					res = ResultScript.fail("ERR_UNSUPPORTED_OPERATION", 4, "Fallback search only handles file:// registries")
-				else:
-					var idx_path := reg_url.substr(7)
-					if not FileAccess.file_exists(idx_path):
-						res = ResultScript.fail("ERR_REGISTRY_NOT_FOUND", 4, "Registry index not found")
-					else:
-						var idx_doc = JSON.parse_string(FileAccess.get_file_as_string(idx_path))
-						var pkgs_idx: Dictionary = idx_doc.get("packages", {}) if typeof(idx_doc) == TYPE_DICTIONARY else {}
-						var matches: Array = []
-						var sorted_names := pkgs_idx.keys()
-						sorted_names.sort()
-						for pname in sorted_names:
-							var pinfo: Dictionary = pkgs_idx[pname]
-							var hay := (str(pname) + " " + str(pinfo.get("description", ""))).to_lower()
-							if query.is_empty() or hay.find(query) != -1:
-								matches.append({"name": str(pname), "latest": str(pinfo.get("latest", "")), "description": str(pinfo.get("description", ""))})
-						var total := matches.size()
-						var start_idx := mini(maxi(0, cursor_val), total)
-						var end_idx := mini(start_idx + maxi(0, limit_val), total)
-						var slice: Array = []
-						for i in range(start_idx, end_idx):
-							slice.append(matches[i])
-						var truncated: bool = end_idx < total
-						res = ResultScript.success({
-							"query": query,
-							"results": slice,
-							"total_count": int(total),
-							"truncated": truncated,
-							"next_cursor": int(end_idx) if truncated else null,
-						})
-		"pack":
-			var mres := ManifestScript.load_from_file(project_root.path_join("godot.json"))
-			if not mres.ok:
-				res = mres
-			else:
-				var manifest: Dictionary = mres.value
-				var pkg_name := str(manifest.get("name", "pkg"))
-				var pkg_ver := str(manifest.get("version", "0.1.0"))
-				var dest_dir := out_dir if not out_dir.is_empty() else project_root.path_join("dist")
-				var all_files: Array[String] = []
-				_collect_files_recursive(project_root, all_files)
-				var warns: Array[String] = []
-				var files_meta: Dictionary = {}
-				var entries_to_pack: Array = []
-				var strict_failed := false
-				for fp in all_files:
-					var rel := fp.substr(project_root.length()).trim_prefix("/")
-					if rel.begins_with(".git/") or rel.begins_with(".godot/") or rel.begins_with(".godot_pm/") or rel.begins_with("dist/"):
-						continue
-					if rel.ends_with(".gd") and not FileAccess.file_exists(fp + ".uid"):
-						warns.append("Missing .uid companion for " + rel)
-						if strict:
-							res = ResultScript.fail("ERR_MANIFEST_INVALID", 2, "Strict pack failed: missing .uid for " + rel)
-							strict_failed = true
-							break
-					var raw_bytes := FileAccess.get_file_as_bytes(fp)
-					files_meta[rel] = {
-						"sha256": CasStoreScript.sha256_bytes(raw_bytes),
-						"size": int(raw_bytes.size()),
-						"executable": false,
-					}
-					entries_to_pack.append({"arc": "%s-%s/%s" % [pkg_name, pkg_ver, rel], "bytes": raw_bytes})
-				if not strict_failed:
-					var zip_out := dest_dir.path_join("%s-%s.zip" % [pkg_name, pkg_ver])
-					var arch_sha := ""
-					if not dry_run:
-						DirAccess.make_dir_recursive_absolute(dest_dir)
-						var packer := ZIPPacker.new()
-						if packer.open(zip_out) != OK:
-							res = ResultScript.fail("ERR_FS_IO_FAILED", 6, "Failed creating ZIP archive: " + zip_out)
-							strict_failed = true
-						else:
-							for entry in entries_to_pack:
-								packer.start_file(entry["arc"])
-								packer.write_file(entry["bytes"])
-								packer.close_file()
-							packer.close()
-							arch_sha = CasStoreScript.sha256_bytes(FileAccess.get_file_as_bytes(zip_out))
-					if not strict_failed:
-						var pack_data: Dictionary = {
-							"archive": zip_out,
-							"archive_sha256": arch_sha,
-							"file_count": int(entries_to_pack.size()),
-							"files": files_meta,
-						}
-						if dry_run:
-							pack_data["dry_run"] = true
-						res = ResultScript.success(pack_data, warns)
-		"export-prepare":
-			var mres := ManifestScript.load_from_file(project_root.path_join("godot.json"))
-			var install_root := _resolve_install_root(project_root, mres.value if mres.ok else {})
-			var symlinks: Array[String] = []
-			var case_conflicts: Array[String] = []
-			var seen_lower: Dictionary = {}
-			var parent := DirAccess.open(install_root)
-			if parent != null:
-				parent.list_dir_begin()
-				var entry_name := parent.get_next()
-				while not entry_name.is_empty():
-					if entry_name != "." and entry_name != "..":
-						var low := entry_name.to_lower()
-						if seen_lower.has(low):
-							case_conflicts.append(entry_name)
-						seen_lower[low] = true
-						if parent.is_link(entry_name):
-							symlinks.append(install_root.path_join(entry_name))
-					entry_name = parent.get_next()
-				parent.list_dir_end()
-			res = ResultScript.success({
-				"symlinks": symlinks,
-				"case_conflicts": case_conflicts,
-				"missing_gdextension_libs": [],
-				"dereferenced": false,
-			})
-		"remove", "rm":
-			if positionals.size() < 2:
-				res = ResultScript.fail("ERR_INVALID_ARGS", 2, "Usage: remove <pkg>")
-			else:
-				var pkg_id: String = positionals[1]
-				var mres := ManifestScript.load_from_file(project_root.path_join("godot.json"))
-				if not mres.ok:
-					res = mres
-				else:
-					var manifest: Dictionary = mres.value
-					if manifest.has("dependencies") and typeof(manifest["dependencies"]) == TYPE_DICTIONARY:
-						manifest["dependencies"].erase(pkg_id)
-					if manifest.has("dev_dependencies") and typeof(manifest["dev_dependencies"]) == TYPE_DICTIONARY:
-						manifest["dev_dependencies"].erase(pkg_id)
-					var target_dir := _resolve_install_root(project_root, manifest).path_join(pkg_id)
-					if dry_run:
-						res = ResultScript.success({"dry_run": true, "action": "remove", "package": pkg_id, "installed": DirAccess.dir_exists_absolute(target_dir)})
-					else:
-						var rm_res := LinkerScript.safe_remove_path(target_dir)
-						if not rm_res.ok:
-							res = rm_res
-						else:
-							var f := FileAccess.open(project_root.path_join("godot.json"), FileAccess.WRITE)
-							if f != null:
-								f.store_string(JSON.stringify(manifest, "  ", true) + "\n")
-								f.close()
-							var lock_path := project_root.path_join("godot-lock.json")
-							var lock_res := LockfileScript.load_from_file(lock_path)
-							if lock_res.ok:
-								var lock_doc: Dictionary = lock_res.value
-								lock_doc["manifest_hash"] = ManifestScript.compute_manifest_hash(manifest)
-								if lock_doc.has("root_dependencies") and typeof(lock_doc["root_dependencies"]) == TYPE_DICTIONARY:
-									lock_doc["root_dependencies"].erase(pkg_id)
-								if lock_doc.has("packages") and typeof(lock_doc["packages"]) == TYPE_DICTIONARY:
-									lock_doc["packages"].erase(pkg_id)
-								LockfileScript.save_to_file(lock_path, lock_doc)
-							res = ResultScript.success({"removed": pkg_id})
-		"exec", "dlx":
-			if positionals.size() < 2:
-				res = ResultScript.fail("ERR_INVALID_ARGS", 2, "Usage: exec <tool>")
-			else:
-				var tool_name: String = positionals[1]
-				var local_bin := GdxRunnerScript.find_tier1_local_bin(project_root, tool_name)
-				if not local_bin.is_empty():
-					res = ResultScript.success({
-						"tool": tool_name,
-						"mode": cmd,
-						"tier": "tier1_local",
-						"entry_script": local_bin,
-						"approved": true,
-					})
-				else:
-					res = ResultScript.fail("ERR_USER_REJECTED", 5, "Remote gdx execution requires native CLI or interactive confirmation")
-		"store":
-			var sub := positionals[1] if positionals.size() > 1 else ""
-			var m_opt := ManifestScript.load_from_file(project_root.path_join("godot.json"))
-			var store_root := _resolve_store_dir(project_root, m_opt.value if m_opt.ok else {}, store_override)
-			if sub == "status":
-				var files: Array[String] = []
-				_collect_files_recursive(store_root.path_join("files"), files)
-				var total_bytes: int = 0
-				for fp in files:
-					total_bytes += FileAccess.get_size(fp)
-				res = ResultScript.success({
-					"store_root": store_root,
-					"objects": int(files.size()),
-					"total_bytes": int(total_bytes),
-				})
-			elif sub == "verify":
-				var files: Array[String] = []
-				_collect_files_recursive(store_root.path_join("files"), files)
-				var bad: Array[String] = []
-				for fp in files:
-					var expected := fp.get_base_dir().get_file() + fp.get_file()
-					var actual := CasStoreScript.sha256_bytes(FileAccess.get_file_as_bytes(fp))
-					if actual != expected:
-						bad.append(expected)
-				if bad.is_empty():
-					res = ResultScript.success({
-						"store_root": store_root,
-						"checked": int(files.size()),
-						"corrupted": int(0),
-					})
-				else:
-					res = ResultScript.fail("ERR_HASH_MISMATCH", 5, "Corrupted CAS blobs detected", {"corrupted": bad})
-			elif sub == "prune":
-				var live_hashes: Dictionary = {}
-				var proj_dir := store_root.path_join("projects")
-				var pdir := DirAccess.open(proj_dir)
-				if pdir != null:
-					pdir.list_dir_begin()
-					var pfile := pdir.get_next()
-					while not pfile.is_empty():
-						if pfile.ends_with(".json"):
-							var pdoc = JSON.parse_string(FileAccess.get_file_as_string(proj_dir.path_join(pfile)))
-							if typeof(pdoc) == TYPE_DICTIONARY and FileAccess.file_exists(str(pdoc.get("lockfile", ""))):
-								for h in pdoc.get("referenced_hashes", []):
-									live_hashes[str(h)] = true
-						pfile = pdir.get_next()
-					pdir.list_dir_end()
-				var files: Array[String] = []
-				_collect_files_recursive(store_root.path_join("files"), files)
-				var now_unix := int(Time.get_unix_time_from_system())
-				var min_age := 600 if force else maxi(600, max_age_days * 86400)
-				var pruned: int = 0
-				var retained: int = 0
-				for fp in files:
-					var sha := fp.get_base_dir().get_file() + fp.get_file()
-					if live_hashes.has(sha):
-						continue
-					var age := now_unix - int(FileAccess.get_modified_time(fp))
-					if age < min_age:
-						retained += 1
-						continue
-					if not dry_run:
-						DirAccess.remove_absolute(fp)
-					pruned += 1
-				res = ResultScript.success({
-					"pruned": int(pruned),
-					"retained_active_window": int(retained),
-					"dry_run": dry_run,
-				})
-			else:
-				res = ResultScript.fail("ERR_INVALID_ARGS", 2, "Usage: gdpm store <status|verify|prune>")
-		"semver_check":
-			if positionals.size() < 3:
-				res = ResultScript.fail("ERR_INVALID_ARGS", 2, "Usage: semver_check <left> <right>")
-			else:
-				var left_sv := SemVerScript.parse(positionals[1])
-				var right_sv := SemVerScript.parse(positionals[2])
-				if left_sv == null or right_sv == null:
-					res = ResultScript.fail("ERR_INVALID_ARGS", 2, "Invalid SemVer literal")
-				else:
-					res = ResultScript.success({"compare": int(left_sv.compare(right_sv))})
-		_:
-			res = ResultScript.fail("ERR_INVALID_ARGS", 2, "Unknown or unsupported fallback command: " + cmd)
+	if not str(opts["error"]).is_empty():
+		res = ResultScript.fail("ERR_INVALID_ARGS", 2, str(opts["error"]))
+	else:
+		match cmd:
+			"help", "--help", "-h":
+				print("gdpm 0.1.0 (Pure GDScript Fallback CLI)")
+				quit(0)
+				return
+			"init":
+				res = _cmd_init(opts)
+			"validate":
+				res = _cmd_validate(opts)
+			"list", "inspect":
+				res = _cmd_list(opts)
+			"plan":
+				res = _cmd_install(opts["project_root"], opts["store_override"], false, opts["offline"], true, opts["production"])
+			"install", "i":
+				res = _cmd_install(opts["project_root"], opts["store_override"], false, opts["offline"], opts["dry_run"], opts["production"])
+			"ci-install", "ci":
+				res = _cmd_install(opts["project_root"], opts["store_override"], true, opts["offline"], opts["dry_run"], opts["production"])
+			"add":
+				res = _cmd_add(opts)
+			"override":
+				res = _cmd_override(opts)
+			"eject":
+				res = _cmd_eject(opts)
+			"search":
+				res = _cmd_search(opts)
+			"pack":
+				res = _cmd_pack(opts)
+			"export-prepare":
+				res = _cmd_export_prepare(opts)
+			"remove", "rm":
+				res = _cmd_remove(opts)
+			"exec", "dlx":
+				res = _cmd_exec(cmd, opts)
+			"store":
+				res = _cmd_store(opts)
+			"semver_check":
+				res = _cmd_semver_check(opts)
+			_:
+				res = ResultScript.fail("ERR_INVALID_ARGS", 2, "Unknown or unsupported fallback command: " + cmd)
 
+	var fields_csv: String = opts["fields_csv"]
 	if res.ok and not fields_csv.is_empty() and typeof(res.value) == TYPE_DICTIONARY:
 		res.value = _project_fields(res.value, fields_csv)
 
 	var dt := Time.get_ticks_msec() - t0
-	if json_mode:
+	if opts["json_mode"]:
 		print(JSON.stringify(res.to_envelope(cmd, dt), "", true))
 	elif not res.ok:
 		printerr("[gdpm ERROR] %s: %s" % [res.error_code, res.message])

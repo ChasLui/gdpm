@@ -2,7 +2,6 @@
 class_name GdpmGdxConfirmDialog
 extends ConfirmationDialog
 
-# Security confirmation modal for uncached remote gdx tools & requires_editor: true warnings
 signal execution_approved(tool_spec: String)
 
 var _info_label: Label = null
@@ -28,10 +27,12 @@ func _ready() -> void:
 
 func prompt_for_tool(spec: String, source_url: String, archive_sha256: String, requires_editor: bool) -> void:
 	_pending_spec = spec
-	_info_label.text = "Tool: %s\nSource: %s\nSHA-256: %s" % [spec, source_url, archive_sha256]
-	if requires_editor:
-		_editor_warning.visible = true
-		_editor_warning.text = "HIGH RISK: This tool requests --headless --editor (EditorInterface access)."
-	else:
-		_editor_warning.visible = false
+	if _info_label != null:
+		_info_label.text = "Tool: %s\nSource: %s\nSHA-256: %s" % [spec, source_url, archive_sha256]
+	if _editor_warning != null:
+		if requires_editor:
+			_editor_warning.visible = true
+			_editor_warning.text = "HIGH RISK: This tool requests --headless --editor (EditorInterface access)."
+		else:
+			_editor_warning.visible = false
 	popup_centered()

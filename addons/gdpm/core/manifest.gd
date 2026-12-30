@@ -24,6 +24,11 @@ const ALLOWED_LOCK_ROOT_KEYS := [
 	"lockfile_version", "gdpm_version", "godot_version_constraint",
 	"manifest_hash", "root_dependencies", "packages"
 ]
+const RESERVED_WIN_NAMES := [
+	"con", "prn", "aux", "nul",
+	"com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+	"lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+]
 
 static func is_valid_pkg_id(pkg_id: String) -> bool:
 	if pkg_id.is_empty() or pkg_id.length() > 64:
@@ -67,6 +72,10 @@ static func is_safe_rel_path(raw: String) -> bool:
 			return false
 		if seg.is_empty() and idx < parts.size() - 1:
 			return false
+		if not seg.is_empty():
+			var base := seg.split(".")[0].to_lower()
+			if base in RESERVED_WIN_NAMES:
+				return false
 	return true
 
 static func _validate_dep_map(doc: Dictionary, field_name: String, violations: Array) -> void:
@@ -151,7 +160,7 @@ static func validate_dict(doc: Dictionary) -> RefCounted:
 		violations.append({"pointer": "/import_method", "keyword": "enum", "message": "Invalid import_method"})
 	if doc.has("install_root"):
 		var ir := str(doc["install_root"])
-		if not ir.begins_with("res://") or ir.find("..") != -1 or ir.find("\\") != -1:
+		if not ir.begins_with("res://") or ir.find("..") != -1 or ir.find("\\") != -1 or (ir.length() > 6 and ir.substr(6).begins_with("/")):
 			violations.append({"pointer": "/install_root", "keyword": "pattern", "message": "install_root must be a safe res:// path"})
 	if doc.has("registries") and typeof(doc["registries"]) == TYPE_DICTIONARY:
 		for alias in doc["registries"].keys():

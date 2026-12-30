@@ -2,7 +2,6 @@
 class_name GdpmReviewDialog
 extends ConfirmationDialog
 
-# Pre-Install File-Tree Review Dialog (default auto_enable: false, highlights @tool / EditorPlugin / .gdextension)
 signal review_confirmed(enable_after_install: bool, excluded_paths: PackedStringArray)
 
 var _enable_checkbox: CheckBox = null
@@ -23,12 +22,14 @@ func _ready() -> void:
 	vbox.add_child(_enable_checkbox)
 
 	confirmed.connect(func() -> void:
-		review_confirmed.emit(_enable_checkbox.button_pressed, PackedStringArray())
+		review_confirmed.emit(_enable_checkbox.button_pressed if _enable_checkbox != null else false, PackedStringArray())
 	)
 
 func populate_risks(risk_files: PackedStringArray) -> void:
-	if risk_files.is_empty():
-		_risk_label.text = "No @tool / EditorPlugin / .gdextension files detected."
-	else:
-		_risk_label.text = "High-risk files detected (%d): %s" % [risk_files.size(), ", ".join(risk_files)]
-	_enable_checkbox.button_pressed = false
+	if _risk_label != null:
+		if risk_files.is_empty():
+			_risk_label.text = "No @tool / EditorPlugin / .gdextension files detected."
+		else:
+			_risk_label.text = "High-risk files detected (%d): %s" % [risk_files.size(), ", ".join(risk_files)]
+	if _enable_checkbox != null:
+		_enable_checkbox.button_pressed = false

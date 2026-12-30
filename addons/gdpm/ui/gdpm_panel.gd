@@ -37,8 +37,10 @@ func _ready() -> void:
 	vbox.add_child(_tabs)
 
 	_review_dialog = ReviewDialogScript.new()
+	_review_dialog.review_confirmed.connect(_on_review_confirmed)
 	add_child(_review_dialog)
 	_gdx_dialog = GdxConfirmDialogScript.new()
+	_gdx_dialog.execution_approved.connect(_on_gdx_approved)
 	add_child(_gdx_dialog)
 
 	_build_deps_tab()
@@ -46,6 +48,41 @@ func _ready() -> void:
 	_build_gdx_tab()
 	_build_store_tab()
 	refresh_all()
+
+func _collect_risk_files() -> PackedStringArray:
+	var project_root := ProjectSettings.globalize_path("res://")
+	var addons_dir := project_root.path_join("addons")
+	var hits := PackedStringArray()
+	_scan_risk_dir(addons_dir, addons_dir, hits)
+	return hits
+
+func _scan_risk_dir(root_dir: String, cur_dir: String, hits: PackedStringArray) -> void:
+	var d := DirAccess.open(cur_dir)
+	if d == null:
+		return
+	d.list_dir_begin()
+	var name := d.get_next()
+	while not name.is_empty():
+		if name != "." and name != "..":
+			var child := cur_dir.path_join(name)
+			if d.current_is_dir():
+				_scan_risk_dir(root_dir, child, hits)
+			elif name.ends_with(".gdextension"):
+				hits.append(child.substr(root_dir.length()).trim_prefix("/"))
+			elif name.ends_with(".gd"):
+				var src := FileAccess.get_file_as_string(child)
+				if src.find("@tool") != -1 or src.find("extends EditorPlugin") != -1:
+					hits.append(child.substr(root_dir.length()).trim_prefix("/"))
+		name = d.get_next()
+	d.list_dir_end()
+
+func _on_review_confirmed(enable_after_install: bool, _excluded_paths: PackedStringArray) -> void:
+	if _status_label != null:
+		_status_label.text = "gdpm 0.1.0 | Review confirmed (enable=%s)" % str(enable_after_install)
+
+func _on_gdx_approved(tool_spec: String) -> void:
+	if _gdx_output != null:
+		_gdx_output.text = "Run via CLI: gdpm dlx %s --yes" % tool_spec
 
 func _build_deps_tab() -> void:
 	var page := VBoxContainer.new()
@@ -60,8 +97,9 @@ func _build_deps_tab() -> void:
 	var review_btn := Button.new()
 	review_btn.text = "Security Review"
 	review_btn.pressed.connect(func() -> void:
-		_review_dialog.populate_risks(PackedStringArray())
-		_review_dialog.popup_centered()
+		if _review_dialog != null:
+			_review_dialog.populate_risks(_collect_risk_files())
+			_review_dialog.popup_centered()
 	)
 	bar.add_child(review_btn)
 	_deps_list = ItemList.new()
@@ -133,7 +171,7 @@ func refresh_all() -> void:
 			var entry: Dictionary = pkgs[pkg_id]
 			_deps_list.add_item("%s@%s (%s)" % [str(pkg_id), str(entry.get("version", "")), str(entry.get("source", ""))])
 	if _store_label != null:
-		var store_root := OS.get_cache_dir().path_join("gdpm/store")
+		var store_root := CasStoreScript.default_store_dir()
 		_store_label.text = "Store: %s\nManifest Hash: %s\nLock Synced: %s" % [store_root, mhash, str(synced)]
 
 func _on_search_pressed() -> void:
@@ -144,7 +182,7 @@ func _on_search_pressed() -> void:
 
 func _on_gdx_pressed() -> void:
 	var tool_name := _gdx_input.text.strip_edges() if _gdx_input != null else ""
-	if tool_name.is_empty():
+	if tool_name.is_empty() or _gdx_output == null:
 		return
 	var project_root := ProjectSettings.globalize_path("res://")
 	var local_bin := GdxRunnerScript.find_tier1_local_bin(project_root, tool_name)
@@ -152,4 +190,5 @@ func _on_gdx_pressed() -> void:
 		_gdx_output.text = "Tier-1 local tool: " + local_bin
 	else:
 		_gdx_output.text = "Not found locally; confirm remote gdx execution."
-		_gdx_dialog.prompt_for_tool(tool_name, "registry://default", "pending", false)
+		if _gdx_dialog != null:
+			_gdx_dialog.prompt_for_tool(tool_name, "registry://default", "pending", false)

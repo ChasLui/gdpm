@@ -15,9 +15,10 @@ static func _is_digits_only(text: String) -> bool:
 			return false
 	return true
 
-static func _is_valid_prerelease_id(ident: String) -> bool:
+static func _is_valid_ident(ident: String, reject_leading_zero_num: bool) -> bool:
 	if ident.is_empty():
 		return false
+	var all_digits := true
 	for i in range(ident.length()):
 		var code := ident.unicode_at(i)
 		var is_digit := code >= 48 and code <= 57
@@ -25,6 +26,17 @@ static func _is_valid_prerelease_id(ident: String) -> bool:
 		var is_lower := code >= 97 and code <= 122
 		if not is_digit and not is_upper and not is_lower and code != 45:
 			return false
+		if not is_digit:
+			all_digits = false
+	if reject_leading_zero_num and all_digits and ident.length() > 1 and ident[0] == "0":
+		return false
+	return true
+
+static func _is_valid_num_part(part: String) -> bool:
+	if not _is_digits_only(part):
+		return false
+	if part.length() > 1 and part[0] == "0":
+		return false
 	return true
 
 static func parse(raw: String) -> RefCounted:
@@ -33,6 +45,12 @@ static func parse(raw: String) -> RefCounted:
 		s = s.substr(1)
 	var plus_idx := s.find("+")
 	if plus_idx != -1:
+		var build := s.substr(plus_idx + 1)
+		if build.is_empty():
+			return null
+		for bident in build.split("."):
+			if not _is_valid_ident(bident, false):
+				return null
 		s = s.substr(0, plus_idx)
 	var pre := ""
 	var dash_idx := s.find("-")
@@ -41,17 +59,17 @@ static func parse(raw: String) -> RefCounted:
 		if pre.is_empty():
 			return null
 		for ident in pre.split("."):
-			if not _is_valid_prerelease_id(ident):
+			if not _is_valid_ident(ident, true):
 				return null
 		s = s.substr(0, dash_idx)
 	var parts := s.split(".")
 	if parts.size() < 2 or parts.size() > 3:
 		return null
-	if not _is_digits_only(parts[0]) or not _is_digits_only(parts[1]):
+	if not _is_valid_num_part(parts[0]) or not _is_valid_num_part(parts[1]):
 		return null
 	var parsed_patch := 0
 	if parts.size() == 3:
-		if not _is_digits_only(parts[2]):
+		if not _is_valid_num_part(parts[2]):
 			return null
 		parsed_patch = int(parts[2])
 	var v := new()
@@ -60,6 +78,19 @@ static func parse(raw: String) -> RefCounted:
 	v.patch = parsed_patch
 	v.prerelease = pre
 	return v
+
+static func _compare_numeric_strings(left: String, right: String) -> int:
+	var a := left.lstrip("0")
+	var b := right.lstrip("0")
+	if a.is_empty():
+		a = "0"
+	if b.is_empty():
+		b = "0"
+	if a.length() != b.length():
+		return -1 if a.length() < b.length() else 1
+	if a == b:
+		return 0
+	return -1 if a < b else 1
 
 static func _compare_prerelease(left: String, right: String) -> int:
 	if left == right:
@@ -79,10 +110,9 @@ static func _compare_prerelease(left: String, right: String) -> int:
 		var l_num := _is_digits_only(lp)
 		var r_num := _is_digits_only(rp)
 		if l_num and r_num:
-			var lv := int(lp)
-			var rv := int(rp)
-			if lv != rv:
-				return -1 if lv < rv else 1
+			var cmp := _compare_numeric_strings(lp, rp)
+			if cmp != 0:
+				return cmp
 		elif l_num != r_num:
 			return -1 if l_num else 1
 		else:
@@ -100,20 +130,47 @@ func compare(other: RefCounted) -> int:
 		return -1 if patch < other.patch else 1
 	return _compare_prerelease(prerelease, other.prerelease)
 
+static func _split_ws(text: String) -> Array[String]:
+	var normalized := text.replace("\t", " ")
+	var out: Array[String] = []
+	for tok in normalized.split(" ", false):
+		if not tok.is_empty():
+			out.append(tok)
+	return out
+
 static func satisfies(ver_str: String, range_expr: String) -> bool:
 	var v := parse(ver_str)
 	if v == null:
 		return false
-	for clause in range_expr.split("||"):
+	if range_expr.strip_edges().is_empty():
+		return false
+	for raw_clause in range_expr.split("||"):
+		var tokens := _split_ws(raw_clause.strip_edges())
+		if tokens.is_empty():
+			return false
 		var ok := true
-		for tok in clause.strip_edges().split(" ", false):
+		var has_wildcard := false
+		var has_matching_pre := false
+		var i := 0
+		while i < tokens.size():
+			var tok := tokens[i]
+			if tok == "^" or tok == "~" or tok == ">=" or tok == "<=" or tok == ">" or tok == "<" or tok == "=":
+				if i + 1 >= tokens.size():
+					ok = false
+					break
+				tok = tok + tokens[i + 1]
+				i += 1
+			i += 1
 			if tok == "*" or tok == "latest":
+				has_wildcard = true
 				continue
-			elif tok.begins_with("^"):
+			if tok.begins_with("^"):
 				var base := parse(tok.substr(1))
 				if base == null or v.compare(base) < 0:
 					ok = false
 					break
+				if not base.prerelease.is_empty() and base.major == v.major and base.minor == v.minor and base.patch == v.patch:
+					has_matching_pre = true
 				var upper := new()
 				if base.major > 0:
 					upper.major = base.major + 1
@@ -129,6 +186,8 @@ static func satisfies(ver_str: String, range_expr: String) -> bool:
 				if base == null or v.compare(base) < 0:
 					ok = false
 					break
+				if not base.prerelease.is_empty() and base.major == v.major and base.minor == v.minor and base.patch == v.patch:
+					has_matching_pre = true
 				var upper := new()
 				upper.major = base.major
 				upper.minor = base.minor + 1
@@ -140,26 +199,36 @@ static func satisfies(ver_str: String, range_expr: String) -> bool:
 				if base == null or v.compare(base) < 0:
 					ok = false
 					break
+				if not base.prerelease.is_empty() and base.major == v.major and base.minor == v.minor and base.patch == v.patch:
+					has_matching_pre = true
 			elif tok.begins_with("<="):
 				var base := parse(tok.substr(2))
 				if base == null or v.compare(base) > 0:
 					ok = false
 					break
+				if not base.prerelease.is_empty() and base.major == v.major and base.minor == v.minor and base.patch == v.patch:
+					has_matching_pre = true
 			elif tok.begins_with(">"):
 				var base := parse(tok.substr(1))
 				if base == null or v.compare(base) <= 0:
 					ok = false
 					break
+				if not base.prerelease.is_empty() and base.major == v.major and base.minor == v.minor and base.patch == v.patch:
+					has_matching_pre = true
 			elif tok.begins_with("<"):
 				var base := parse(tok.substr(1))
 				if base == null or v.compare(base) >= 0:
 					ok = false
 					break
+				if not base.prerelease.is_empty() and base.major == v.major and base.minor == v.minor and base.patch == v.patch:
+					has_matching_pre = true
 			else:
 				var base := parse(tok.trim_prefix("="))
 				if base == null or v.compare(base) != 0:
 					ok = false
 					break
-		if ok:
+				if not base.prerelease.is_empty() and base.major == v.major and base.minor == v.minor and base.patch == v.patch:
+					has_matching_pre = true
+		if ok and (v.prerelease.is_empty() or has_wildcard or has_matching_pre):
 			return true
 	return false
