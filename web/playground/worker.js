@@ -3,11 +3,61 @@ const WORKSPACE_ROOT = "/workspace";
 const STORE_ROOT = "/store";
 const REGISTRY_ROOT = "/registry";
 const REGISTRY_SRC_ROOT = "/registry_src";
+const READABLE_ROOTS = [WORKSPACE_ROOT, STORE_ROOT, REGISTRY_ROOT];
 
 let wasmModule = null;
 let fsApi = null;
 let vfsController = null;
-let registryPackages = [];
+let messageChain = Promise.resolve();
+
+function isSymlinkMode(mode) {
+  return typeof fsApi.isLink === "function" ? fsApi.isLink(mode) : (mode & 0o170000) === 0o120000;
+}
+
+function statNoFollow(targetPath) {
+  if (typeof fsApi.lstat === "function") {
+    return fsApi.lstat(targetPath);
+  }
+  return fsApi.stat(targetPath);
+}
+
+function normalizePosixAbsolute(rawPath) {
+  if (typeof rawPath !== "string" || !rawPath || rawPath.indexOf("\0") !== -1) {
+    return "";
+  }
+  if (!rawPath.startsWith("/") || rawPath.indexOf("\\") !== -1) {
+    return "";
+  }
+  const resolved = [];
+  for (const seg of rawPath.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      return "";
+    }
+    resolved.push(seg);
+  }
+  if (!resolved.length) return "";
+  return "/" + resolved.join("/");
+}
+
+function normalizeWorkspacePath(rawPath) {
+  const normalized = normalizePosixAbsolute(rawPath);
+  if (!normalized || !normalized.startsWith(WORKSPACE_ROOT + "/")) {
+    return "";
+  }
+  return normalized;
+}
+
+function normalizeReadablePath(rawPath) {
+  const normalized = normalizePosixAbsolute(rawPath);
+  if (!normalized) return "";
+  for (const root of READABLE_ROOTS) {
+    if (normalized.startsWith(root + "/")) {
+      return normalized;
+    }
+  }
+  return "";
+}
 
 function ensureDir(dirPath, mode) {
   const parts = dirPath.split("/").filter(Boolean);
@@ -39,11 +89,13 @@ function writeTextFile(filePath, content) {
 function removeTree(targetPath) {
   let stat;
   try {
-    stat = fsApi.stat(targetPath);
+    stat = statNoFollow(targetPath);
   } catch {
     return;
   }
-  if (fsApi.isDir(stat.mode)) {
+  if (isSymlinkMode(stat.mode)) {
+    fsApi.unlink(targetPath);
+  } else if (fsApi.isDir(stat.mode)) {
     for (const name of fsApi.readdir(targetPath)) {
       if (name === "." || name === "..") continue;
       removeTree((targetPath === "/" ? "" : targetPath) + "/" + name);
@@ -67,8 +119,11 @@ function listFilesRecursive(dirPath, includeBinary) {
     const fullPath = (dirPath === "/" ? "" : dirPath) + "/" + name;
     let stat;
     try {
-      stat = fsApi.stat(fullPath);
+      stat = statNoFollow(fullPath);
     } catch {
+      continue;
+    }
+    if (isSymlinkMode(stat.mode)) {
       continue;
     }
     if (fsApi.isDir(stat.mode)) {
@@ -81,16 +136,24 @@ function listFilesRecursive(dirPath, includeBinary) {
   return output;
 }
 
-function readTextSafe(filePath) {
+function readTextSafe(rawPath) {
+  const filePath = normalizeReadablePath(rawPath);
+  if (!filePath) {
+    return { ok: false, exists: false, binary: false, size: 0, content: "", error: "Invalid file path" };
+  }
   try {
+    const stat = statNoFollow(filePath);
+    if (isSymlinkMode(stat.mode) || fsApi.isDir(stat.mode)) {
+      return { ok: false, exists: false, binary: false, size: 0, content: "", error: "Target is not a regular file" };
+    }
     const bytes = fsApi.readFile(filePath);
     if (filePath.endsWith(".zip")) {
-      return { binary: true, size: bytes.length, content: `[Binary archive: ${bytes.length} bytes]` };
+      return { ok: true, exists: true, binary: true, size: bytes.length, content: `[Binary archive: ${bytes.length} bytes]` };
     }
     const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-    return { binary: false, size: bytes.length, content: text };
+    return { ok: true, exists: true, binary: false, size: bytes.length, content: text };
   } catch (error) {
-    return { binary: false, size: 0, content: "", error: String(error) };
+    return { ok: false, exists: false, binary: false, size: 0, content: "", error: String(error) };
   }
 }
 
@@ -104,88 +167,11 @@ function execCore(req, config) {
     [JSON.stringify(safeConfig), JSON.stringify(req)]
   );
   const elapsedMs = Math.max(0, Math.round((performance.now() - start) * 100) / 100);
-  return { envelope: JSON.parse(raw), elapsedMs };
-}
-
-function buildMinimalZip(entries) {
-  const encoder = new TextEncoder();
-  const crcTable = new Uint32Array(256);
-  for (let idx = 0; idx < 256; idx += 1) {
-    let value = idx;
-    for (let bit = 0; bit < 8; bit += 1) {
-      value = (value & 1) !== 0 ? (0xedb88320 ^ (value >>> 1)) : (value >>> 1);
-    }
-    crcTable[idx] = value >>> 0;
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || typeof parsed.ok !== "boolean") {
+    throw new Error("Invalid JSON envelope returned from WASM core");
   }
-  const crc32 = (bytes) => {
-    let crc = 0xffffffff;
-    for (let idx = 0; idx < bytes.length; idx += 1) {
-      crc = crcTable[(crc ^ bytes[idx]) & 0xff] ^ (crc >>> 8);
-    }
-    return (crc ^ 0xffffffff) >>> 0;
-  };
-  const pushU16 = (target, val) => {
-    target.push(val & 0xff, (val >>> 8) & 0xff);
-  };
-  const pushU32 = (target, val) => {
-    target.push(val & 0xff, (val >>> 8) & 0xff, (val >>> 16) & 0xff, (val >>> 24) & 0xff);
-  };
-
-  const localParts = [];
-  const centralParts = [];
-  for (const item of entries) {
-    const nameBytes = encoder.encode(item.name);
-    const dataBytes = encoder.encode(item.content);
-    const checksum = crc32(dataBytes);
-    const localOffset = localParts.length;
-
-    pushU32(localParts, 0x04034b50);
-    pushU16(localParts, 20);
-    pushU16(localParts, 0);
-    pushU16(localParts, 0);
-    pushU16(localParts, 0);
-    pushU16(localParts, 0);
-    pushU32(localParts, checksum);
-    pushU32(localParts, dataBytes.length);
-    pushU32(localParts, dataBytes.length);
-    pushU16(localParts, nameBytes.length);
-    pushU16(localParts, 0);
-    for (const byte of nameBytes) localParts.push(byte);
-    for (const byte of dataBytes) localParts.push(byte);
-
-    pushU32(centralParts, 0x02014b50);
-    pushU16(centralParts, 20);
-    pushU16(centralParts, 20);
-    pushU16(centralParts, 0);
-    pushU16(centralParts, 0);
-    pushU16(centralParts, 0);
-    pushU16(centralParts, 0);
-    pushU32(centralParts, checksum);
-    pushU32(centralParts, dataBytes.length);
-    pushU32(centralParts, dataBytes.length);
-    pushU16(centralParts, nameBytes.length);
-    pushU16(centralParts, 0);
-    pushU16(centralParts, 0);
-    pushU16(centralParts, 0);
-    pushU16(centralParts, 0);
-    pushU32(centralParts, 0o100644 << 16);
-    pushU32(centralParts, localOffset);
-    for (const byte of nameBytes) centralParts.push(byte);
-  }
-
-  const cdOffset = localParts.length;
-  const cdSize = centralParts.length;
-  const endRecord = [];
-  pushU32(endRecord, 0x06054b50);
-  pushU16(endRecord, 0);
-  pushU16(endRecord, 0);
-  pushU16(endRecord, entries.length);
-  pushU16(endRecord, entries.length);
-  pushU32(endRecord, cdSize);
-  pushU32(endRecord, cdOffset);
-  pushU16(endRecord, 0);
-
-  return new Uint8Array([...localParts, ...centralParts, ...endRecord]);
+  return { envelope: parsed, elapsedMs };
 }
 
 function packVirtualPackage(slug, version, manifest, files) {
@@ -291,12 +277,6 @@ function seedVirtualRegistry() {
     }
   );
 
-  const evilBytes = buildMinimalZip([
-    { name: "../escape.gd", content: "extends Node\n" },
-  ]);
-  const evilPath = `${REGISTRY_ROOT}/archives/evil-traversal-1.0.0.zip`;
-  fsApi.writeFile(evilPath, evilBytes);
-
   const indexDoc = {
     index_version: 1,
     name: "gdpm-virtual-registry",
@@ -377,12 +357,6 @@ function seedVirtualRegistry() {
     },
   };
   writeTextFile(`${REGISTRY_ROOT}/index.json`, JSON.stringify(indexDoc, null, 2) + "\n");
-  registryPackages = [
-    { name: "godot-ui", versions: ["2.1.0", "2.2.0"], flavor: "standard" },
-    { name: "scene-router", versions: ["1.3.0"], flavor: "standard" },
-    { name: "mono-physics", versions: ["1.0.0"], flavor: "mono" },
-    { name: "fmt-tool", versions: ["1.0.0"], flavor: "standard" },
-  ];
 }
 
 function clearMountContents(rootPath, rootMode) {
@@ -402,8 +376,9 @@ function resetWorkspace(files) {
   clearMountContents(STORE_ROOT, 0o700);
   if (files && typeof files === "object") {
     for (const [filePath, content] of Object.entries(files)) {
-      if (filePath.startsWith(WORKSPACE_ROOT + "/")) {
-        writeTextFile(filePath, String(content));
+      const safePath = normalizeWorkspacePath(filePath);
+      if (safePath) {
+        writeTextFile(safePath, String(content));
       }
     }
   }
@@ -437,7 +412,7 @@ function tamperFirstCasBlob() {
   return { ok: true, tamperedPath: target };
 }
 
-self.onmessage = async (event) => {
+async function handleMessage(event) {
   const message = event.data || {};
   const id = message.id;
   try {
@@ -469,7 +444,6 @@ self.onmessage = async (event) => {
         type: "init",
         abiVersion,
         coreVersion,
-        registryPackages,
         hydratedFromOpfs: shouldHydrate,
         files: snapshotFiles(),
         vfs: await vfsController.getStats(),
@@ -503,27 +477,30 @@ self.onmessage = async (event) => {
     }
 
     if (message.type === "writeFile") {
-      if (!String(message.path || "").startsWith(WORKSPACE_ROOT + "/")) {
-        throw new Error("Only files under /workspace/ are editable");
+      const safePath = normalizeWorkspacePath(String(message.path || ""));
+      if (!safePath) {
+        throw new Error("Only safe paths under /workspace/ are editable");
       }
-      writeTextFile(message.path, String(message.content ?? ""));
+      writeTextFile(safePath, String(message.content ?? ""));
       await vfsController.syncAll(false);
       self.postMessage({ id, ok: true, files: snapshotFiles(), vfs: await vfsController.getStats() });
       return;
     }
 
     if (message.type === "deleteFile") {
-      if (!String(message.path || "").startsWith(WORKSPACE_ROOT + "/")) {
-        throw new Error("Only files under /workspace/ can be deleted");
+      const safePath = normalizeWorkspacePath(String(message.path || ""));
+      if (!safePath) {
+        throw new Error("Only safe paths under /workspace/ can be deleted");
       }
-      removeTree(message.path);
+      removeTree(safePath);
       await vfsController.syncAll(false);
       self.postMessage({ id, ok: true, files: snapshotFiles(), vfs: await vfsController.getStats() });
       return;
     }
 
     if (message.type === "readFile") {
-      self.postMessage({ id, ok: true, path: message.path, ...readTextSafe(message.path) });
+      const result = readTextSafe(String(message.path || ""));
+      self.postMessage({ id, path: message.path, ...result });
       return;
     }
 
@@ -569,4 +546,11 @@ self.onmessage = async (event) => {
       error: error && error.message ? error.message : String(error),
     });
   }
+}
+
+self.onmessage = (event) => {
+  messageChain = messageChain.then(
+    () => handleMessage(event),
+    () => handleMessage(event)
+  );
 };

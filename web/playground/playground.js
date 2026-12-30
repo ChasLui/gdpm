@@ -1,11 +1,14 @@
 (function () {
   const LANG = document.documentElement.lang === "zh-CN" ? "zh-CN" : "en";
+  const ALLOWED_FLAVORS = new Set(["standard", "mono"]);
+  const MAX_SHARE_BYTES = 48 * 1024;
   const I18N = {
     en: {
       wasmReady: "WASM Ready · v{v} (ABI v{abi})",
       wasmUnavailable: "WASM unavailable",
       wasmLoadError: "Failed to load playground/wasm/gdpm.wasm. If running a local static preview, build WASM with `python3 scripts/build_wasm.py --out build/wasm` and pass `--wasm-dir build/wasm`.",
       wasmInitError: "WASM runtime failed to initialize: {msg}. Run `python3 scripts/build_wasm.py --out build/wasm` to enable the live engine.",
+      workerCrashed: "Playground worker crashed unexpectedly.",
       opfsSync: "OPFS SyncHandle",
       opfsWritable: "OPFS Writable",
       memfsEphemeral: "MEMFS · Ephemeral",
@@ -24,7 +27,17 @@
       rawJson: "Raw JSON",
       copyJson: "Copy JSON",
       copied: "Copied",
+      copyFailed: "Copy failed",
+      readOnlyTag: " (read-only)",
+      missingFile: "File does not exist: {path}",
       invalidJson: "Invalid JSON request payload: {msg}",
+      enterCmd: "Enter a gdpm or gdx command first.",
+      missingCmd: "Missing command after prefix.",
+      storeUsage: "Usage: gdpm store <status|verify|prune>",
+      unclosedQuote: "Unclosed quote in command string.",
+      missingFlagVal: "Missing value for flag {flag}.",
+      unknownFlag: "Unknown flag: {flag}",
+      invalidIntFlag: "Invalid non-negative integer for {flag}: {val}",
       restoredOpfs: "Restored /workspace and /store CAS from browser OPFS.",
       savedVfs: "Saved {path} and synced to VFS.",
       newFilePrompt: "New file path inside /workspace:",
@@ -35,6 +48,8 @@
       syncedOpfs: "Synced VFS to OPFS ({files} files, {ms} ms).",
       clearedOpfs: "Cleared browser OPFS namespace and reset /workspace.",
       shareCopied: "Shareable playground URL copied to clipboard (encoded in URL hash).",
+      shareUpdatedOnly: "Shareable URL updated in address bar; clipboard write failed.",
+      shareTooLarge: "Workspace state exceeds {limit} KB share link limit.",
       sc_quickstart: "Quickstart: Plan & Install",
       sc_schema_errors: "Schema Validation (Draft 2020-12)",
       sc_flavor_conflict: "Engine Flavor Conflict (standard vs mono)",
@@ -47,6 +62,7 @@
       wasmUnavailable: "WASM 不可用",
       wasmLoadError: "无法加载 playground/wasm/gdpm.wasm。若在本地静态预览，请先运行 `python3 scripts/build_wasm.py --out build/wasm` 并传入 `--wasm-dir build/wasm`。",
       wasmInitError: "WASM 运行时初始化失败：{msg}。请运行 `python3 scripts/build_wasm.py --out build/wasm` 启用真实内核。",
+      workerCrashed: "演练场 Worker 异常崩溃。",
       opfsSync: "OPFS 同步句柄",
       opfsWritable: "OPFS 可写流",
       memfsEphemeral: "MEMFS · 临时内存",
@@ -65,7 +81,17 @@
       rawJson: "原始 JSON",
       copyJson: "复制 JSON",
       copied: "已复制",
+      copyFailed: "复制失败",
+      readOnlyTag: "（只读）",
+      missingFile: "文件不存在：{path}",
       invalidJson: "无效的 JSON 请求载荷：{msg}",
+      enterCmd: "请先输入 gdpm 或 gdx 命令。",
+      missingCmd: "命令前缀后缺少子命令。",
+      storeUsage: "用法：gdpm store <status|verify|prune>",
+      unclosedQuote: "命令中存在未闭合引号。",
+      missingFlagVal: "参数 {flag} 缺少取值。",
+      unknownFlag: "未知参数：{flag}",
+      invalidIntFlag: "参数 {flag} 需要非负整数，收到：{val}",
       restoredOpfs: "已从浏览器 OPFS 恢复 /workspace 与 /store CAS。",
       savedVfs: "已保存 {path} 并同步至 VFS。",
       newFilePrompt: "输入 /workspace 下的新建文件路径：",
@@ -76,6 +102,8 @@
       syncedOpfs: "已将 VFS 同步至 OPFS（{files} 个文件，{ms} ms）。",
       clearedOpfs: "已清空浏览器 OPFS 命名空间并重置 /workspace。",
       shareCopied: "已将可分享演练场链接复制到剪贴板（状态保存在 URL Hash 中）。",
+      shareUpdatedOnly: "已更新地址栏分享链接，但剪贴板写入失败。",
+      shareTooLarge: "工作区状态超过 {limit} KB 分享链接上限。",
       sc_quickstart: "快速上手：规划与安装",
       sc_schema_errors: "Schema 校验（Draft 2020-12）",
       sc_flavor_conflict: "引擎风味冲突（standard 与 mono）",
@@ -252,14 +280,19 @@
 
   let worker = null;
   let seq = 0;
+  let openSeq = 0;
   const pending = new Map();
   let wasmReady = false;
+  let busy = false;
   let rawMode = false;
   let activePath = "/workspace/godot.json";
   let activeReadOnly = false;
+  let editorDirty = false;
+  let lastSnapshot = null;
   let currentScenario = SCENARIOS[0];
   let lastEnvelope = null;
   let runHistory = [];
+  let copyTimer = null;
 
   function setStatus(state, text) {
     statusBadge.setAttribute("data-state", state);
@@ -308,7 +341,7 @@
     appendKvRow(dl, "namespace", String(vfsStats.namespace || "-"), true);
     appendKvRow(dl, "opfs_supported", String(Boolean(vfsStats.opfsSupported)), true);
     appendKvRow(dl, "hydrated_reload", String(Boolean(vfsStats.hydratedFromOpfs)), true);
-    appendKvRow(dl, "persisted", `${vfsStats.opfsFiles || 0} files (${formatQuota(vfsStats.opfsBytes || 0)})`, true);
+    appendKvRow(dl, "persisted", `${vfsStats.opfsFiles || 0} ${tr("filesUnit")} (${formatQuota(vfsStats.opfsBytes || 0)})`, true);
     if (vfsStats.quotaUsage !== null && vfsStats.quotaTotal !== null) {
       appendKvRow(dl, "origin_quota", `${formatQuota(vfsStats.quotaUsage)} / ${formatQuota(vfsStats.quotaTotal)}`, true);
     }
@@ -358,13 +391,28 @@
     });
   }
 
+  async function runExclusive(fn) {
+    if (!wasmReady || busy) return;
+    busy = true;
+    try {
+      await fn();
+    } catch (error) {
+      showBanner(error && error.message ? error.message : String(error), "danger");
+    } finally {
+      busy = false;
+    }
+  }
+
   function encodeStateHash(stateObj) {
     const jsonBytes = new TextEncoder().encode(JSON.stringify(stateObj));
+    if (jsonBytes.length > MAX_SHARE_BYTES) {
+      return { error: tr("shareTooLarge", { limit: Math.round(MAX_SHARE_BYTES / 1024) }) };
+    }
     let binary = "";
     for (let idx = 0; idx < jsonBytes.length; idx += 1) {
       binary += String.fromCharCode(jsonBytes[idx]);
     }
-    return "#v1=" + btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    return { hash: "#v1=" + btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") };
   }
 
   function decodeStateHash() {
@@ -408,14 +456,21 @@
         current += ch;
       }
     }
+    if (quote) {
+      return { error: tr("unclosedQuote") };
+    }
     if (current) tokens.push(current);
-    return tokens;
+    return { tokens };
   }
 
   function parseCliToRequest(rawText) {
-    const tokens = tokenizeCommand(rawText.trim());
+    const tokenized = tokenizeCommand(rawText.trim());
+    if (tokenized.error) {
+      return { error: tokenized.error };
+    }
+    const tokens = tokenized.tokens;
     if (!tokens.length) {
-      return { error: "Enter a gdpm or gdx command first." };
+      return { error: tr("enterCmd") };
     }
     let idx = 0;
     let isGdx = false;
@@ -426,7 +481,7 @@
       isGdx = true;
     }
     if (idx >= tokens.length) {
-      return { error: "Missing command after prefix." };
+      return { error: tr("missingCmd") };
     }
     let cmd = tokens[idx];
     idx += 1;
@@ -443,7 +498,7 @@
     else if (cmd === "store") {
       const sub = tokens[idx];
       if (!sub || sub.startsWith("-")) {
-        return { error: "Usage: gdpm store <status|verify|prune>" };
+        return { error: tr("storeUsage") };
       }
       cmd = "store_" + sub;
       idx += 1;
@@ -484,6 +539,7 @@
       "--strict": "strict",
       "--yes": "yes",
       "-y": "yes",
+      "--ci": "ci",
       "--frozen-lockfile": "frozen_lockfile",
       "--check-only": "check_only",
       "--quarantine": "quarantine",
@@ -498,31 +554,41 @@
     };
 
     for (; idx < tokens.length; idx += 1) {
-      const tok = tokens[idx];
+      let tok = tokens[idx];
+      let inlineVal = null;
+      if (tok === "--") {
+        req.args = tokens.slice(idx + 1);
+        break;
+      }
+      if (tok.startsWith("--")) {
+        const eqIdx = tok.indexOf("=");
+        if (eqIdx !== -1) {
+          inlineVal = tok.slice(eqIdx + 1);
+          tok = tok.slice(0, eqIdx);
+        }
+      }
       if (tok === "--json" || tok === "--verbose" || tok === "--quiet" || tok === "--no-color") {
         continue;
       }
-      if (tok === "--store-dir" && idx + 1 < tokens.length) {
-        idx += 1;
-        req.store_dir = tokens[idx];
-      } else if (tok === "--project" && idx + 1 < tokens.length) {
-        idx += 1;
-        req.project = tokens[idx];
-      } else if (Object.prototype.hasOwnProperty.call(valueFlags, tok) && idx + 1 < tokens.length) {
-        idx += 1;
-        req[valueFlags[tok]] = tokens[idx];
-      } else if (Object.prototype.hasOwnProperty.call(intFlags, tok) && idx + 1 < tokens.length) {
-        idx += 1;
-        const parsedInt = Number.parseInt(tokens[idx], 10);
-        if (!Number.isInteger(parsedInt) || parsedInt < 0) {
-          return { error: `Invalid non-negative integer for ${tok}: ${tokens[idx]}` };
+      if (tok === "--store-dir" || tok === "--project") {
+        const val = inlineVal !== null ? inlineVal : (idx + 1 < tokens.length ? tokens[++idx] : null);
+        if (val === null) return { error: tr("missingFlagVal", { flag: tok }) };
+        req[tok === "--store-dir" ? "store_dir" : "project"] = val;
+      } else if (Object.prototype.hasOwnProperty.call(valueFlags, tok)) {
+        const val = inlineVal !== null ? inlineVal : (idx + 1 < tokens.length ? tokens[++idx] : null);
+        if (val === null) return { error: tr("missingFlagVal", { flag: tok }) };
+        req[valueFlags[tok]] = val;
+      } else if (Object.prototype.hasOwnProperty.call(intFlags, tok)) {
+        const val = inlineVal !== null ? inlineVal : (idx + 1 < tokens.length ? tokens[++idx] : null);
+        if (val === null) return { error: tr("missingFlagVal", { flag: tok }) };
+        if (!/^\d+$/.test(val)) {
+          return { error: tr("invalidIntFlag", { flag: tok, val }) };
         }
-        req[intFlags[tok]] = parsedInt;
+        req[intFlags[tok]] = Number(val);
       } else if (Object.prototype.hasOwnProperty.call(boolFlags, tok)) {
         req[boolFlags[tok]] = true;
-      } else if (tok === "--") {
-        req.args = tokens.slice(idx + 1);
-        break;
+      } else if (tok.startsWith("-")) {
+        return { error: tr("unknownFlag", { flag: tok }) };
       } else {
         positionals.push(tok);
       }
@@ -757,6 +823,8 @@
   }
 
   function renderFileTree(snapshot) {
+    if (!snapshot) return;
+    lastSnapshot = snapshot;
     fileTree.textContent = "";
     const groups = [
       { label: "/workspace", items: snapshot.workspace || [] },
@@ -789,7 +857,7 @@
           btn.appendChild(nameSpan);
           btn.appendChild(sizeSpan);
           btn.addEventListener("click", () => {
-            openFile(item.path).catch(() => {});
+            openFile(item.path).catch((err) => showBanner(err.message, "danger"));
           });
           section.appendChild(btn);
         });
@@ -798,18 +866,36 @@
     });
   }
 
-  async function openFile(filePath) {
+  async function openFile(filePath, snapshotOverride) {
+    openSeq += 1;
+    const mySeq = openSeq;
     const res = await rpc("readFile", { path: filePath });
+    if (mySeq !== openSeq) return;
     activePath = filePath;
-    activeReadOnly = !filePath.startsWith("/workspace/") || Boolean(res.binary);
-    editorPath.textContent = filePath + (activeReadOnly ? " (read-only)" : "");
-    editorSize.textContent = formatBytes(res.size || 0);
-    editorTextarea.value = res.content || "";
-    editorTextarea.readOnly = activeReadOnly;
-    saveFileBtn.disabled = activeReadOnly;
-    deleteFileBtn.disabled = !filePath.startsWith("/workspace/");
-    const snap = await rpc("listFiles");
-    renderFileTree(snap.files);
+    editorDirty = false;
+    if (!res.ok) {
+      activeReadOnly = true;
+      editorPath.textContent = filePath + tr("readOnlyTag");
+      editorSize.textContent = formatBytes(0);
+      editorTextarea.value = "";
+      editorTextarea.readOnly = true;
+      saveFileBtn.disabled = true;
+      deleteFileBtn.disabled = true;
+      showBanner(tr("missingFile", { path: filePath }), "warn");
+    } else {
+      activeReadOnly = !filePath.startsWith("/workspace/") || Boolean(res.binary);
+      editorPath.textContent = filePath + (activeReadOnly ? tr("readOnlyTag") : "");
+      editorSize.textContent = formatBytes(res.size || 0);
+      editorTextarea.value = res.content || "";
+      editorTextarea.readOnly = activeReadOnly;
+      saveFileBtn.disabled = activeReadOnly;
+      deleteFileBtn.disabled = !filePath.startsWith("/workspace/");
+    }
+    if (snapshotOverride) {
+      renderFileTree(snapshotOverride);
+    } else if (lastSnapshot) {
+      renderFileTree(lastSnapshot);
+    }
   }
 
   function renderQuickCommands(cmds) {
@@ -820,10 +906,12 @@
       btn.className = "pg-mini-btn";
       btn.textContent = cmd;
       btn.addEventListener("click", () => {
-        rawMode = false;
-        syncModeUi();
-        cmdInput.value = cmd;
-        executeCurrent().catch(() => {});
+        runExclusive(async () => {
+          rawMode = false;
+          syncModeUi();
+          cmdInput.value = cmd;
+          await executeCurrentCore();
+        });
       });
       quickCmdsWrap.appendChild(btn);
     });
@@ -835,13 +923,15 @@
   }
 
   async function saveActiveEditorIfDirty() {
-    if (!activeReadOnly && activePath.startsWith("/workspace/")) {
-      await rpc("writeFile", { path: activePath, content: editorTextarea.value });
+    if (!activeReadOnly && editorDirty && activePath.startsWith("/workspace/")) {
+      const res = await rpc("writeFile", { path: activePath, content: editorTextarea.value });
+      editorDirty = false;
+      return res;
     }
+    return null;
   }
 
-  async function executeCurrent() {
-    if (!wasmReady) return;
+  async function executeCurrentCore() {
     hideBanner();
     await saveActiveEditorIfDirty();
     let req;
@@ -865,9 +955,10 @@
       rawJsonInput.value = JSON.stringify(req, null, 2);
     }
 
+    const selectedFlavor = ALLOWED_FLAVORS.has(hostFlavorSelect.value) ? hostFlavorSelect.value : "standard";
     const config = {
       host_godot_version: hostGodotInput.value.trim() || "4.7.2",
-      host_engine_flavor: hostFlavorSelect.value,
+      host_engine_flavor: selectedFlavor,
     };
     const res = await rpc("exec", { req, config });
     renderEnvelope(res.envelope, res.elapsedMs);
@@ -883,14 +974,14 @@
     });
     runHistory = runHistory.slice(0, 20);
     renderHistory();
-    await openFile(activePath).catch(() => {});
+    await openFile(activePath, res.files).catch(() => {});
   }
 
   async function applyScenario(scenario, overrideFiles) {
     currentScenario = scenario;
     scenarioSelect.value = scenario.id;
     hostGodotInput.value = scenario.hostGodot;
-    hostFlavorSelect.value = scenario.hostFlavor;
+    hostFlavorSelect.value = ALLOWED_FLAVORS.has(scenario.hostFlavor) ? scenario.hostFlavor : "standard";
     cmdInput.value = scenario.command;
     renderQuickCommands(scenario.quickCmds);
     const filesToLoad = overrideFiles || scenario.files;
@@ -898,7 +989,7 @@
     renderFileTree(res.files);
     updateVfsStatus(res.vfs);
     const firstFile = Object.keys(filesToLoad)[0] || "/workspace/godot.json";
-    await openFile(firstFile);
+    await openFile(firstFile, res.files);
   }
 
   async function boot() {
@@ -921,7 +1012,7 @@
       const entry = pending.get(data.id);
       if (!entry) return;
       pending.delete(data.id);
-      if (data.ok === false && data.error) {
+      if (data.ok === false && data.error && data.exists !== false) {
         entry.reject(new Error(data.error));
       } else {
         entry.resolve(data);
@@ -930,11 +1021,15 @@
     worker.onerror = (event) => {
       setStatus("error", tr("wasmUnavailable"));
       showBanner(tr("wasmLoadError"), "danger");
-      if (event && event.message) console.error(event.message);
+      const crashError = new Error((event && event.message) || tr("workerCrashed"));
+      for (const entry of pending.values()) {
+        entry.reject(crashError);
+      }
+      pending.clear();
     };
 
     try {
-      const initialFiles = (shared && shared.files) ? shared.files : currentScenario.files;
+      const initialFiles = (shared && shared.files && typeof shared.files === "object") ? shared.files : currentScenario.files;
       const info = await rpc("init", {
         files: initialFiles,
         forceSeed: Boolean(shared),
@@ -945,16 +1040,16 @@
       renderFileTree(info.files);
       updateVfsStatus(info.vfs);
       scenarioSelect.value = currentScenario.id;
-      hostGodotInput.value = (shared && shared.hostGodot) ? shared.hostGodot : currentScenario.hostGodot;
-      hostFlavorSelect.value = (shared && shared.hostFlavor) ? shared.hostFlavor : currentScenario.hostFlavor;
-      cmdInput.value = (shared && shared.command) ? shared.command : currentScenario.command;
+      hostGodotInput.value = (shared && shared.hostGodot) ? String(shared.hostGodot) : currentScenario.hostGodot;
+      hostFlavorSelect.value = (shared && ALLOWED_FLAVORS.has(shared.hostFlavor)) ? shared.hostFlavor : currentScenario.hostFlavor;
+      cmdInput.value = (shared && shared.command) ? String(shared.command) : currentScenario.command;
       renderQuickCommands(currentScenario.quickCmds);
       if (info.hydratedFromOpfs) {
         showBanner(tr("restoredOpfs"), "warn");
-        await openFile("/workspace/godot.json");
+        await openFile("/workspace/godot.json", info.files);
       } else {
-        await openFile(Object.keys(initialFiles)[0] || "/workspace/godot.json");
-        await executeCurrent();
+        await openFile(Object.keys(initialFiles)[0] || "/workspace/godot.json", info.files);
+        await executeCurrentCore();
       }
     } catch (error) {
       setStatus("error", tr("wasmUnavailable"));
@@ -962,34 +1057,52 @@
     }
   }
 
+  editorTextarea.addEventListener("input", () => {
+    if (!activeReadOnly) editorDirty = true;
+  });
+
   tabButtons.forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn.getAttribute("data-pg-tab");
-      tabButtons.forEach((item) => item.classList.toggle("active", item === btn));
+      tabButtons.forEach((item) => {
+        const isActive = item === btn;
+        item.classList.toggle("active", isActive);
+        item.setAttribute("aria-selected", isActive ? "true" : "false");
+      });
       outPanes.forEach((pane) => pane.classList.toggle("active", pane.getAttribute("data-pg-pane") === target));
     });
   });
 
   scenarioSelect.addEventListener("change", () => {
-    const matched = SCENARIOS.find((item) => item.id === scenarioSelect.value) || SCENARIOS[0];
-    applyScenario(matched).then(() => executeCurrent()).catch((err) => showBanner(err.message, "danger"));
+    runExclusive(async () => {
+      const matched = SCENARIOS.find((item) => item.id === scenarioSelect.value) || SCENARIOS[0];
+      await applyScenario(matched);
+      await executeCurrentCore();
+    });
   });
 
   runBtn.addEventListener("click", () => {
-    executeCurrent().catch((err) => showBanner(err.message, "danger"));
+    runExclusive(() => executeCurrentCore());
   });
 
   cmdInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey || !event.shiftKey)) {
       event.preventDefault();
-      executeCurrent().catch((err) => showBanner(err.message, "danger"));
+      runExclusive(() => executeCurrentCore());
     }
   });
 
   editorTextarea.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
-      executeCurrent().catch((err) => showBanner(err.message, "danger"));
+      runExclusive(() => executeCurrentCore());
+    }
+  });
+
+  rawJsonInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      runExclusive(() => executeCurrentCore());
     }
   });
 
@@ -1002,113 +1115,161 @@
     syncModeUi();
   });
 
-  saveFileBtn.addEventListener("click", async () => {
-    if (activeReadOnly) return;
-    await saveActiveEditorIfDirty();
-    const snap = await rpc("listFiles");
-    renderFileTree(snap.files);
-    updateVfsStatus(snap.vfs);
-    showBanner(tr("savedVfs", { path: activePath }), "warn");
+  saveFileBtn.addEventListener("click", () => {
+    runExclusive(async () => {
+      if (activeReadOnly) return;
+      editorDirty = true;
+      const res = await saveActiveEditorIfDirty();
+      if (res) {
+        renderFileTree(res.files);
+        updateVfsStatus(res.vfs);
+      }
+      showBanner(tr("savedVfs", { path: activePath }), "warn");
+    });
   });
 
-  deleteFileBtn.addEventListener("click", async () => {
-    if (!activePath.startsWith("/workspace/")) return;
-    const res = await rpc("deleteFile", { path: activePath });
-    renderFileTree(res.files);
-    updateVfsStatus(res.vfs);
-    const nextFile = (res.files.workspace[0] && res.files.workspace[0].path) || "/registry/index.json";
-    await openFile(nextFile);
+  deleteFileBtn.addEventListener("click", () => {
+    runExclusive(async () => {
+      if (!activePath.startsWith("/workspace/")) return;
+      editorDirty = false;
+      const res = await rpc("deleteFile", { path: activePath });
+      renderFileTree(res.files);
+      updateVfsStatus(res.vfs);
+      const nextFile = (res.files.workspace[0] && res.files.workspace[0].path) || "/registry/index.json";
+      await openFile(nextFile, res.files);
+    });
   });
 
-  newFileBtn.addEventListener("click", async () => {
-    const rawName = window.prompt(tr("newFilePrompt"), "override.json");
-    if (!rawName) return;
-    const clean = rawName.trim().replace(/^\/+/, "");
-    if (!clean || clean.includes("..")) {
-      showBanner(tr("invalidRelFile"), "danger");
-      return;
-    }
-    const target = `/workspace/${clean}`;
-    const res = await rpc("writeFile", { path: target, content: "{}\n" });
-    renderFileTree(res.files);
-    updateVfsStatus(res.vfs);
-    await openFile(target);
+  newFileBtn.addEventListener("click", () => {
+    runExclusive(async () => {
+      const rawName = window.prompt(tr("newFilePrompt"), "override.json");
+      if (!rawName) return;
+      const clean = rawName.trim().replace(/^\/+/, "");
+      if (!clean || clean.includes("..") || clean.includes("\\")) {
+        showBanner(tr("invalidRelFile"), "danger");
+        return;
+      }
+      const target = `/workspace/${clean}`;
+      const res = await rpc("writeFile", { path: target, content: "{}\n" });
+      renderFileTree(res.files);
+      updateVfsStatus(res.vfs);
+      await openFile(target, res.files);
+    });
   });
 
-  tamperBtn.addEventListener("click", async () => {
-    const res = await rpc("tamperCasBlob");
-    if (!res.ok) {
-      showBanner(res.message || tr("needInstallCas"), "warn");
-      return;
-    }
-    renderFileTree(res.files);
-    updateVfsStatus(res.vfs);
-    showBanner(tr("tamperedCas", { path: res.tamperedPath }), "warn");
-    cmdInput.value = "gdpm store verify";
+  tamperBtn.addEventListener("click", () => {
+    runExclusive(async () => {
+      const res = await rpc("tamperCasBlob");
+      if (!res.ok) {
+        showBanner(res.message || tr("needInstallCas"), "warn");
+        return;
+      }
+      renderFileTree(res.files);
+      updateVfsStatus(res.vfs);
+      showBanner(tr("tamperedCas", { path: res.tamperedPath }), "warn");
+      cmdInput.value = "gdpm store verify";
+    });
   });
 
   if (vfsBackendSelect) {
-    vfsBackendSelect.addEventListener("change", async () => {
-      const mode = vfsBackendSelect.value === "memfs" ? "memfs" : "opfs";
-      const res = await rpc("vfsSwitchBackend", { mode });
-      renderFileTree(res.files);
-      updateVfsStatus(res.vfs);
-      showBanner(tr("switchedBackend", { backend: res.vfs.backend }), "warn");
+    vfsBackendSelect.addEventListener("change", () => {
+      runExclusive(async () => {
+        const mode = vfsBackendSelect.value === "memfs" ? "memfs" : "opfs";
+        const res = await rpc("vfsSwitchBackend", { mode });
+        renderFileTree(res.files);
+        updateVfsStatus(res.vfs);
+        showBanner(tr("switchedBackend", { backend: res.vfs.backend }), "warn");
+      });
     });
   }
 
   if (vfsSyncBtn) {
-    vfsSyncBtn.addEventListener("click", async () => {
-      const res = await rpc("vfsSync");
-      renderFileTree(res.files);
-      updateVfsStatus(res.vfs);
-      showBanner(tr("syncedOpfs", { files: res.vfs.opfsFiles, ms: res.vfs.lastSyncMs }), "warn");
+    vfsSyncBtn.addEventListener("click", () => {
+      runExclusive(async () => {
+        const res = await rpc("vfsSync");
+        renderFileTree(res.files);
+        updateVfsStatus(res.vfs);
+        showBanner(tr("syncedOpfs", { files: res.vfs.opfsFiles, ms: res.vfs.lastSyncMs }), "warn");
+      });
     });
   }
 
   if (vfsClearBtn) {
-    vfsClearBtn.addEventListener("click", async () => {
-      const res = await rpc("vfsWipeOpfs", { files: currentScenario.files });
-      renderFileTree(res.files);
-      updateVfsStatus(res.vfs);
-      await openFile(Object.keys(currentScenario.files)[0] || "/workspace/godot.json");
-      showBanner(tr("clearedOpfs"), "warn");
+    vfsClearBtn.addEventListener("click", () => {
+      runExclusive(async () => {
+        const res = await rpc("vfsWipeOpfs", { files: currentScenario.files });
+        renderFileTree(res.files);
+        updateVfsStatus(res.vfs);
+        await openFile(Object.keys(currentScenario.files)[0] || "/workspace/godot.json", res.files);
+        showBanner(tr("clearedOpfs"), "warn");
+      });
     });
   }
 
   resetBtn.addEventListener("click", () => {
-    hideBanner();
-    applyScenario(currentScenario).then(() => executeCurrent()).catch((err) => showBanner(err.message, "danger"));
-  });
-
-  shareBtn.addEventListener("click", async () => {
-    const snap = await rpc("listFiles");
-    const workspaceFiles = {};
-    for (const item of snap.files.workspace || []) {
-      if (item.path.startsWith("/workspace/") && !item.path.endsWith(".zip") && item.size < 16384) {
-        const readRes = await rpc("readFile", { path: item.path });
-        if (!readRes.binary) workspaceFiles[item.path] = readRes.content;
-      }
-    }
-    const hash = encodeStateHash({
-      scenario: currentScenario.id,
-      hostGodot: hostGodotInput.value.trim() || "4.7.2",
-      hostFlavor: hostFlavorSelect.value,
-      command: cmdInput.value.trim(),
-      files: workspaceFiles,
+    runExclusive(async () => {
+      hideBanner();
+      await applyScenario(currentScenario);
+      await executeCurrentCore();
     });
-    history.replaceState(null, "", hash);
-    if (navigator.clipboard) {
-      navigator.clipboard.writeText(window.location.href).catch(() => {});
-    }
-    showBanner(tr("shareCopied"), "warn");
   });
 
-  copyJsonBtn.addEventListener("click", () => {
-    if (!lastEnvelope || !navigator.clipboard) return;
-    navigator.clipboard.writeText(JSON.stringify(lastEnvelope, null, 2)).catch(() => {});
-    copyJsonBtn.textContent = tr("copied");
-    setTimeout(() => {
+  shareBtn.addEventListener("click", () => {
+    runExclusive(async () => {
+      await saveActiveEditorIfDirty();
+      const snap = await rpc("listFiles");
+      const workspaceFiles = {};
+      for (const item of snap.files.workspace || []) {
+        if (
+          item.path.startsWith("/workspace/") &&
+          !item.path.startsWith("/workspace/addons/") &&
+          !item.path.endsWith(".zip") &&
+          item.size < 16384
+        ) {
+          const readRes = await rpc("readFile", { path: item.path });
+          if (readRes.ok && !readRes.binary) workspaceFiles[item.path] = readRes.content;
+        }
+      }
+      const encoded = encodeStateHash({
+        scenario: currentScenario.id,
+        hostGodot: hostGodotInput.value.trim() || "4.7.2",
+        hostFlavor: ALLOWED_FLAVORS.has(hostFlavorSelect.value) ? hostFlavorSelect.value : "standard",
+        command: cmdInput.value.trim(),
+        files: workspaceFiles,
+      });
+      if (encoded.error) {
+        showBanner(encoded.error, "warn");
+        return;
+      }
+      history.replaceState(null, "", encoded.hash);
+      let copied = false;
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+          await navigator.clipboard.writeText(window.location.href);
+          copied = true;
+        } catch {
+          copied = false;
+        }
+      }
+      showBanner(copied ? tr("shareCopied") : tr("shareUpdatedOnly"), "warn");
+    });
+  });
+
+  copyJsonBtn.addEventListener("click", async () => {
+    if (!lastEnvelope || !navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+      copyJsonBtn.textContent = tr("copyFailed");
+      return;
+    }
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(lastEnvelope, null, 2));
+      copied = true;
+    } catch {
+      copied = false;
+    }
+    copyJsonBtn.textContent = copied ? tr("copied") : tr("copyFailed");
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
       copyJsonBtn.textContent = tr("copyJson");
     }, 1200);
   });
