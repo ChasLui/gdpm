@@ -1,0 +1,55 @@
+{
+  "worktree": {
+    "setup": [
+      "python3 scripts/install_git_hooks.py",
+      "python3 scripts/paseo_run.py py scripts/verify_local.py --build-only"
+    ]
+  },
+  "scripts": {
+    "build": {
+      "command": "python3 scripts/paseo_run.py py scripts/verify_local.py --build-only"
+    },
+    "verify:static": {
+      "command": "python3 scripts/paseo_run.py py scripts/verify_local.py --static-only"
+    },
+    "verify:release": {
+      "command": "python3 scripts/paseo_run.py py scripts/verify_local.py --skip-asan"
+    },
+    "verify": {
+      "command": "python3 scripts/paseo_run.py py scripts/verify_local.py"
+    },
+    "test:hardening": {
+      "command": "python3 scripts/paseo_run.py py tests/test_hardening.py"
+    },
+    "test:wasm": {
+      "command": "python3 scripts/paseo_run.py test-wasm"
+    },
+    "lint": {
+      "command": "python3 scripts/paseo_run.py lint"
+    },
+    "docs:sync": {
+      "command": "python3 scripts/paseo_run.py docs-sync"
+    },
+    "doctor": {
+      "command": "python3 scripts/paseo_run.py py scripts/doctor_agents.py --portable --json"
+    },
+    "pages:preview": {
+      "type": "service",
+      "command": "python3 scripts/paseo_run.py pages-preview"
+    }
+  },
+  "metadataGeneration": {
+    "title": {
+      "instructions": "使用简体中文撰写简短、准确的任务标题，保留技术术语、模块名、测试编号和代码标识符原文（例如 core_cpp、paseo.json、opfs-vfs.js、T85-T92）。"
+    },
+    "branchName": {
+      "instructions": "使用简短的小写英文 kebab-case 分支名，按改动类型添加 feat/、fix/、refactor/、perf/、docs/、test/、ci/ 或 chore/ 前缀（例如 feat/paseo-project-config），保留有意义的 issue 或 PR 编号。"
+    },
+    "commitMessage": {
+      "instructions": "严格遵循 .githooks/commit-msg 校验的 Conventional Commits 格式 <type>(<scope>): <中文说明>，type 限于 feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert，可选 scope 仅用小写字母数字及 ._/-，总长不超过 120 字符且不加句末标点；简洁描述改动并保留必要技术标识。"
+    },
+    "pullRequest": {
+      "instructions": "PR 标题严格遵循 .github/workflows/pr-governance.yml 的 Conventional Commits 格式 <type>(<scope>): <简洁中文概述>（type 限于 feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert，不超过 120 字符）；正文使用简体中文说明背景、核心变更、不变量影响及实际执行的验证命令与结果（如 python3 scripts/verify_local.py），未执行的检查须显式标注。"
+    }
+  }
+}
