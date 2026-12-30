@@ -3,14 +3,34 @@
   "$id": "urn:gdpm:schema:v1:registry-index",
   "title": "gdpm Static Registry Root Index (index.json)",
   "type": "object",
+  "additionalProperties": false,
   "required": ["index_version", "name", "layout", "packages"],
   "properties": {
     "index_version": { "const": 1 },
     "name": { "type": "string", "minLength": 1 },
-    "generated_at": { "type": "string" },
+    "generated_at": { "type": "string", "format": "date-time" },
     "layout": { "type": "string", "enum": ["inline", "sharded"] },
-    "packages_path_template": { "type": "string" },
-    "packages": { "type": "object" },
-    "package_details": { "type": "object" }
-  }
+    "packages_path_template": { "type": "string", "minLength": 1 },
+    "packages": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "latest": { "type": "string" },
+          "description": { "type": "string" },
+          "godot_versions": { "type": "string" },
+          "bridge_source": { "type": "string" },
+          "tags": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "package_details": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+      "additionalProperties": { "$ref": "urn:gdpm:schema:v1:registry-package" }
+    }
+  },
+  "if": { "properties": { "layout": { "const": "sharded" } }, "required": ["layout"] },
+  "then": { "required": ["packages_path_template"] }
 }
