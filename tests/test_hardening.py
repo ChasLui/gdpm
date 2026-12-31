@@ -1168,6 +1168,26 @@ def test_t92_guard_hook_and_hygiene_hardening():
     )
     assert sync_proc.returncode == 0, f"sync_embedded_schemas --check failed:\n{sync_proc.stdout}\n{sync_proc.stderr}"
 
+    import verify_local  # noqa: E402
+
+    live_worker = (REPO / "web" / "playground" / "worker.js").read_text(encoding="utf-8")
+    assert verify_local._audit_worker_wasm_ownership_and_registry(live_worker) == []
+    bad_df_worker = (
+        "const resPtr = wasmModule._gdpm_wasm_exec_with_config(cfgPtr, reqPtr);\n"
+        "wasmModule._gdpm_wasm_free(resPtr);\n"
+        "const idx = { package_details: {} };\n"
+        "writeTextFile('/registry/index.json', '{}');\n"
+    )
+    df_issues = verify_local._audit_worker_wasm_ownership_and_registry(bad_df_worker)
+    assert any("double-free" in item for item in df_issues), df_issues
+    bad_dep_worker = (
+        'const idx = { package_details: { a: { versions: { "1.0.0": { '
+        'dependencies: { b: { source: "registry", version: "^1.0.0" } } } } } } };\n'
+        "writeTextFile('/registry/index.json', '{}');\n"
+    )
+    dep_issues = verify_local._audit_worker_wasm_ownership_and_registry(bad_dep_worker)
+    assert any("package_details" in item and "dependencies" in item for item in dep_issues), dep_issues
+
     print("[PASS] T92: agent_guard_hook, pre-commit real-after-dummy secret & embedded schema sync")
 
 

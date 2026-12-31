@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -50,9 +51,36 @@ def _audit_without_pyyaml() -> None:
             sys.modules["yaml"] = prev_yaml_mod
 
 
+def _audit_worker_wasm_ownership_and_registry(worker_text: str) -> list[str]:
+    issues: list[str] = []
+    assign_pat = re.compile(r"\b(\w+)\s*=\s*[^;\n]*_gdpm_wasm_exec(?:_with_config)?\s*\(")
+    for match in assign_pat.finditer(worker_text):
+        var_name = match.group(1)
+        if re.search(rf"_gdpm_wasm_free\s*\(\s*{re.escape(var_name)}\s*\)", worker_text):
+            issues.append(
+                f"web/playground/worker.js: forbidden _gdpm_wasm_free({var_name}) double-free on static WASM result buffer"
+            )
+    pd_start = worker_text.find("package_details:")
+    if pd_start == -1:
+        issues.append("web/playground/worker.js: missing package_details block")
+    else:
+        pd_end = worker_text.find("writeTextFile(", pd_start)
+        pd_block = worker_text[pd_start:pd_end] if pd_end != -1 else worker_text[pd_start:]
+        if re.search(r"dependencies\s*:\s*\{[^}]*source\s*:", pd_block, re.DOTALL):
+            issues.append(
+                "web/playground/worker.js: package_details dependencies must use SemVer strings, not object form"
+            )
+    return issues
+
+
 def _audit_cross_platform_and_structural_contracts() -> None:
     self_tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=__file__)
-    guarded_funcs = {"static_audit", "_audit_without_pyyaml", "_audit_cross_platform_and_structural_contracts"}
+    guarded_funcs = {
+        "static_audit",
+        "_audit_without_pyyaml",
+        "_audit_worker_wasm_ownership_and_registry",
+        "_audit_cross_platform_and_structural_contracts",
+    }
     found_funcs = set()
     for node in ast.walk(self_tree):
         if isinstance(node, ast.FunctionDef) and node.name in guarded_funcs:
@@ -129,6 +157,74 @@ def _audit_cross_platform_and_structural_contracts() -> None:
     release_wf_txt = (REPO / ".github/workflows/release.yml").read_text(encoding="utf-8")
     for token in ("windows-x86_64", "latest=false", "pattern: gdpm-dist-*", "*.zip"):
         require(token in release_wf_txt, f"Missing '{token}' in .github/workflows/release.yml")
+
+    worker_txt = (REPO / "web/playground/worker.js").read_text(encoding="utf-8")
+    worker_issues = _audit_worker_wasm_ownership_and_registry(worker_txt)
+    require(not worker_issues, "\n".join(worker_issues))
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        for js_rel in (
+            "web/playground/worker.js",
+            "web/playground/playground.js",
+            "web/playground/opfs-vfs.js",
+            "web/site/site.js",
+        ):
+            js_path = REPO / js_rel
+            if js_path.is_file():
+                chk = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True, timeout=15)
+                require(chk.returncode == 0, f"node --check failed for {js_rel}:\n{chk.stderr or chk.stdout}")
+
+    canonical_reg_url = "https://raw.githubusercontent.com/ChasLui/gdpm-registry/main/index.json"
+    for consumer_rel in (
+        "core_cpp/src/engine_internal.hpp",
+        "addons/gdpm/cli.gd",
+        "web/playground/worker.js",
+        "scripts/check_live_registry.py",
+    ):
+        c_txt = (REPO / consumer_rel).read_text(encoding="utf-8")
+        require(canonical_reg_url in c_txt, f"Missing canonical community registry URL in {consumer_rel}")
+
+    smoke_wf_txt = (REPO / ".github/workflows/registry-smoke.yml").read_text(encoding="utf-8")
+    for token in (
+        "actions/checkout@",
+        "timeout-minutes:",
+        "contents: read",
+        "scripts/verify_local.py --build-only",
+        "scripts/check_live_registry.py --gdpm-bin build/gdpm",
+    ):
+        require(token in smoke_wf_txt, f"Missing '{token}' in .github/workflows/registry-smoke.yml")
+
+    live_smoke_path = REPO / "scripts/check_live_registry.py"
+    live_smoke_tree = ast.parse(live_smoke_path.read_text(encoding="utf-8"), filename=str(live_smoke_path))
+    for node in ast.walk(live_smoke_tree):
+        require(
+            not isinstance(node, ast.Assert),
+            f"Bare assert forbidden in scripts/check_live_registry.py (line {getattr(node, 'lineno', '?')})",
+        )
+
+    shared_cli_flags = (
+        "--tag",
+        "--source",
+        "--compatible",
+        "--no-default-registry",
+        "--host-godot-version",
+        "--host-engine-flavor",
+        "--fields",
+        "--limit",
+        "--cursor",
+        "--dry-run",
+        "--offline",
+        "--exact",
+    )
+    for cli_rel in (
+        "core_cpp/targets/cli_native/main.cpp",
+        "addons/gdpm/cli.gd",
+        "web/playground/playground.js",
+    ):
+        cli_txt = (REPO / cli_rel).read_text(encoding="utf-8")
+        for flag in shared_cli_flags:
+            require(f'"{flag}"' in cli_txt, f"CLI flag parity missing '{flag}' in {cli_rel}")
 
 
 def static_audit():
