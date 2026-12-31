@@ -316,7 +316,7 @@
       if (opfsOpt) opfsOpt.disabled = !vfsStats.opfsSupported;
     }
     if (vfsSyncBtn) vfsSyncBtn.disabled = !isOpfs;
-    if (vfsClearBtn) vfsClearBtn.disabled = !vfsStats.opfsSupported;
+    if (vfsClearBtn) vfsClearBtn.disabled = !vfsStats.opfsSupported && Boolean(wasmReady);
     renderVfsPanel(vfsStats);
   }
 
@@ -427,7 +427,7 @@
         bytes[idx] = binary.charCodeAt(idx);
       }
       const parsed = JSON.parse(new TextDecoder("utf-8").decode(bytes));
-      return parsed && typeof parsed === "object" ? parsed : null;
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
     } catch {
       return null;
     }
@@ -437,6 +437,7 @@
     const tokens = [];
     let current = "";
     let quote = "";
+    let hasToken = false;
     for (let idx = 0; idx < rawText.length; idx += 1) {
       const ch = rawText[idx];
       if (quote) {
@@ -447,19 +448,22 @@
         }
       } else if (ch === '"' || ch === "'") {
         quote = ch;
+        hasToken = true;
       } else if (/\s/.test(ch)) {
-        if (current) {
+        if (hasToken) {
           tokens.push(current);
           current = "";
+          hasToken = false;
         }
       } else {
         current += ch;
+        hasToken = true;
       }
     }
     if (quote) {
       return { error: tr("unclosedQuote") };
     }
-    if (current) tokens.push(current);
+    if (hasToken) tokens.push(current);
     return { tokens };
   }
 
@@ -584,9 +588,19 @@
         if (!/^\d+$/.test(val)) {
           return { error: tr("invalidIntFlag", { flag: tok, val }) };
         }
-        req[intFlags[tok]] = Number(val);
+        const parsedNum = Number(val);
+        if (!Number.isSafeInteger(parsedNum)) {
+          return { error: tr("invalidIntFlag", { flag: tok, val }) };
+        }
+        req[intFlags[tok]] = parsedNum;
       } else if (Object.prototype.hasOwnProperty.call(boolFlags, tok)) {
-        req[boolFlags[tok]] = true;
+        if (inlineVal !== null) {
+          if (inlineVal === "true" || inlineVal === "1") req[boolFlags[tok]] = true;
+          else if (inlineVal === "false" || inlineVal === "0") req[boolFlags[tok]] = false;
+          else return { error: tr("unknownFlag", { flag: `${tok}=${inlineVal}` }) };
+        } else {
+          req[boolFlags[tok]] = true;
+        }
       } else if (tok.startsWith("-")) {
         return { error: tr("unknownFlag", { flag: tok }) };
       } else {
@@ -857,7 +871,10 @@
           btn.appendChild(nameSpan);
           btn.appendChild(sizeSpan);
           btn.addEventListener("click", () => {
-            openFile(item.path).catch((err) => showBanner(err.message, "danger"));
+            runExclusive(async () => {
+              await saveActiveEditorIfDirty();
+              await openFile(item.path);
+            });
           });
           section.appendChild(btn);
         });
@@ -1018,47 +1035,72 @@
         entry.resolve(data);
       }
     };
-    worker.onerror = (event) => {
+    const resetWorkerOnCrash = (errMsg) => {
+      wasmReady = false;
+      busy = false;
+      if (worker) {
+        try {
+          worker.terminate();
+        } catch {
+        }
+        worker = null;
+      }
       setStatus("error", tr("wasmUnavailable"));
       showBanner(tr("wasmLoadError"), "danger");
-      const crashError = new Error((event && event.message) || tr("workerCrashed"));
+      const crashError = new Error(errMsg || tr("workerCrashed"));
       for (const entry of pending.values()) {
         entry.reject(crashError);
       }
       pending.clear();
+      if (vfsClearBtn) vfsClearBtn.disabled = false;
+    };
+    worker.onerror = (event) => {
+      resetWorkerOnCrash(event && event.message);
+    };
+    worker.onmessageerror = () => {
+      resetWorkerOnCrash(tr("workerCrashed"));
     };
 
     try {
-      const initialFiles = (shared && shared.files && typeof shared.files === "object") ? shared.files : currentScenario.files;
+      const initialFiles = (shared && shared.files && typeof shared.files === "object" && !Array.isArray(shared.files)) ? shared.files : currentScenario.files;
       const info = await rpc("init", {
         files: initialFiles,
         forceSeed: Boolean(shared),
         vfsMode: "opfs",
       });
       wasmReady = true;
-      setStatus("ready", tr("wasmReady", { v: info.coreVersion, abi: info.abiVersion }));
-      renderFileTree(info.files);
-      updateVfsStatus(info.vfs);
-      scenarioSelect.value = currentScenario.id;
-      hostGodotInput.value = (shared && shared.hostGodot) ? String(shared.hostGodot) : currentScenario.hostGodot;
-      hostFlavorSelect.value = (shared && ALLOWED_FLAVORS.has(shared.hostFlavor)) ? shared.hostFlavor : currentScenario.hostFlavor;
-      cmdInput.value = (shared && shared.command) ? String(shared.command) : currentScenario.command;
-      renderQuickCommands(currentScenario.quickCmds);
-      if (info.hydratedFromOpfs) {
-        showBanner(tr("restoredOpfs"), "warn");
-        await openFile("/workspace/godot.json", info.files);
-      } else {
-        await openFile(Object.keys(initialFiles)[0] || "/workspace/godot.json", info.files);
-        await executeCurrentCore();
+      busy = true;
+      try {
+        setStatus("ready", tr("wasmReady", { v: info.coreVersion, abi: info.abiVersion }));
+        renderFileTree(info.files);
+        updateVfsStatus(info.vfs);
+        scenarioSelect.value = currentScenario.id;
+        hostGodotInput.value = (shared && shared.hostGodot) ? String(shared.hostGodot) : currentScenario.hostGodot;
+        hostFlavorSelect.value = (shared && ALLOWED_FLAVORS.has(shared.hostFlavor)) ? shared.hostFlavor : currentScenario.hostFlavor;
+        cmdInput.value = (shared && shared.command) ? String(shared.command) : currentScenario.command;
+        renderQuickCommands(currentScenario.quickCmds);
+        if (info.hydratedFromOpfs) {
+          showBanner(tr("restoredOpfs"), "warn");
+          await openFile("/workspace/godot.json", info.files);
+        } else {
+          await openFile(Object.keys(initialFiles)[0] || "/workspace/godot.json", info.files);
+          await executeCurrentCore();
+        }
+      } finally {
+        busy = false;
       }
     } catch (error) {
       setStatus("error", tr("wasmUnavailable"));
       showBanner(tr("wasmInitError", { msg: error.message }), "danger");
+      if (vfsClearBtn) vfsClearBtn.disabled = false;
     }
   }
 
   editorTextarea.addEventListener("input", () => {
-    if (!activeReadOnly) editorDirty = true;
+    if (!activeReadOnly) {
+      editorDirty = true;
+      editorSize.textContent = formatBytes(new TextEncoder().encode(editorTextarea.value).length);
+    }
   });
 
   tabButtons.forEach((btn) => {
@@ -1074,10 +1116,20 @@
   });
 
   scenarioSelect.addEventListener("change", () => {
+    const requestedId = scenarioSelect.value;
+    if (!wasmReady || busy) {
+      scenarioSelect.value = currentScenario.id;
+      return;
+    }
     runExclusive(async () => {
-      const matched = SCENARIOS.find((item) => item.id === scenarioSelect.value) || SCENARIOS[0];
-      await applyScenario(matched);
-      await executeCurrentCore();
+      const matched = SCENARIOS.find((item) => item.id === requestedId) || SCENARIOS[0];
+      try {
+        await applyScenario(matched);
+        await executeCurrentCore();
+      } catch (err) {
+        scenarioSelect.value = currentScenario.id;
+        throw err;
+      }
     });
   });
 
@@ -1145,7 +1197,8 @@
       const rawName = window.prompt(tr("newFilePrompt"), "override.json");
       if (!rawName) return;
       const clean = rawName.trim().replace(/^\/+/, "");
-      if (!clean || clean.includes("..") || clean.includes("\\")) {
+      const segs = clean.split("/");
+      if (!clean || clean.includes("\\") || segs.some((s) => !s || s === "." || s === "..")) {
         showBanner(tr("invalidRelFile"), "danger");
         return;
       }
@@ -1196,6 +1249,22 @@
 
   if (vfsClearBtn) {
     vfsClearBtn.addEventListener("click", () => {
+      if (!wasmReady) {
+        (async () => {
+          try {
+            if (navigator.storage && typeof navigator.storage.getDirectory === "function") {
+              const root = await navigator.storage.getDirectory();
+              await root.removeEntry("gdpm-playground-v1", { recursive: true });
+            }
+            showBanner(tr("clearedOpfs"), "warn");
+          } catch (err) {
+            if (err && err.name !== "NotFoundError") {
+              showBanner(err.message || String(err), "danger");
+            }
+          }
+        })();
+        return;
+      }
       runExclusive(async () => {
         const res = await rpc("vfsWipeOpfs", { files: currentScenario.files });
         renderFileTree(res.files);
@@ -1258,6 +1327,10 @@
   copyJsonBtn.addEventListener("click", async () => {
     if (!lastEnvelope || !navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
       copyJsonBtn.textContent = tr("copyFailed");
+      if (copyTimer) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => {
+        copyJsonBtn.textContent = tr("copyJson");
+      }, 1200);
       return;
     }
     let copied = false;

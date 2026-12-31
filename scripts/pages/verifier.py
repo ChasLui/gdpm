@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import html
+import html.parser
 import json
 import re
 import urllib.parse
@@ -37,10 +39,85 @@ REQUIRED_SITE_FILES = (
     "assets/favicon.svg",
 )
 
-HTML_REF_PATTERN = re.compile(r'\b(?:href|src)="([^"]+)"')
-HTML_ID_PATTERN = re.compile(r'\bid="([^"]+)"')
 PLACEHOLDER_LEAK_RE = re.compile(r"\x00|PH\d+\x00")
-UNSAFE_URI_ATTR_RE = re.compile(r'\b(?:href|src)\s*=\s*"\s*(?:javascript|data|vbscript):', re.IGNORECASE)
+CONTROL_AND_WS_RE = re.compile(r"[\x00-\x20\x7f]+")
+UNSAFE_URI_RE = re.compile(r"^(?:javascript|data|vbscript):", re.IGNORECASE)
+URI_ATTRS = frozenset({"href", "src", "action", "formaction", "xlink:href", "poster"})
+
+
+class _SiteSecurityParser(html.parser.HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.refs: list[str] = []
+        self.ids: list[str] = []
+        self.duplicate_ids: list[str] = []
+        self.seen_ids: set[str] = set()
+        self.security_issues: list[str] = []
+        self._in_script = False
+        self._script_has_src = False
+        self._script_buf: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        has_src = False
+        for raw_name, raw_val in attrs:
+            name_l = raw_name.lower()
+            val = raw_val or ""
+            if name_l.startswith("on"):
+                self.security_issues.append(f"forbidden event handler attribute '{name_l}' on <{tag_l}>")
+            if name_l == "srcdoc":
+                self.security_issues.append(f"forbidden 'srcdoc' attribute on <{tag_l}>")
+            if name_l == "id" and val:
+                if val in self.seen_ids:
+                    self.duplicate_ids.append(val)
+                self.seen_ids.add(val)
+                self.ids.append(val)
+            if name_l in URI_ATTRS:
+                cleaned = CONTROL_AND_WS_RE.sub("", val)
+                if UNSAFE_URI_RE.match(cleaned):
+                    self.security_issues.append(f"unsafe URI scheme in '{name_l}' on <{tag_l}>")
+                if name_l in ("href", "src"):
+                    self.refs.append(val)
+                if name_l == "src" and cleaned:
+                    has_src = True
+        if tag_l == "script":
+            self._in_script = True
+            self._script_has_src = has_src
+            self._script_buf = []
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if tag.lower() == "script":
+            self.handle_endtag(tag)
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script:
+            self._script_buf.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script" and self._in_script:
+            body = "".join(self._script_buf).strip()
+            if body and not self._script_has_src:
+                self.security_issues.append("forbidden inline <script> body")
+            self._in_script = False
+            self._script_has_src = False
+            self._script_buf = []
+
+
+def _resolve_site_target(out_dir: Path, html_path: Path, base_prefix: str, decoded_ref: str) -> tuple[Path | None, str, str]:
+    no_frag, raw_frag = (decoded_ref.split("#", 1) if "#" in decoded_ref else (decoded_ref, ""))
+    path_part = no_frag.split("?", 1)[0]
+    fragment = urllib.parse.unquote(raw_frag)
+    if not path_part:
+        return html_path.resolve(), path_part, fragment
+    if path_part.startswith(base_prefix):
+        rel_from_root = urllib.parse.unquote(path_part[len(base_prefix) :])
+        target = (out_dir / rel_from_root).resolve()
+    else:
+        target = (html_path.parent / urllib.parse.unquote(path_part)).resolve()
+    if path_part.endswith("/") and target.is_dir():
+        target = (target / "index.html").resolve()
+    return target, path_part, fragment
 
 
 def verify_built_site(out_dir: Path, repo_root: Path, require_wasm: bool = False) -> list[str]:
@@ -54,6 +131,7 @@ def verify_built_site(out_dir: Path, repo_root: Path, require_wasm: bool = False
 
     wasm_bin = out_dir / "playground" / "wasm" / "gdpm.wasm"
     wasm_js = out_dir / "playground" / "wasm" / "gdpm.js"
+    wasm_manifest = out_dir / "playground" / "wasm" / "manifest.json"
     if require_wasm or wasm_bin.exists() or wasm_js.exists():
         if not wasm_bin.is_file():
             violations.append("missing WASM binary: playground/wasm/gdpm.wasm")
@@ -63,6 +141,23 @@ def verify_built_site(out_dir: Path, repo_root: Path, require_wasm: bool = False
                 violations.append("invalid WASM binary header or size: playground/wasm/gdpm.wasm")
         if not wasm_js.is_file():
             violations.append("missing WASM glue script: playground/wasm/gdpm.js")
+        if wasm_manifest.is_file():
+            try:
+                mdata = json.loads(wasm_manifest.read_text(encoding="utf-8"))
+                if wasm_bin.is_file():
+                    actual_wasm_sha = hashlib.sha256(wasm_bin.read_bytes()).hexdigest()
+                    if mdata.get("wasm_sha256") and mdata["wasm_sha256"] != actual_wasm_sha:
+                        violations.append("playground/wasm/manifest.json wasm_sha256 mismatch")
+                    if mdata.get("wasm_bytes") is not None and int(mdata["wasm_bytes"]) != wasm_bin.stat().st_size:
+                        violations.append("playground/wasm/manifest.json wasm_bytes mismatch")
+                if wasm_js.is_file():
+                    actual_js_sha = hashlib.sha256(wasm_js.read_bytes()).hexdigest()
+                    if mdata.get("js_sha256") and mdata["js_sha256"] != actual_js_sha:
+                        violations.append("playground/wasm/manifest.json js_sha256 mismatch")
+                    if mdata.get("js_bytes") is not None and int(mdata["js_bytes"]) != wasm_js.stat().st_size:
+                        violations.append("playground/wasm/manifest.json js_bytes mismatch")
+            except (json.JSONDecodeError, ValueError, TypeError) as error:
+                violations.append(f"playground/wasm/manifest.json invalid: {error}")
 
     repo_schemas = sorted((repo_root / "schemas" / "v1").glob("*.schema.json"))
     if len(repo_schemas) != 7:
@@ -73,16 +168,6 @@ def verify_built_site(out_dir: Path, repo_root: Path, require_wasm: bool = False
             violations.append(f"missing mirrored schema: schemas/v1/{schema_path.name}")
         elif copied.read_bytes() != schema_path.read_bytes():
             violations.append(f"mirrored schema drift: schemas/v1/{schema_path.name}")
-
-    for search_rel in ("search-index.json", "zh-CN/search-index.json"):
-        search_index_path = out_dir / search_rel
-        if search_index_path.is_file():
-            try:
-                search_data = json.loads(search_index_path.read_text(encoding="utf-8"))
-                if not isinstance(search_data, list) or not search_data:
-                    violations.append(f"{search_rel} must be a non-empty JSON array")
-            except json.JSONDecodeError as error:
-                violations.append(f"{search_rel} invalid JSON: {error}")
 
     base_prefix = "/"
     ssot_path = out_dir / "api" / "ssot.json"
@@ -108,26 +193,35 @@ def verify_built_site(out_dir: Path, repo_root: Path, require_wasm: bool = False
             violations.append(f"api/ssot.json invalid JSON: {error}")
 
     html_files = sorted(out_dir.rglob("*.html"))
+    parsed_by_file: dict[Path, _SiteSecurityParser] = {}
     ids_by_file: dict[Path, set[str]] = {}
     for html_path in html_files:
         content = html_path.read_text(encoding="utf-8")
-        ids_by_file[html_path.resolve()] = set(HTML_ID_PATTERN.findall(content))
+        parser = _SiteSecurityParser()
+        parser.feed(content)
+        parser.close()
+        resolved = html_path.resolve()
+        parsed_by_file[resolved] = parser
+        ids_by_file[resolved] = set(parser.ids)
 
     for html_path in html_files:
         rel_html = html_path.relative_to(out_dir).as_posix()
         content = html_path.read_text(encoding="utf-8")
+        parser = parsed_by_file[html_path.resolve()]
         if PLACEHOLDER_LEAK_RE.search(content):
             violations.append(f"{rel_html}: contains NUL byte or unexpanded placeholder remnant")
-        if UNSAFE_URI_ATTR_RE.search(content):
-            violations.append(f"{rel_html}: contains unsafe URI scheme in href/src attribute")
+        for issue in parser.security_issues:
+            violations.append(f"{rel_html}: {issue}")
+        for dup_id in sorted(set(parser.duplicate_ids)):
+            violations.append(f"{rel_html}: duplicate id '{dup_id}'")
         expected_lang = "zh-CN" if rel_html.startswith("zh-CN/") else "en"
         if f'<html lang="{expected_lang}">' not in content:
             violations.append(f"{rel_html}: missing expected <html lang=\"{expected_lang}\">")
         for hreflang in ("en", "zh-CN", "x-default"):
             if f'hreflang="{hreflang}"' not in content:
                 violations.append(f"{rel_html}: missing hreflang=\"{hreflang}\" alternate link")
-        for ref in HTML_REF_PATTERN.findall(content):
-            decoded_ref = html.unescape(ref).strip()
+        for ref in parser.refs:
+            decoded_ref = ref.strip()
             if not decoded_ref or decoded_ref.startswith(("http://", "https://", "mailto:")):
                 continue
             if decoded_ref.startswith("#"):
@@ -135,16 +229,9 @@ def verify_built_site(out_dir: Path, repo_root: Path, require_wasm: bool = False
                 if fragment and fragment not in ids_by_file.get(html_path.resolve(), set()):
                     violations.append(f"{rel_html}: missing local anchor '#{fragment}'")
                 continue
-            if "#" in decoded_ref:
-                path_part, raw_frag = decoded_ref.split("#", 1)
-                fragment = urllib.parse.unquote(raw_frag)
-            else:
-                path_part, fragment = decoded_ref, ""
-            if path_part.startswith(base_prefix):
-                rel_from_root = urllib.parse.unquote(path_part[len(base_prefix):])
-                target = (out_dir / rel_from_root).resolve()
-            else:
-                target = (html_path.parent / urllib.parse.unquote(path_part)).resolve()
+            target, path_part, fragment = _resolve_site_target(out_dir, html_path, base_prefix, decoded_ref)
+            if target is None:
+                continue
             try:
                 target.relative_to(out_dir)
             except ValueError:
@@ -156,6 +243,27 @@ def verify_built_site(out_dir: Path, repo_root: Path, require_wasm: bool = False
             if fragment and target.suffix == ".html":
                 if fragment not in ids_by_file.get(target, set()):
                     violations.append(f"{rel_html}: broken fragment '#{fragment}' in {path_part}")
+
+    for search_rel in ("search-index.json", "zh-CN/search-index.json"):
+        search_index_path = out_dir / search_rel
+        if search_index_path.is_file():
+            try:
+                search_data = json.loads(search_index_path.read_text(encoding="utf-8"))
+                if not isinstance(search_data, list) or not search_data:
+                    violations.append(f"{search_rel} must be a non-empty JSON array")
+                else:
+                    for item in search_data:
+                        raw_p = str(item.get("path", "")) if isinstance(item, dict) else ""
+                        if not raw_p:
+                            violations.append(f"{search_rel}: entry missing path")
+                            continue
+                        target, _path_part, fragment = _resolve_site_target(out_dir, out_dir / "index.html", base_prefix, raw_p)
+                        if target is None or not target.is_file():
+                            violations.append(f"{search_rel}: broken entry path '{raw_p}'")
+                        elif fragment and target.suffix == ".html" and fragment not in ids_by_file.get(target, set()):
+                            violations.append(f"{search_rel}: broken entry fragment '{raw_p}'")
+            except json.JSONDecodeError as error:
+                violations.append(f"{search_rel} invalid JSON: {error}")
 
     text_suffixes = {".html", ".json", ".txt", ".xml", ".css", ".js", ".svg"}
     for asset_path in sorted(out_dir.rglob("*")):

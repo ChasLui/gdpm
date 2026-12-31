@@ -55,6 +55,8 @@ def build_repo_to_site_map(repo_root: Path) -> list[tuple[str, str, str]]:
         for doc_path in sorted(docs_dir.glob("*.md")):
             if doc_path.name == "README.md":
                 continue
+            if doc_path.name == "index.md":
+                raise ValueError("docs/index.md collides with docs/README.md -> docs/index.html")
             entries.append((f"docs/{doc_path.name}", f"docs/{doc_path.stem}.html", "Specifications"))
     adr_dir = docs_dir / "adr"
     if adr_dir.is_dir():
@@ -205,6 +207,8 @@ def build_site(
 ) -> dict[str, object]:
     repo_root = repo_root.resolve()
     out_dir = out_dir.resolve()
+    if out_dir == repo_root or out_dir in repo_root.parents:
+        raise ValueError(f"Refusing to overwrite repository root or ancestor: {out_dir}")
     normalized_base = base_url.rstrip("/")
     not_found_prefix = base_path_prefix(normalized_base)
 
@@ -222,6 +226,12 @@ def build_site(
     )
 
     map_entries = build_repo_to_site_map(repo_root)
+    for repo_rel, _base_site_rel, _category in map_entries:
+        candidate = repo_root / repo_rel
+        try:
+            candidate.resolve().relative_to(repo_root)
+        except ValueError as err:
+            raise ValueError(f"Markdown source escapes repo root via symlink: {repo_rel}") from err
     sitemap_base_paths = ["index.html", "playground/index.html", "errors/index.html", "schemas/index.html"] + [
         base_site_rel for _repo_rel, base_site_rel, _category in map_entries
     ]

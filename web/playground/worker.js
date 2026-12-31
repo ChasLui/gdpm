@@ -64,9 +64,19 @@ function ensureDir(dirPath, mode) {
   let current = "";
   for (const part of parts) {
     current += "/" + part;
+    let exists = false;
     try {
-      fsApi.stat(current);
-    } catch {
+      const st = statNoFollow(current);
+      if (!fsApi.isDir(st.mode)) {
+        throw new Error(`Path exists and is not a directory: ${current}`);
+      }
+      exists = true;
+    } catch (err) {
+      if (err && String(err.message || err).includes("not a directory")) {
+        throw err;
+      }
+    }
+    if (!exists) {
       fsApi.mkdir(current, mode === undefined ? 0o755 : mode);
     }
   }
@@ -147,25 +157,62 @@ function readTextSafe(rawPath) {
       return { ok: false, exists: false, binary: false, size: 0, content: "", error: "Target is not a regular file" };
     }
     const bytes = fsApi.readFile(filePath);
-    if (filePath.endsWith(".zip")) {
-      return { ok: true, exists: true, binary: true, size: bytes.length, content: `[Binary archive: ${bytes.length} bytes]` };
+    if (filePath.endsWith(".zip") || bytes.includes(0)) {
+      return { ok: true, exists: true, binary: true, size: bytes.length, content: `[Binary file: ${bytes.length} bytes]` };
     }
-    const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    let text;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      return { ok: true, exists: true, binary: true, size: bytes.length, content: `[Binary file: ${bytes.length} bytes]` };
+    }
     return { ok: true, exists: true, binary: false, size: bytes.length, content: text };
   } catch (error) {
     return { ok: false, exists: false, binary: false, size: 0, content: "", error: String(error) };
   }
 }
 
+function allocUtf8String(text) {
+  const byteLen = wasmModule.lengthBytesUTF8(text) + 1;
+  const ptr = wasmModule._gdpm_wasm_alloc(byteLen);
+  if (!ptr) {
+    throw new Error("WASM heap allocation failed");
+  }
+  wasmModule.stringToUTF8(text, ptr, byteLen);
+  return ptr;
+}
+
 function execCore(req, config) {
   const safeConfig = config || { host_engine_flavor: "standard", host_godot_version: "4.7.2" };
   const start = performance.now();
-  const raw = wasmModule.ccall(
-    "gdpm_wasm_exec_with_config",
-    "string",
-    ["string", "string"],
-    [JSON.stringify(safeConfig), JSON.stringify(req)]
-  );
+  let raw;
+  if (
+    typeof wasmModule._gdpm_wasm_alloc === "function" &&
+    typeof wasmModule._gdpm_wasm_free === "function" &&
+    typeof wasmModule._gdpm_wasm_exec_with_config === "function" &&
+    typeof wasmModule.lengthBytesUTF8 === "function" &&
+    typeof wasmModule.stringToUTF8 === "function" &&
+    typeof wasmModule.UTF8ToString === "function"
+  ) {
+    const cfgPtr = allocUtf8String(JSON.stringify(safeConfig));
+    const reqPtr = allocUtf8String(JSON.stringify(req));
+    let outPtr = 0;
+    try {
+      outPtr = wasmModule._gdpm_wasm_exec_with_config(cfgPtr, reqPtr);
+      raw = outPtr ? wasmModule.UTF8ToString(outPtr) : "";
+    } finally {
+      wasmModule._gdpm_wasm_free(cfgPtr);
+      wasmModule._gdpm_wasm_free(reqPtr);
+      if (outPtr) wasmModule._gdpm_wasm_free(outPtr);
+    }
+  } else {
+    raw = wasmModule.ccall(
+      "gdpm_wasm_exec_with_config",
+      "string",
+      ["string", "string"],
+      [JSON.stringify(safeConfig), JSON.stringify(req)]
+    );
+  }
   const elapsedMs = Math.max(0, Math.round((performance.now() - start) * 100) / 100);
   const parsed = JSON.parse(raw);
   if (!parsed || typeof parsed !== "object" || typeof parsed.ok !== "boolean") {
@@ -374,10 +421,25 @@ function clearMountContents(rootPath, rootMode) {
 function resetWorkspace(files) {
   clearMountContents(WORKSPACE_ROOT, 0o755);
   clearMountContents(STORE_ROOT, 0o700);
-  if (files && typeof files === "object") {
+  if (files && typeof files === "object" && !Array.isArray(files)) {
     for (const [filePath, content] of Object.entries(files)) {
       const safePath = normalizeWorkspacePath(filePath);
       if (safePath) {
+        const parts = safePath.split("/").filter(Boolean);
+        let cur = "";
+        for (let idx = 0; idx < parts.length - 1; idx += 1) {
+          cur += "/" + parts[idx];
+          try {
+            const st = statNoFollow(cur);
+            if (!fsApi.isDir(st.mode)) fsApi.unlink(cur);
+          } catch {
+          }
+        }
+        try {
+          const existing = statNoFollow(safePath);
+          if (fsApi.isDir(existing.mode)) removeTree(safePath);
+        } catch {
+        }
         writeTextFile(safePath, String(content));
       }
     }
@@ -420,17 +482,29 @@ async function handleMessage(event) {
       if (!wasmModule) {
         importScripts("./opfs-vfs.js");
         importScripts("./wasm/gdpm.js");
-        wasmModule = await createGdpmModule({
+        const nextMod = await createGdpmModule({
           locateFile: (fileName) => `./wasm/${fileName}`,
         });
-        fsApi = wasmModule.FS;
-        vfsController = createOpfsVfs(fsApi, { namespace: "gdpm-playground-v1" });
-        await vfsController.init(message.vfsMode || "opfs");
-        vfsController.mountPoint(WORKSPACE_ROOT, "workspace", 0o755);
-        vfsController.mountPoint(STORE_ROOT, "store", 0o700);
-        seedVirtualRegistry();
+        const nextFs = nextMod.FS;
+        const nextVfs = createOpfsVfs(nextFs, { namespace: "gdpm-playground-v1" });
+        await nextVfs.init(message.vfsMode || "opfs");
+        wasmModule = nextMod;
+        fsApi = nextFs;
+        vfsController = nextVfs;
+        try {
+          vfsController.mountPoint(WORKSPACE_ROOT, "workspace", 0o755);
+          vfsController.mountPoint(STORE_ROOT, "store", 0o700);
+          seedVirtualRegistry();
+          await vfsController.syncAll(true);
+        } catch (initErr) {
+          wasmModule = null;
+          fsApi = null;
+          vfsController = null;
+          throw initErr;
+        }
+      } else {
+        await vfsController.syncAll(true);
       }
-      await vfsController.syncAll(true);
       const shouldHydrate = !message.forceSeed && hasPersistedWorkspace();
       if (!shouldHydrate) {
         resetWorkspace(message.files);
@@ -521,6 +595,11 @@ async function handleMessage(event) {
 
     if (message.type === "vfsWipeOpfs") {
       await vfsController.wipeOpfs();
+      try {
+        fsApi.stat(`${REGISTRY_ROOT}/index.json`);
+      } catch {
+        seedVirtualRegistry();
+      }
       resetWorkspace(message.files);
       await vfsController.syncAll(false);
       self.postMessage({ id, ok: true, files: snapshotFiles(), vfs: await vfsController.getStats() });

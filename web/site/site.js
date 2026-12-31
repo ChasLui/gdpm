@@ -24,14 +24,18 @@
   }
 
   let mermaidApi = null;
+  let mermaidGen = 0;
   const mermaidNodes = Array.from(document.querySelectorAll("pre.mermaid"));
   mermaidNodes.forEach((node) => {
     node.dataset.mermaidSrc = node.textContent || "";
   });
   const renderMermaid = async () => {
     if (!mermaidApi || !mermaidNodes.length) return;
+    mermaidGen += 1;
+    const myGen = mermaidGen;
     const theme = root.getAttribute("data-theme") === "dark" ? "dark" : "neutral";
     mermaidApi.initialize({ startOnLoad: false, securityLevel: "strict", theme });
+    if (myGen !== mermaidGen) return;
     mermaidNodes.forEach((node) => {
       node.removeAttribute("data-processed");
       node.textContent = node.dataset.mermaidSrc || "";
@@ -77,6 +81,7 @@
 
   document.querySelectorAll(".lang-switch a[data-lang]").forEach((link) => {
     link.addEventListener("click", (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
       if (window.location.hash && link.href && !link.getAttribute("href").includes("#")) {
         e.preventDefault();
         window.location.href = link.getAttribute("href") + window.location.hash;
@@ -199,7 +204,9 @@
       const exitMode = errorExit ? errorExit.value : "all";
       let visible = 0;
       rows.forEach((row) => {
-        const text = (row.textContent || "").toLowerCase();
+        const clone = row.cloneNode(true);
+        clone.querySelectorAll(".copy-btn").forEach((b) => b.remove());
+        const text = (clone.textContent || "").toLowerCase();
         const isAuto = row.getAttribute("data-auto");
         const exitCode = row.getAttribute("data-exit");
         const match =
@@ -316,7 +323,7 @@
     const matched = items.filter((entry) => {
       if (activeCategory !== "all" && entry.category !== activeCategory) return false;
       if (!q) return true;
-      const hay = `${entry.title} ${entry.category} ${entry.summary} ${(entry.keywords || []).join(" ")}`.toLowerCase();
+      const hay = `${entry.title} ${entry.category} ${entry.category_label || ""} ${entry.summary} ${(entry.headings || []).join(" ")} ${(entry.keywords || []).join(" ")}`.toLowerCase();
       return hay.includes(q);
     }).slice(0, 24);
     searchResults.textContent = "";
@@ -356,7 +363,9 @@
 
   const openSearch = () => {
     if (!backdrop || !searchInput) return;
-    lastFocusedEl = document.activeElement;
+    if (!backdrop.classList.contains("open")) {
+      lastFocusedEl = document.activeElement;
+    }
     backdrop.classList.add("open");
     searchInput.focus();
     renderSearch().catch(() => {});
@@ -386,7 +395,9 @@
         syncActiveItem();
       } else if (e.key === "Enter" && activeResultIndex >= 0 && items[activeResultIndex]) {
         e.preventDefault();
-        window.location.href = items[activeResultIndex].href;
+        const href = items[activeResultIndex].href;
+        closeSearch();
+        window.location.href = href;
       }
     });
   }
@@ -401,7 +412,12 @@
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       openSearch();
-    } else if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes((document.activeElement || {}).tagName)) {
+    } else if (
+      e.key === "/" &&
+      !e.metaKey && !e.ctrlKey && !e.altKey &&
+      !(document.activeElement && document.activeElement.isContentEditable) &&
+      !["INPUT", "TEXTAREA", "SELECT"].includes((document.activeElement || {}).tagName)
+    ) {
       e.preventDefault();
       openSearch();
     } else if (e.key === "Escape") {

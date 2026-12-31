@@ -139,7 +139,25 @@ def estimate_reading_minutes(raw_markdown: str) -> int:
 
 def extract_display_title(raw_markdown: str, fallback: str) -> str:
     body = strip_frontmatter(raw_markdown)
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
     for line in body.splitlines():
+        fm = FENCE_PATTERN.match(line)
+        if fm:
+            marker = fm.group(2)
+            info = fm.group(3)
+            if not in_fence:
+                if marker[0] == "`" and "`" in info:
+                    continue
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and not info.strip():
+                in_fence = False
+            continue
+        if in_fence:
+            continue
         match = HEADING_PATTERN.match(line)
         if match and len(match.group(1)) == 1:
             clean = re.sub(r"`([^`]*)`", r"\1", match.group(2).strip())
@@ -151,7 +169,7 @@ def extract_display_title(raw_markdown: str, fallback: str) -> str:
 
 
 def is_safe_href(raw_target: str) -> bool:
-    stripped = CONTROL_AND_WS_RE.sub("", raw_target)
+    stripped = CONTROL_AND_WS_RE.sub("", html.unescape(raw_target))
     if not stripped:
         return True
     if UNSAFE_SCHEME_RE.match(stripped):
@@ -168,12 +186,13 @@ def rewrite_link_target(
     repo_root: Path,
     repo_to_site: dict[str, str],
 ) -> str:
-    target = raw_target.strip()
+    target = raw_target.replace("\x00", "").strip()
     if not target:
         return ""
     if not is_safe_href(target):
         return "#"
-    if target.startswith(("#", "http://", "https://", "mailto:")):
+    target_lower = target.lower()
+    if target.startswith("#") or target_lower.startswith(("http://", "https://", "mailto:")):
         return target
     if "#" in target:
         path_part, fragment = target.split("#", 1)
@@ -210,6 +229,55 @@ def _restore_placeholders(escaped: str, placeholders: dict[str, str]) -> str:
     return escaped
 
 
+def _replace_balanced_links(
+    text: str,
+    is_image: bool,
+    replacer,
+) -> str:
+    out: list[str] = []
+    idx = 0
+    length = len(text)
+    while idx < length:
+        if is_image and text[idx] == "!" and idx + 1 < length and text[idx + 1] == "[":
+            label_start = idx + 2
+        elif not is_image and text[idx] == "[":
+            label_start = idx + 1
+        else:
+            out.append(text[idx])
+            idx += 1
+            continue
+        bracket_depth = 1
+        pos = label_start
+        while pos < length and bracket_depth > 0:
+            if text[pos] == "[":
+                bracket_depth += 1
+            elif text[pos] == "]":
+                bracket_depth -= 1
+            pos += 1
+        if bracket_depth != 0 or pos >= length or text[pos] != "(":
+            out.append(text[idx])
+            idx += 1
+            continue
+        label = text[label_start : pos - 1]
+        paren_depth = 1
+        target_start = pos + 1
+        pos = target_start
+        while pos < length and paren_depth > 0:
+            if text[pos] == "(":
+                paren_depth += 1
+            elif text[pos] == ")":
+                paren_depth -= 1
+            pos += 1
+        if paren_depth != 0:
+            out.append(text[idx])
+            idx += 1
+            continue
+        target = text[target_start : pos - 1]
+        out.append(replacer(label, target))
+        idx = pos
+    return "".join(out)
+
+
 def render_inline_markdown(
     raw_text: str,
     source_md: Path,
@@ -217,7 +285,7 @@ def render_inline_markdown(
     repo_root: Path,
     repo_to_site: dict[str, str],
 ) -> str:
-    text = HTML_COMMENT_PATTERN.sub("", raw_text)
+    text = HTML_COMMENT_PATTERN.sub("", raw_text.replace("\x00", ""))
     placeholders: dict[str, str] = {}
 
     def stash(html_fragment: str) -> str:
@@ -230,23 +298,27 @@ def render_inline_markdown(
 
     text = re.sub(r"`([^`]+)`", replace_code, text)
 
-    def replace_image(match: re.Match[str]) -> str:
-        alt_text = html.escape(match.group(1), quote=True)
-        src = rewrite_link_target(match.group(2), source_md, current_site_path, repo_root, repo_to_site)
+    def handle_image(raw_alt: str, raw_src: str) -> str:
+        if PLACEHOLDER_REMNANT_RE.search(raw_src) or PLACEHOLDER_REMNANT_RE.search(raw_alt):
+            return html.escape(raw_alt)
+        alt_text = html.escape(raw_alt, quote=True)
+        src = rewrite_link_target(raw_src, source_md, current_site_path, repo_root, repo_to_site)
         if src == "#":
             return alt_text
         return stash(f'<img src="{html.escape(src, quote=True)}" alt="{alt_text}" loading="lazy">')
 
-    text = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", replace_image, text)
+    text = _replace_balanced_links(text, True, handle_image)
 
-    def replace_link(match: re.Match[str]) -> str:
-        label = render_inline_markdown(match.group(1), source_md, current_site_path, repo_root, repo_to_site)
-        href = rewrite_link_target(match.group(2), source_md, current_site_path, repo_root, repo_to_site)
-        external = href.startswith(("http://", "https://"))
+    def handle_link(raw_label: str, raw_href: str) -> str:
+        if PLACEHOLDER_REMNANT_RE.search(raw_href):
+            return html.escape(raw_label)
+        label = render_inline_markdown(raw_label, source_md, current_site_path, repo_root, repo_to_site)
+        href = rewrite_link_target(raw_href, source_md, current_site_path, repo_root, repo_to_site)
+        external = href.lower().startswith(("http://", "https://"))
         extra = ' target="_blank" rel="noopener noreferrer"' if external else ""
         return stash(f'<a href="{html.escape(href, quote=True)}"{extra}>{label}</a>')
 
-    text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", replace_link, text)
+    text = _replace_balanced_links(text, False, handle_link)
 
     escaped = html.escape(text)
     escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
@@ -262,14 +334,20 @@ def split_table_row(row_line: str) -> list[str]:
         stripped = stripped[:-1]
     cells: list[str] = []
     current: list[str] = []
+    in_code = False
     idx = 0
     while idx < len(stripped):
         char = stripped[idx]
-        if char == "\\" and idx + 1 < len(stripped) and stripped[idx + 1] == "|":
+        if char == "`":
+            in_code = not in_code
+            current.append(char)
+            idx += 1
+            continue
+        if not in_code and char == "\\" and idx + 1 < len(stripped) and stripped[idx + 1] == "|":
             current.append("|")
             idx += 2
             continue
-        if char == "|":
+        if not in_code and char == "|":
             cells.append("".join(current).strip())
             current = []
             idx += 1
@@ -278,6 +356,12 @@ def split_table_row(row_line: str) -> list[str]:
         idx += 1
     cells.append("".join(current).strip())
     return cells
+
+
+def _is_valid_table_sep(header_cells: list[str], sep_cells: list[str]) -> bool:
+    if not sep_cells or len(sep_cells) != len(header_cells):
+        return False
+    return all(bool(TABLE_SEP_PATTERN.fullmatch(cell.strip())) for cell in sep_cells)
 
 
 def render_code_block(code_text: str, language: str, locale: str = "en") -> str:
@@ -303,12 +387,13 @@ def convert_markdown_to_html(
     repo_root: Path,
     repo_to_site: dict[str, str],
     locale: str = "en",
+    _shared_slug_counts: dict[str, int] | None = None,
 ) -> tuple[str, str, list[tuple[int, str, str]], str]:
     body_text = strip_frontmatter(markdown_text)
     lines = body_text.splitlines()
     blocks: list[str] = []
     toc: list[tuple[int, str, str]] = []
-    slug_counts: dict[str, int] = {}
+    slug_counts: dict[str, int] = _shared_slug_counts if _shared_slug_counts is not None else {}
     title = source_md.stem
     summary = ""
     found_title = False
@@ -327,7 +412,7 @@ def convert_markdown_to_html(
             idx += 1
             continue
         fence_match = FENCE_PATTERN.match(line)
-        if fence_match:
+        if fence_match and not (fence_match.group(2)[0] == "`" and "`" in fence_match.group(3)):
             marker = fence_match.group(2)
             fence_char = marker[0]
             fence_len = len(marker)
@@ -353,15 +438,16 @@ def convert_markdown_to_html(
         if heading_match:
             level = len(heading_match.group(1))
             heading_raw = heading_match.group(2).strip()
+            plain_heading = re.sub(r"`([^`]*)`", r"\1", heading_raw)
+            plain_heading = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", plain_heading)
             slug = unique_slug(heading_raw)
             heading_html = render_inline_markdown(heading_raw, source_md, current_site_path, repo_root, repo_to_site)
             if level == 1 and not found_title:
-                title = re.sub(r"`([^`]*)`", r"\1", heading_raw)
-                title = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", title)
+                title = plain_heading
                 found_title = True
             anchor_html = ""
             if level in (2, 3):
-                toc.append((level, heading_raw, slug))
+                toc.append((level, plain_heading, slug))
                 anchor_html = (
                     f'<a class="heading-anchor" href="#{html.escape(slug, quote=True)}" '
                     f'aria-label="Copy link to section">{svg_icon("link")}</a>'
@@ -389,7 +475,7 @@ def convert_markdown_to_html(
                 alert_kind = alert_match.group(1).lower()
                 inner_lines = ([alert_match.group(2)] if alert_match.group(2) else []) + quote_lines[1:]
                 inner_html, _, _, _ = convert_markdown_to_html(
-                    "\n".join(inner_lines), source_md, current_site_path, repo_root, repo_to_site, locale
+                    "\n".join(inner_lines), source_md, current_site_path, repo_root, repo_to_site, locale, slug_counts
                 )
                 blocks.append(
                     f'<div class="alert alert-{alert_kind}">'
@@ -398,15 +484,15 @@ def convert_markdown_to_html(
                 )
             else:
                 inner_html, _, _, _ = convert_markdown_to_html(
-                    "\n".join(quote_lines), source_md, current_site_path, repo_root, repo_to_site, locale
+                    "\n".join(quote_lines), source_md, current_site_path, repo_root, repo_to_site, locale, slug_counts
                 )
                 blocks.append(f"<blockquote>{inner_html}</blockquote>")
             continue
 
         if "|" in line and idx + 1 < len(lines):
+            header_cells = split_table_row(line)
             sep_cells = split_table_row(lines[idx + 1])
-            if sep_cells and all(TABLE_SEP_PATTERN.fullmatch(cell.strip()) for cell in sep_cells if cell.strip()):
-                header_cells = split_table_row(line)
+            if _is_valid_table_sep(header_cells, sep_cells):
                 alignments: list[str] = []
                 for cell in sep_cells:
                     c = cell.strip()
@@ -475,8 +561,9 @@ def convert_markdown_to_html(
             ):
                 break
             if "|" in curr and idx + 1 < len(lines):
+                next_hdr = split_table_row(curr)
                 next_sep = split_table_row(lines[idx + 1])
-                if next_sep and all(TABLE_SEP_PATTERN.fullmatch(cell.strip()) for cell in next_sep if cell.strip()):
+                if _is_valid_table_sep(next_hdr, next_sep):
                     break
             para_lines.append(curr_stripped)
             idx += 1

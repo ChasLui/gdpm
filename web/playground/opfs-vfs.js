@@ -1,6 +1,7 @@
 (function (globalScope) {
   const DEFAULT_NAMESPACE = "gdpm-playground-v1";
-  const META_FILENAME = ".gdpm_opfs_meta.json";
+  const META_DIR_NAME = "_meta";
+  const LEGACY_META_FILENAME = ".gdpm_opfs_meta.json";
 
   function fnv1a32(bytes) {
     let hash = 0x811c9dc5;
@@ -66,7 +67,16 @@
       let current = rootHandle;
       const parts = relPath.split("/").filter(Boolean);
       for (const part of parts) {
-        current = await current.getDirectoryHandle(part, { create: Boolean(create) });
+        try {
+          current = await current.getDirectoryHandle(part, { create: Boolean(create) });
+        } catch (err) {
+          if (create && err && err.name === "TypeMismatchError") {
+            await current.removeEntry(part, { recursive: true });
+            current = await current.getDirectoryHandle(part, { create: true });
+          } else {
+            throw err;
+          }
+        }
       }
       return current;
     }
@@ -85,42 +95,78 @@
       const parts = relPath.split("/").filter(Boolean);
       const fileName = parts.pop();
       const parent = await ensureDirHandle(dirHandle, parts.join("/"), true);
-      const fileHandle = await parent.getFileHandle(fileName, { create: true });
-
-      if (opfsMode === "opfs-sync-handle" && typeof fileHandle.createSyncAccessHandle === "function") {
-        const handle = await fileHandle.createSyncAccessHandle();
-        try {
-          handle.truncate(0);
-          handle.write(bytes, { at: 0 });
-          handle.flush();
-        } finally {
-          handle.close();
+      let existed = true;
+      try {
+        await parent.getFileHandle(fileName, { create: false });
+      } catch (err) {
+        if (err && err.name === "NotFoundError") existed = false;
+      }
+      let fileHandle;
+      try {
+        fileHandle = await parent.getFileHandle(fileName, { create: true });
+      } catch (err) {
+        if (err && err.name === "TypeMismatchError") {
+          await parent.removeEntry(fileName, { recursive: true });
+          existed = false;
+          fileHandle = await parent.getFileHandle(fileName, { create: true });
+        } else {
+          throw err;
         }
-        return;
       }
 
-      if (typeof fileHandle.createWritable === "function") {
-        const writable = await fileHandle.createWritable();
-        let writeOk = false;
-        try {
-          await writable.write(bytes);
-          writeOk = true;
-        } catch (error) {
-          if (typeof writable.abort === "function") {
-            try {
-              await writable.abort();
-            } catch {
+      try {
+        if (opfsMode === "opfs-sync-handle" && typeof fileHandle.createSyncAccessHandle === "function") {
+          const handle = await fileHandle.createSyncAccessHandle();
+          try {
+            handle.truncate(0);
+            let offset = 0;
+            while (offset < bytes.length) {
+              const chunk = bytes.subarray(offset);
+              const written = handle.write(chunk, { at: offset });
+              if (!Number.isFinite(written) || written <= 0) {
+                throw new Error("Short write to OPFS sync handle");
+              }
+              offset += written;
             }
+            handle.truncate(bytes.length);
+            handle.flush();
+          } finally {
+            handle.close();
           }
-          throw error;
+          return;
         }
-        if (writeOk) {
-          await writable.close();
-        }
-        return;
-      }
 
-      throw new Error("OPFS file handle exposes neither createSyncAccessHandle nor createWritable");
+        if (typeof fileHandle.createWritable === "function") {
+          const writable = await fileHandle.createWritable();
+          let writeOk = false;
+          try {
+            await writable.write(bytes);
+            writeOk = true;
+          } catch (error) {
+            if (typeof writable.abort === "function") {
+              try {
+                await writable.abort();
+              } catch {
+              }
+            }
+            throw error;
+          }
+          if (writeOk) {
+            await writable.close();
+          }
+          return;
+        }
+
+        throw new Error("OPFS file handle exposes neither createSyncAccessHandle nor createWritable");
+      } catch (error) {
+        if (!existed) {
+          try {
+            await parent.removeEntry(fileName);
+          } catch {
+          }
+        }
+        throw error;
+      }
     }
 
     async function removeOpfsEntry(dirHandle, relPath) {
@@ -139,7 +185,6 @@
 
     async function collectOpfsFilePaths(dirHandle, relPrefix, outSet) {
       for await (const [name, entry] of dirHandle.entries()) {
-        if (name === META_FILENAME) continue;
         const relPath = relPrefix ? relPrefix + "/" + name : name;
         if (entry.kind === "directory") {
           await collectOpfsFilePaths(entry, relPath, outSet);
@@ -172,26 +217,56 @@
       return count === 0;
     }
 
-    async function readMetaMap(dirHandle) {
-      try {
-        const raw = await readOpfsFileBytes(dirHandle, META_FILENAME);
-        const parsed = JSON.parse(new TextDecoder("utf-8").decode(raw));
-        return parsed && typeof parsed.modes === "object" ? parsed.modes : {};
-      } catch {
-        return {};
-      }
+    function safeMetaFilename(key) {
+      return encodeURIComponent(String(key)) + ".json";
     }
 
-    async function writeMetaMap(dirHandle, modes) {
-      const sorted = {};
-      for (const key of Object.keys(modes).sort()) {
-        sorted[key] = modes[key];
+    async function readMetaMap(key, dirHandle) {
+      const out = Object.create(null);
+      let raw = null;
+      let usedLegacy = false;
+      if (namespaceHandle) {
+        try {
+          const metaDir = await ensureDirHandle(namespaceHandle, META_DIR_NAME, false);
+          raw = await readOpfsFileBytes(metaDir, safeMetaFilename(key));
+        } catch {
+          raw = null;
+        }
+      }
+      if (!raw && dirHandle) {
+        try {
+          raw = await readOpfsFileBytes(dirHandle, LEGACY_META_FILENAME);
+          if (raw) usedLegacy = true;
+        } catch {
+          raw = null;
+        }
+      }
+      if (!raw) return { modes: out, usedLegacy: false };
+      try {
+        const parsed = JSON.parse(new TextDecoder("utf-8").decode(raw));
+        if (parsed && typeof parsed.modes === "object" && parsed.modes !== null && !Array.isArray(parsed.modes)) {
+          for (const [k, v] of Object.entries(parsed.modes)) {
+            if (typeof v === "number") out[k] = v;
+          }
+        }
+      } catch {
+        usedLegacy = false;
+      }
+      return { modes: out, usedLegacy };
+    }
+
+    async function writeMetaMap(key, modes) {
+      if (!namespaceHandle) return;
+      const metaDir = await ensureDirHandle(namespaceHandle, META_DIR_NAME, true);
+      const sorted = Object.create(null);
+      for (const k of Object.keys(modes).sort()) {
+        sorted[k] = modes[k];
       }
       const payload = new TextEncoder().encode(JSON.stringify({ version: 1, modes: sorted }));
-      await writeOpfsFileBytes(dirHandle, META_FILENAME, payload);
+      await writeOpfsFileBytes(metaDir, safeMetaFilename(key), payload);
     }
 
-    function collectVfsFiles(rootPath) {
+    function collectVfsFiles(rootPath, outDirs) {
       const results = new Map();
       const walk = (dirPath) => {
         let entries = [];
@@ -212,11 +287,12 @@
           if (isSymlinkMode(fsApi, stat.mode)) {
             continue;
           }
+          const rel = fullPath.slice(rootPath === "/" ? 1 : rootPath.length + 1);
           if (fsApi.isDir(stat.mode)) {
+            if (outDirs) outDirs.push(rel);
             walk(fullPath);
           } else {
             const bytes = fsApi.readFile(fullPath);
-            const rel = fullPath.slice(rootPath.length + 1);
             results.set(rel, {
               bytes,
               size: bytes.length,
@@ -261,8 +337,7 @@
       let files = 0;
       let bytes = 0;
       const walk = async (handle) => {
-        for await (const [name, entry] of handle.entries()) {
-          if (name === META_FILENAME) continue;
+        for await (const [, entry] of handle.entries()) {
           if (entry.kind === "directory") {
             await walk(entry);
           } else {
@@ -280,14 +355,14 @@
       if (!namespaceHandle || activeBackend === "memfs") return;
       const key = mount.opts.key;
       const dirHandle = await ensureDirHandle(namespaceHandle, key, true);
-      const modes = await readMetaMap(dirHandle);
+      const { modes, usedLegacy } = await readMetaMap(key, dirHandle);
       clearVfsChildren(mount.mountpoint);
       mount.opfsMeta.synced.clear();
 
       let restored = 0;
       const walk = async (handle, relPrefix) => {
         for await (const [name, entry] of handle.entries()) {
-          if (name === META_FILENAME) continue;
+          if (usedLegacy && relPrefix === "" && entry.kind === "file" && name === LEGACY_META_FILENAME) continue;
           const relPath = relPrefix ? relPrefix + "/" + name : name;
           const fullVfsPath = joinPosix(mount.mountpoint, relPath);
           if (entry.kind === "directory") {
@@ -328,26 +403,11 @@
       const dirHandle = await ensureDirHandle(namespaceHandle, key, true);
       const currentFiles = collectVfsFiles(mount.mountpoint);
       const synced = mount.opfsMeta.synced;
-      const modes = {};
+      const modes = Object.create(null);
       let written = 0;
       let updated = 0;
       let deleted = 0;
-
-      for (const [relPath, entry] of currentFiles.entries()) {
-        modes[relPath] = entry.mode;
-        const prev = synced.get(relPath);
-        if (!prev) {
-          await writeOpfsFileBytes(dirHandle, relPath, entry.bytes);
-          synced.set(relPath, { size: entry.size, mode: entry.mode, hash: entry.hash });
-          written += 1;
-        } else if (prev.hash !== entry.hash || prev.size !== entry.size || prev.mode !== entry.mode) {
-          if (prev.hash !== entry.hash || prev.size !== entry.size) {
-            await writeOpfsFileBytes(dirHandle, relPath, entry.bytes);
-          }
-          synced.set(relPath, { size: entry.size, mode: entry.mode, hash: entry.hash });
-          updated += 1;
-        }
-      }
+      let metaDirty = false;
 
       const removedPaths = new Set();
       for (const prevPath of synced.keys()) {
@@ -366,14 +426,32 @@
         await removeOpfsEntry(dirHandle, relPath);
         synced.delete(relPath);
         deleted += 1;
+        metaDirty = true;
       }
-
-      if (deleted > 0) {
+      if (deleted > 0 || currentFiles.size > 0) {
         await pruneEmptyOpfsDirs(dirHandle, true);
       }
 
-      if (written > 0 || updated > 0 || deleted > 0) {
-        await writeMetaMap(dirHandle, modes);
+      for (const [relPath, entry] of currentFiles.entries()) {
+        modes[relPath] = entry.mode;
+        const prev = synced.get(relPath);
+        if (!prev) {
+          await writeOpfsFileBytes(dirHandle, relPath, entry.bytes);
+          synced.set(relPath, { size: entry.size, mode: entry.mode, hash: entry.hash });
+          written += 1;
+          metaDirty = true;
+        } else if (prev.hash !== entry.hash || prev.size !== entry.size || prev.mode !== entry.mode) {
+          if (prev.hash !== entry.hash || prev.size !== entry.size) {
+            await writeOpfsFileBytes(dirHandle, relPath, entry.bytes);
+          }
+          if (prev.mode !== entry.mode) metaDirty = true;
+          synced.set(relPath, { size: entry.size, mode: entry.mode, hash: entry.hash });
+          updated += 1;
+        }
+      }
+
+      if (metaDirty) {
+        await writeMetaMap(key, modes);
       }
 
       const elapsed = Math.max(0, performance.now() - started);
@@ -419,24 +497,32 @@
         const root = await storageApi.getDirectory();
         const nsHandle = await root.getDirectoryHandle(namespace, { create: true });
         const probeHandle = await nsHandle.getFileHandle(".gdpm_opfs_probe", { create: true });
+        let pickedMode = "none";
         if (typeof probeHandle.createSyncAccessHandle === "function") {
-          const syncHandle = await probeHandle.createSyncAccessHandle();
           try {
-            syncHandle.flush();
-          } finally {
-            syncHandle.close();
+            const syncHandle = await probeHandle.createSyncAccessHandle();
+            try {
+              syncHandle.flush();
+            } finally {
+              syncHandle.close();
+            }
+            pickedMode = "opfs-sync-handle";
+          } catch {
+            pickedMode = "none";
           }
-          opfsMode = "opfs-sync-handle";
-        } else if (typeof probeHandle.createWritable === "function") {
+        }
+        if (pickedMode === "none" && typeof probeHandle.createWritable === "function") {
           const writable = await probeHandle.createWritable();
           await writable.close();
-          opfsMode = "opfs-writable";
-        } else {
+          pickedMode = "opfs-writable";
+        }
+        if (pickedMode === "none") {
           opfsSupported = false;
           opfsMode = "none";
-          fallbackReason = "OPFS FileSystemFileHandle lacks sync and writable APIs";
+          fallbackReason = "OPFS FileSystemFileHandle lacks usable sync and writable APIs";
           return;
         }
+        opfsMode = pickedMode;
         try {
           await nsHandle.removeEntry(".gdpm_opfs_probe");
         } catch {
@@ -540,12 +626,17 @@
         if (nextBackend === activeBackend) {
           return activeBackend;
         }
-        const snapshots = mounts.map((item) => ({
-          mountpath: item.mountpath,
-          key: item.key,
-          rootMode: item.rootMode,
-          files: collectVfsFiles(item.mountpath),
-        }));
+        const snapshots = mounts.map((item) => {
+          const dirs = [];
+          const files = collectVfsFiles(item.mountpath, dirs);
+          return {
+            mountpath: item.mountpath,
+            key: item.key,
+            rootMode: item.rootMode,
+            dirs,
+            files,
+          };
+        });
         for (const item of mounts) {
           try {
             fsApi.unmount(item.mountpath);
@@ -556,6 +647,9 @@
         mounts = [];
         for (const snap of snapshots) {
           mountPoint(snap.mountpath, snap.key, snap.rootMode);
+          for (const relDir of snap.dirs) {
+            fsApi.mkdirTree(joinPosix(snap.mountpath, relDir));
+          }
           for (const [relPath, entry] of snap.files.entries()) {
             const fullPath = joinPosix(snap.mountpath, relPath);
             const slash = fullPath.lastIndexOf("/");
