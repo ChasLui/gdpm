@@ -55,6 +55,11 @@ jobs:
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vsPath) { throw 'Visual Studio C++ tools not found' }
           $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          $existingPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in ($env:PATH -split ';')) {
+            $norm = $p.Trim().TrimEnd('\')
+            if ($norm) { [void]$existingPaths.Add($norm) }
+          }
           $envLines = cmd.exe /d /s /c "`"$vcvars`" >nul && set"
           if ($LASTEXITCODE -ne 0) { throw 'vcvars64.bat failed' }
           foreach ($line in $envLines) {
@@ -64,7 +69,12 @@ jobs:
               $v = $line.Substring($idx + 1)
               if ($v -match '[\r\n]') { continue }
               if ($k -ieq 'PATH') {
-                $v -split ';' | Where-Object { $_ } | Add-Content -Path $env:GITHUB_PATH
+                foreach ($p in ($v -split ';')) {
+                  $norm = $p.Trim().TrimEnd('\')
+                  if ($norm -and $existingPaths.Add($norm)) {
+                    $p.Trim() | Add-Content -Path $env:GITHUB_PATH
+                  }
+                }
                 $env:PATH = $v
               } elseif ($k -ine 'PROMPT') {
                 [Environment]::SetEnvironmentVariable($k, $v, 'Process')
@@ -129,7 +139,9 @@ jobs:
       - name: Run full verification gate (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: python scripts/verify_local.py
+        run: |
+          python --version
+          python scripts/verify_local.py
 
       - name: Package release archive
         if: runner.os != 'Windows'
