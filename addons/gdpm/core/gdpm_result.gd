@@ -212,7 +212,7 @@ func to_envelope(command: String, duration_ms: int) -> Dictionary:
 	var env := {
 		"schema_version": int(1),
 		"command": command,
-		"gdpm_version": "0.1.1",
+		"gdpm_version": "0.2.0",
 		"ok": ok,
 		"exit_code": int(exit_code),
 		"duration_ms": int(maxi(0, duration_ms)),

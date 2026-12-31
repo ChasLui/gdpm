@@ -1,6 +1,6 @@
 # 变更日志
 
-<!-- gdpm:i18n canonical=CHANGELOG.md sha256=49a170c537ee8896 -->
+<!-- gdpm:i18n canonical=CHANGELOG.md sha256=3fbe6a7798966e04 -->
 
 > [English](../../CHANGELOG.md) · **简体中文**
 
@@ -10,10 +10,17 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
 ### 新增
 
 - 社区注册表集成（PR #18）：在 C++ 核心（`init`/`search`/`add`/`outdated`）、纯 GDScript 兜底插件（`addons/gdpm/cli.gd`）、MCP `gdpm_search` 与 TS/PYI 代码生成中默认接入 `ChasLui/gdpm-registry` 索引（支持 `GDPM_DEFAULT_REGISTRY` 与 `.gdpmrc` `[registry "default"] url` 覆盖）。
 - 检索发现、桥接与线上冒烟检查（PR #18）：新增 `--tag`、`--source`/`bridge_source` 与 `--compatible` 检索过滤及确定性排序、`gdpm add` 自动版本解析、`asset_store:` 桥接支持（含 `outdated`）、`--no-default-registry`、空 ZIP `subfolder` 解压守卫（`ERR_SCHEMA_INVALID`）、libcurl 连接与低速超时保护、实时 CORS `community-registry` Playground 场景、`scripts/check_live_registry.py`、SHA 固定的 `.github/workflows/registry-smoke.yml` 以及离线测试套件 `T93`。
+- 双语 EN/`zh-CN` 文档 SSOT（PR #21）：新增 `README.zh-CN.md`、`llms-zh.txt`、30 对英文权威源与简体中文镜像文档（5 份 ADR，含 `ADR-0004`）、防脑裂哈希与结构等价校验器 `scripts/sync_i18n_docs.py`、双语生成脚本 `scripts/generate_docs.py`，以及输出 70 个原生双语 HTML 页面（零回退横幅，`api/ssot.json` 暴露 `bilingual_pair_count: 30`）的 GitHub Pages 门户。
+
+### 变更
+
+- 确定性验证与文档 SSOT 加固（PR #19、PR #20、PR #22）：新增 `T1–T93` 范围漂移门禁、变量名无关 WASM `outPtr` 所有权与虚拟注册表校验、JS `node --check`、四端注册表 URL 与 12 项共享 CLI 参数一致性校验、`paseo.json` 与 `scripts/paseo_run.py` 审计、覆盖 5 个脚本与 `.githooks/pre-commit` 的 `configure_utf8_stdio()`、`ADR_INDEX` `Unknown` 与 `DOC_CATALOG`/`llms-zh.txt` 治理文档误入守卫、`.github/labeler.yml` YAML 与 `llms-zh.txt` 一致性校验、`scripts/verify_local.py` 跨端版本 SSOT 一致性门禁，以及 `T61`/`T69`/`T75`/`T80`/`T92` 负向回归用例。
 
 ### 修复
 

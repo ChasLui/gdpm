@@ -428,7 +428,7 @@ func _cmd_install(project_root: String, store_override: String, is_ci: bool, off
 
 	if not is_ci and not offline:
 		var lock_dict := {
-			"gdpm_version": "0.1.1",
+			"gdpm_version": "0.2.0",
 			"godot_version_constraint": str(manifest.get("godot_version", ">=4.7.0 <5.0.0")),
 			"lockfile_version": int(1),
 			"manifest_hash": mhash,
@@ -1162,7 +1162,7 @@ func _run_async() -> void:
 	else:
 		match cmd:
 			"help", "--help", "-h":
-				print("gdpm 0.1.1 (Pure GDScript Fallback CLI)")
+				print("gdpm 0.2.0 (Pure GDScript Fallback CLI)")
 				quit(0)
 				return
 			"init":
