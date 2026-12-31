@@ -310,6 +310,10 @@ static func extract_and_install_zip(
 		}
 	reader.close()
 
+	if files_meta.is_empty():
+		LinkerScript.safe_remove_path(staging)
+		return ResultScript.fail("ERR_SCHEMA_INVALID", 4, "Archive for '%s' extracted 0 files (subfolder='%s', strip_single_root=%s)" % [pkg_id, subfolder, str(strip_single_root)])
+
 	_synthesize_missing_uids(staging, pkg_id, files_meta)
 
 	var swap_res := atomic_swap_package(project_root, install_root, pkg_id, staging)

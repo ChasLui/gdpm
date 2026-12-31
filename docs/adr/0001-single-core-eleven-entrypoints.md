@@ -24,5 +24,5 @@ Adopt a **single zero-dependency C++20 core (`libgdpm_core`)** paired with a **7
 
 ## Verification
 
-- `scripts/verify_local.py` enforces 7 C ABI exports in `core_cpp/include/gdpm_c_api.h`, binding symbol parity across C#/Rust/Go/Python/Node.js, Release + ASan/UBSan builds, and cross-runtime tests (`T1–T92`).
+- `scripts/verify_local.py` enforces 7 C ABI exports in `core_cpp/include/gdpm_c_api.h`, binding symbol parity across C#/Rust/Go/Python/Node.js, Release + ASan/UBSan builds, and cross-runtime tests (`T1–T93`).
 - Detailed specification: [System Architecture](../architecture.md) and [Module Contracts](../module-contracts.md).

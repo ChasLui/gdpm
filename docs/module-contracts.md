@@ -3,7 +3,7 @@
 > 本文档属于 **`gdpm` & `gdx`（Godot 4.7.2 多入口包管理方案）** 架构设计文档集。返回总览：[README.md](../README.md) · [文档中心](./README.md)。
 > 相关文档：[总体架构](./architecture.md) · [清单与依赖解析](./manifests-and-resolution.md) · [JSON Schema 规范](./json-schema.md) · [CAS 存储与链接引擎](./storage-and-linking.md) · [多注册表适配器](./registries.md) · [临时工具运行器 `gdx`](./gdx-runner.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [高性能架构](./performance.md) · [AI Agent 规范](./agent-integration.md) · [测试与验收矩阵](./testing-and-verification.md)
 
-本文档为同源内核（`libgdpm_core` C++20 与纯 GDScript 兜底）下 10 个核心模块定义**零歧义的公开接口签名、强类型数据模型（DTO）、异步协程约定、全局稳定错误码映射表以及十一端 C ABI 绑定契约**，供 Phase 1–3 多端并行编码时严格遵循。契约已落地于 `core_cpp/` 与 `addons/gdpm/` 并由 `T1–T92` 自动化门禁持续校验。
+本文档为同源内核（`libgdpm_core` C++20 与纯 GDScript 兜底）下 10 个核心模块定义**零歧义的公开接口签名、强类型数据模型（DTO）、异步协程约定、全局稳定错误码映射表以及十一端 C ABI 绑定契约**，供 Phase 1–3 多端并行编码时严格遵循。契约已落地于 `core_cpp/` 与 `addons/gdpm/` 并由 `T1–T93` 自动化门禁持续校验。
 
 ---
 

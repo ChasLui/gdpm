@@ -679,7 +679,16 @@ inline HttpResponse http_get(
 #else
             curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
 #endif
-            curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_sec);
+            long connect_timeout = std::min<long>(timeout_sec, 15L);
+            curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, connect_timeout);
+            if (download_file_path.empty()) {
+                curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_sec);
+            } else {
+                long archive_timeout = std::min<long>(std::max<long>(timeout_sec, timeout_sec * 4L), 600L);
+                curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+                curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, timeout_sec);
+                curl_easy_setopt(curl, CURLOPT_TIMEOUT, archive_timeout);
+            }
             if (!active_ca_bundle.empty()) curl_easy_setopt(curl, CURLOPT_CAINFO, active_ca_bundle.c_str());
             curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "gzip");
             curl_easy_setopt(curl, CURLOPT_USERAGENT, "gdpm/0.1.1");

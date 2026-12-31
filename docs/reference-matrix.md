@@ -121,7 +121,7 @@
 | `test_docs_engineering.py` | `5` | `T66–T70` |
 | `test_git_github_engineering.py` | `5` | `T61–T65` |
 | `test_github_pages.py` | `6` | `T79–T84` |
-| `test_hardening.py` | `8` | `T85–T92` |
+| `test_hardening.py` | `9` | `T85–T93` |
 | `test_roadmap_fullstack.py` | `8` | `T43–T50` |
 
 ## 7. Multi-Agent Harness & Environment Matrix

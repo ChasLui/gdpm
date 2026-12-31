@@ -91,6 +91,14 @@ const initRes = execJson({ command: "init", project: "/workspace", template: "ga
 assert.equal(initRes.ok, true, JSON.stringify(initRes));
 assert.ok(FS.stat("/workspace/godot.json"));
 assert.ok(FS.stat("/workspace/.godot_pm/.gdignore"));
+const initManifest = JSON.parse(FS.readFile("/workspace/godot.json", { encoding: "utf8" }));
+assert.equal(initManifest.registries.default, "https://raw.githubusercontent.com/ChasLui/gdpm-registry/main/index.json");
+
+ensureDir("/workspace_empty", 0o755);
+const initEmpty = execJson({ command: "init", project: "/workspace_empty", template: "game", name: "wasm-empty", no_default_registry: true });
+assert.equal(initEmpty.ok, true, JSON.stringify(initEmpty));
+const emptyManifest = JSON.parse(FS.readFile("/workspace_empty/godot.json", { encoding: "utf8" }));
+assert.deepEqual(emptyManifest.registries, {});
 
 writeText(
   "/registry_src/godot-ui/godot.json",
@@ -310,5 +318,81 @@ FS.writeFile(blobs[0], new TextEncoder().encode("CORRUPTED_BLOB"));
 const verifyBad = execJson({ command: "store_verify", project: "/workspace", store_dir: "/store" });
 assert.equal(verifyBad.ok, false);
 assert.equal(verifyBad.error.code, "ERR_HASH_MISMATCH", JSON.stringify(verifyBad));
+
+writeText(
+  "/registry/tagged-index.json",
+  JSON.stringify({
+    index_version: 1,
+    name: "gdpm-tagged-mock",
+    layout: "inline",
+    packages: {
+      beehave: {
+        latest: "2.9.3",
+        description: "Behavior tree addon for Godot NPCs.",
+        godot_versions: ">=4.2.0 <5.0.0",
+        tags: ["ai", "gameplay"],
+        bridge_source: "asset_store",
+      },
+      world_brush: {
+        latest: "0.4.0",
+        description: "Terrain painting tool.",
+        godot_versions: ">=4.7.1 <=4.8.0",
+        tags: ["3d", "level-design"],
+        bridge_source: "assetlib",
+      },
+    },
+    package_details: {},
+  }, null, 2) + "\n"
+);
+ensureDir("/workspace_tagged", 0o755);
+writeText(
+  "/workspace_tagged/godot.json",
+  JSON.stringify({
+    name: "wasm-tagged",
+    version: "0.1.0",
+    registries: { default: "file:///registry/tagged-index.json" },
+  }, null, 2) + "\n"
+);
+const tagSearch = execJson({ command: "search", project: "/workspace_tagged", query: "", tag: "3d" });
+assert.equal(tagSearch.ok, true, JSON.stringify(tagSearch));
+assert.deepEqual(tagSearch.data.results.map((r) => r.name), ["world_brush"]);
+const srcSearch = execJson({ command: "search", project: "/workspace_tagged", query: "", bridge_source: "asset_store" });
+assert.equal(srcSearch.ok, true, JSON.stringify(srcSearch));
+assert.deepEqual(srcSearch.data.results.map((r) => r.name), ["beehave"]);
+const compatSearch = execJson(
+  { command: "search", project: "/workspace_tagged", query: "", compatible_only: true },
+  { host_engine_flavor: "standard", host_godot_version: "4.6.0" }
+);
+assert.equal(compatSearch.ok, true, JSON.stringify(compatSearch));
+assert.deepEqual(compatSearch.data.results.map((r) => r.name), ["beehave"]);
+
+const stressRequests = [
+  { command: "validate", project: "/workspace_tagged", file: "/workspace_tagged/godot.json" },
+  { command: "search", project: "/workspace_tagged", query: "", tag: "3d" },
+  { command: "plan", project: "/workspace_tagged", dry_run: true },
+];
+const stressConfig = JSON.stringify({ host_engine_flavor: "standard", host_godot_version: "4.7.2" });
+for (let iter = 0; iter < 10; iter += 1) {
+  const reqText = JSON.stringify(stressRequests[iter % stressRequests.length]);
+  const cfgBytes = Module.lengthBytesUTF8(stressConfig) + 1;
+  const reqBytes = Module.lengthBytesUTF8(reqText) + 1;
+  let cfgPtr = 0;
+  let reqPtr = 0;
+  let raw = "";
+  try {
+    cfgPtr = Module._gdpm_wasm_alloc(cfgBytes);
+    reqPtr = Module._gdpm_wasm_alloc(reqBytes);
+    assert.ok(cfgPtr > 0 && reqPtr > 0);
+    Module.stringToUTF8(stressConfig, cfgPtr, cfgBytes);
+    Module.stringToUTF8(reqText, reqPtr, reqBytes);
+    const outPtr = Module._gdpm_wasm_exec_with_config(cfgPtr, reqPtr);
+    raw = outPtr ? Module.UTF8ToString(outPtr) : "";
+  } finally {
+    if (cfgPtr) Module._gdpm_wasm_free(cfgPtr);
+    if (reqPtr) Module._gdpm_wasm_free(reqPtr);
+  }
+  const parsed = JSON.parse(raw);
+  assert.equal(parsed.ok, true, `stress iter ${iter} failed: ${raw}`);
+}
 
 console.log(`[PASS] WASM runtime end-to-end tests passed (${blobs.length} CAS blobs verified)`);

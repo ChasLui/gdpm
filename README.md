@@ -11,7 +11,7 @@
 >
 > - 文档与门户：设计文档（`docs/`）、文档中心与 ADR（`docs/README.md`、`docs/adr/`）、SSOT 参考矩阵（`docs/reference-matrix.md`）、`llms.txt`，以及零依赖 GitHub Pages 双语门户和浏览器端 WASM/OPFS 演练场（`scripts/build_pages_site.py`、`scripts/pages/`、`web/`、`.github/workflows/pages.yml`）。
 > - 核心与绑定：7 份 Draft 2020-12 JSON Schema（`schemas/v1/`）、C++20 核心（`core_cpp/`：零 vendored 第三方依赖，仅链接系统 `zlib`、`libcurl` 与 `dl`）、纯 GDScript 兜底插件（`addons/gdpm/`）、五语言绑定（`bindings/`：Python / Node.js / C# .NET / Rust / Go）与 Docker OCI 定义（`docker/`）。
-> - Agent 与测试：`skills/gdpm/`、8 套 Agent Harness 环境配置（7/8 默认启用 `--read-only` MCP，`.devcontainer` 不含 MCP），以及全量端到端与硬化回归测试套件（`tests/`，`T1–T92`）。
+> - Agent 与测试：`skills/gdpm/`、8 套 Agent Harness 环境配置（7/8 默认启用 `--read-only` MCP，`.devcontainer` 不含 MCP），以及全量端到端与硬化回归测试套件（`tests/`，`T1–T93`）。
 >
 > **一键初始化本地 Git 钩子与工程配置**：
 >
@@ -19,7 +19,7 @@
 > python3 scripts/install_git_hooks.py
 > ```
 >
-> **快速构建与全量验证（静态/文档/Agent/Pages/Git-GitHub 门禁 + Release 92 组测试 + ASan/UBSan 92 组测试）**：
+> **快速构建与全量验证（静态/文档/Agent/Pages/Git-GitHub 门禁 + Release 93 组测试 + ASan/UBSan 93 组测试）**：
 >
 > ```bash
 > python3 scripts/verify_local.py
@@ -100,20 +100,20 @@
   "store_dir": "",
   "import_method": "auto",
   "registries": {
-    "default": "https://raw.githubusercontent.com/org/gdpm-registry/main/index.json",
+    "default": "https://raw.githubusercontent.com/ChasLui/gdpm-registry/main/index.json",
     "assetlib": "https://godotengine.org/asset-library/api"
   },
   "dependencies": {
+    "beehave": {
+      "source": "registry",
+      "version": "^2.9.3"
+    },
     "dialogue_manager": {
       "source": "github",
       "repo": "nathanhoad/godot_dialogue_manager",
       "version": "^3.4.0",
       "subfolder": "addons/dialogue_manager",
       "auto_enable": false
-    },
-    "ai_core": {
-      "source": "registry",
-      "version": "~1.2.0"
     },
     "my_local_kit": {
       "source": "local",
@@ -128,7 +128,10 @@
 ### 2. 典型 `gdpm` 与 `gdx` 命令示例
 
 ```bash
-# 1. 无运行时 C++ 原生 CLI（推荐首选，零 Godot 预装即可毫秒级物化）+ 引擎无头预导入
+# 1. 无运行时 C++ 原生 CLI（默认接入 ChasLui/gdpm-registry 社区索引）+ 引擎无头预导入
+gdpm init
+gdpm search --tag 3d --source asset_store
+gdpm add beehave
 gdpm ci-install
 godot --headless --import
 

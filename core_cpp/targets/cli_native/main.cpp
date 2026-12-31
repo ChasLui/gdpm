@@ -64,10 +64,16 @@ constexpr FlagSpec kFlagSpecs[] = {
     {"--registry", "registry", FlagKind::String},
     {"--subfolder", "subfolder", FlagKind::String},
     {"--local", "local", FlagKind::String},
+    {"--tag", "tag", FlagKind::String},
+    {"--source", "source", FlagKind::String},
+    {"--host-godot-version", "host_godot_version", FlagKind::String},
+    {"--host-engine-flavor", "host_engine_flavor", FlagKind::String},
     {"--limit", "limit", FlagKind::NonNegInt},
     {"--cursor", "cursor", FlagKind::NonNegInt},
     {"--fields", "fields", FlagKind::String},
     {"--transport", "transport", FlagKind::String},
+    {"--compatible", "compatible", FlagKind::Bool},
+    {"--no-default-registry", "no_default_registry", FlagKind::Bool},
     {"--dev", "dev", FlagKind::Bool},
     {"--link", "link", FlagKind::Bool},
     {"--exact", "exact", FlagKind::Bool},
@@ -414,6 +420,55 @@ int main(int argc, char** argv) {
             std::cout << data.get_string("tool_stdout");
             std::cerr << gdpm::redact_secrets(data.get_string("tool_stderr"));
             code = static_cast<int>(data.get_int("tool_exit_code", 0));
+        } else if (!req.get_bool("quiet", false) && cmd == "search" && data.is_object() && data.at_or_null("results").is_array()) {
+            const auto& results = data.at_or_null("results").as_array();
+            if (results.empty()) {
+                std::cout << "No matching packages.\n";
+            } else {
+                for (const auto& item : results) {
+                    if (!item.is_object()) continue;
+                    std::cout << item.get_string("name") << "@" << item.get_string("latest");
+                    std::string bsrc = item.get_string("bridge_source");
+                    if (!bsrc.empty()) std::cout << " [" << bsrc << "]";
+                    std::string gvers = item.get_string("godot_versions");
+                    if (!gvers.empty()) std::cout << " (" << gvers << ")";
+                    std::string desc = item.get_string("description");
+                    if (!desc.empty()) std::cout << " - " << gdpm::redact_secrets(desc);
+                    if (item.contains("tags") && item.at_or_null("tags").is_array() && !item.at_or_null("tags").as_array().empty()) {
+                        std::cout << " tags:";
+                        const auto& tags = item.at_or_null("tags").as_array();
+                        for (size_t ti = 0; ti < tags.size(); ++ti) {
+                            if (ti > 0) std::cout << ",";
+                            if (tags[ti].is_string()) std::cout << tags[ti].as_string();
+                        }
+                    }
+                    std::cout << "\n";
+                }
+                if (data.get_bool("truncated", false)) {
+                    std::cout << "... showing " << results.size() << " of " << data.get_int("total_count", 0)
+                              << " (next cursor: " << data.get_int("next_cursor", 0) << ")\n";
+                }
+            }
+        } else if (!req.get_bool("quiet", false) && (cmd == "list" || cmd == "inspect") && data.is_object() && data.at_or_null("packages").is_object()) {
+            std::cout << data.get_string("name") << "@" << data.get_string("version")
+                      << " (lockfile_synced=" << (data.get_bool("lockfile_synced", false) ? "true" : "false") << ")\n";
+            for (const auto& [pname, pval] : data.at_or_null("packages").as_object()) {
+                if (!pval.is_object()) continue;
+                std::cout << "  " << pname << "@" << pval.get_string("version")
+                          << " (" << pval.get_string("source", "registry") << ")\n";
+            }
+        } else if (!req.get_bool("quiet", false) && cmd == "outdated" && data.is_object() && data.at_or_null("outdated").is_array()) {
+            const auto& items = data.at_or_null("outdated").as_array();
+            if (items.empty()) {
+                std::cout << "All dependencies are up to date.\n";
+            } else {
+                for (const auto& item : items) {
+                    if (!item.is_object()) continue;
+                    std::cout << item.get_string("package") << ": "
+                              << item.get_string("current") << " -> "
+                              << item.get_string("wanted") << "\n";
+                }
+            }
         } else {
             std::cout << "[gdpm] " << cmd << " succeeded (" << parsed_env.get_int("duration_ms") << " ms)\n";
         }

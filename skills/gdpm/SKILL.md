@@ -17,10 +17,11 @@ Task shape
 ## Standard Execution Loop
 
 1. **Inspect first**: Call `gdpm_inspect` (or `gdpm list --json --fields name,manifest_hash,lockfile_synced,ejected_packages,editor_running`). Prefer `gdpm://project/lockfile-summary` over reading raw `godot-lock.json`.
-2. **Plan before write**: Call `gdpm_plan` with `mode` (`install` | `update` | `remove`) or pass `--dry-run --json` to `install`, `add`, `remove`, `eject`, `export-prepare`, or `store prune`.
-3. **Audit risk summary**: Review `risk_summary.tool_scripts`, `risk_summary.editor_plugins`, `risk_summary.gdextensions`, `risk_summary.executable_paths`, and `risk_summary.requires_editor`.
-4. **Apply atomically**: In MCP, pass the exact single-use `plan_hash` to `gdpm_apply`. In Code Mode, use `plan_and_apply()` / `planAndApply()` with explicit risk allowances.
-5. **Follow structured remediation**: Every failure envelope includes `error.remediation[]` (`action`, `description`, optional `command`, `safe_auto`). Only auto-execute steps with `safe_auto: true`.
+2. **Discover packages**: `gdpm init` configures the default community static index (`https://raw.githubusercontent.com/ChasLui/gdpm-registry/main/index.json`); override with `GDPM_DEFAULT_REGISTRY` or skip via `--no-default-registry`. Use `gdpm_search` (or `gdpm search --tag <t> --source <asset_store|assetlib> --compatible`) to inspect tags and compatibility, and omit `@version` in `gdpm add <pkg>` to resolve the highest compatible version automatically.
+3. **Plan before write**: Call `gdpm_plan` with `mode` (`install` | `update` | `remove`) or pass `--dry-run --json` to `install`, `add`, `remove`, `eject`, `export-prepare`, or `store prune`.
+4. **Audit risk summary**: Review `risk_summary.tool_scripts`, `risk_summary.editor_plugins`, `risk_summary.gdextensions`, `risk_summary.executable_paths`, and `risk_summary.requires_editor`.
+5. **Apply atomically**: In MCP, pass the exact single-use `plan_hash` to `gdpm_apply`. In Code Mode, use `plan_and_apply()` / `planAndApply()` with explicit risk allowances.
+6. **Follow structured remediation**: Every failure envelope includes `error.remediation[]` (`action`, `description`, optional `command`, `safe_auto`). Only auto-execute steps with `safe_auto: true`.
 
 ## Non-Negotiable Safety Rules
 

@@ -770,6 +770,15 @@ CommandResult cmd_install_or_plan(const RequestContext& ctx) {
             files_map.as_object_mut()[rel] = std::move(fm);
         }
 
+        if (files_map.as_object().empty()) {
+            safe_remove_path(staging, rerr);
+            return CommandResult::fail(
+                ctx.cmd, 4, "ERR_SCHEMA_INVALID",
+                "Archive for '" + pkg_id + "' extracted 0 files (subfolder='" + rp.subfolder +
+                "', strip_single_root=" + std::string(rp.strip_single_root ? "true" : "false") + ")"
+            );
+        }
+
         synthesize_missing_uids(staging, pkg_id, files_map);
 
         if (is_ci) {

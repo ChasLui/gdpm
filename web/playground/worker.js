@@ -4,6 +4,7 @@ const STORE_ROOT = "/store";
 const REGISTRY_ROOT = "/registry";
 const REGISTRY_SRC_ROOT = "/registry_src";
 const READABLE_ROOTS = [WORKSPACE_ROOT, STORE_ROOT, REGISTRY_ROOT];
+const COMMUNITY_REGISTRY_URL = "https://raw.githubusercontent.com/ChasLui/gdpm-registry/main/index.json";
 
 let wasmModule = null;
 let fsApi = null;
@@ -194,16 +195,16 @@ function execCore(req, config) {
     typeof wasmModule.stringToUTF8 === "function" &&
     typeof wasmModule.UTF8ToString === "function"
   ) {
-    const cfgPtr = allocUtf8String(JSON.stringify(safeConfig));
-    const reqPtr = allocUtf8String(JSON.stringify(req));
-    let outPtr = 0;
+    let cfgPtr = 0;
+    let reqPtr = 0;
     try {
-      outPtr = wasmModule._gdpm_wasm_exec_with_config(cfgPtr, reqPtr);
+      cfgPtr = allocUtf8String(JSON.stringify(safeConfig));
+      reqPtr = allocUtf8String(JSON.stringify(req));
+      const outPtr = wasmModule._gdpm_wasm_exec_with_config(cfgPtr, reqPtr);
       raw = outPtr ? wasmModule.UTF8ToString(outPtr) : "";
     } finally {
-      wasmModule._gdpm_wasm_free(cfgPtr);
-      wasmModule._gdpm_wasm_free(reqPtr);
-      if (outPtr) wasmModule._gdpm_wasm_free(outPtr);
+      if (cfgPtr) wasmModule._gdpm_wasm_free(cfgPtr);
+      if (reqPtr) wasmModule._gdpm_wasm_free(reqPtr);
     }
   } else {
     raw = wasmModule.ccall(
@@ -367,7 +368,7 @@ function seedVirtualRegistry() {
             download_url: router130.archiveUrl,
             archive_sha256: router130.archiveSha256,
             dependencies: {
-              "godot-ui": { source: "registry", version: "^2.1.0" },
+              "godot-ui": "^2.1.0",
             },
           },
         },
@@ -527,6 +528,45 @@ async function handleMessage(event) {
 
     if (!wasmModule) {
       throw new Error("WASM runtime is not initialized yet");
+    }
+
+    if (message.type === "fetchCommunityRegistry") {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 10000);
+      try {
+        const response = await fetch(COMMUNITY_REGISTRY_URL, {
+          headers: { Accept: "application/json" },
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        const rawText = await response.text();
+        const parsed = JSON.parse(rawText);
+        if (!parsed || parsed.index_version !== 1 || !parsed.packages || typeof parsed.packages !== "object") {
+          throw new Error("Invalid community registry index payload");
+        }
+        const serialized = JSON.stringify(parsed, null, 2) + "\n";
+        writeTextFile(`${REGISTRY_ROOT}/community-index.json`, serialized);
+        self.postMessage({
+          id,
+          ok: true,
+          packageCount: Object.keys(parsed.packages).length,
+          generatedAt: String(parsed.generated_at || ""),
+          files: snapshotFiles(),
+          vfs: await vfsController.getStats(),
+        });
+      } catch (fetchErr) {
+        self.postMessage({
+          id,
+          ok: false,
+          offline: true,
+          error: fetchErr && fetchErr.message ? fetchErr.message : String(fetchErr),
+        });
+      } finally {
+        clearTimeout(timeoutId);
+      }
+      return;
     }
 
     if (message.type === "loadScenario") {
