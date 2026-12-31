@@ -18,7 +18,7 @@ func AbiVersion() uint32 {
 }
 
 func CoreVersion() string {
-	return "0.1.0-wazero-stub"
+	return "0.1.1-wazero-stub"
 }
 
 func NewClient(_ string) (*Client, error) {
