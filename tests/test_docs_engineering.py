@@ -222,6 +222,67 @@ def test_t69_ssot_drift_and_generator_idempotency():
             f"T69 missed orphan doc detection: {nav_violations}"
         )
 
+        import sync_i18n_docs  # noqa: E402
+
+        with tempfile.TemporaryDirectory(prefix="gdpm_t69_i18n_") as i18n_tmp:
+            i18n_root = Path(i18n_tmp)
+            (i18n_root / "docs" / "adr").mkdir(parents=True)
+            (i18n_root / "docs" / "zh-CN" / "adr").mkdir(parents=True)
+            en_doc = (
+                "# Sample Spec\n\n"
+                "> [Home](../../README.md)\n\n"
+                "## 1. Overview\n\n"
+                "This English specification defines deterministic behavior for ERR_INVALID_ARGS validation.\n\n"
+                "## 2. Schema\n\n"
+                "<!-- gdpm:schema=none -->\n"
+                "```json\n"
+                '{"ok": true}\n'
+                "```\n"
+            )
+            zh_doc = (
+                "# 示例规范\n\n"
+                "> [首页](../../../README.zh-CN.md)\n\n"
+                "## 1. 概述\n\n"
+                "本中文规范严格定义 ERR_INVALID_ARGS 参数校验的确定性行为与错误退出码语义。\n\n"
+                "## 2. Schema\n\n"
+                "<!-- gdpm:schema=none -->\n"
+                "```json\n"
+                '{"ok": true}\n'
+                "```\n"
+            )
+            en_rel = "docs/adr/0001-sample.md"
+            zh_rel = "docs/zh-CN/adr/0001-sample.md"
+            (i18n_root / en_rel).write_text(en_doc, encoding="utf-8")
+            assert any("missing zh-CN mirror" in v for v in sync_i18n_docs.audit_repository(i18n_root))
+
+            (i18n_root / zh_rel).write_text(zh_doc.replace("ERR_INVALID_ARGS", "ERR_MISSING"), encoding="utf-8")
+            ok_bad, errs_bad = sync_i18n_docs.stamp_pair(i18n_root, en_rel)
+            assert not ok_bad and any("ERR_* codes" in e for e in errs_bad), errs_bad
+
+            (i18n_root / zh_rel).write_text(zh_doc, encoding="utf-8")
+            ok_good, errs_good = sync_i18n_docs.stamp_pair(i18n_root, en_rel)
+            assert ok_good and not errs_good, errs_good
+            assert sync_i18n_docs.audit_repository(i18n_root) == []
+
+            (i18n_root / en_rel).write_text(en_doc + "\nUpdated line.\n", encoding="utf-8")
+            assert any("stale translation" in v for v in sync_i18n_docs.audit_repository(i18n_root))
+
+            (i18n_root / en_rel).write_text(en_doc, encoding="utf-8")
+            (i18n_root / zh_rel).write_text(
+                zh_doc.replace("本中文规范严格定义 ERR_INVALID_ARGS 参数校验的确定性行为与错误退出码语义。", "English untranslated ERR_INVALID_ARGS."),
+                encoding="utf-8",
+            )
+            assert any("untranslated" in v for v in sync_i18n_docs.audit_repository(i18n_root))
+
+            (i18n_root / zh_rel).write_text(zh_doc.replace("## 2. Schema\n\n", ""), encoding="utf-8")
+            assert any("H2 section count mismatch" in v for v in sync_i18n_docs.audit_repository(i18n_root))
+
+            (i18n_root / zh_rel).write_text(zh_doc, encoding="utf-8")
+            ok_restamp, _ = sync_i18n_docs.stamp_pair(i18n_root, en_rel)
+            assert ok_restamp
+            (i18n_root / "docs" / "zh-CN" / "orphan.md").write_text("# 孤儿\n", encoding="utf-8")
+            assert any("orphan zh-CN mirror" in v for v in sync_i18n_docs.audit_repository(i18n_root))
+
     print("[PASS] T69: SSOT drift detection & generate_docs idempotency")
 
 
@@ -252,6 +313,7 @@ def test_t70_markdownlint_policy_adrs_and_llms_txt():
         "0001-single-core-eleven-entrypoints.md",
         "0002-flat-semver-and-volume-sharded-cas.md",
         "0003-agent-first-mcp-and-schema-ssot.md",
+        "0004-bilingual-documentation-ssot-and-anti-split-brain.md",
     )
     for adr_name in expected_adrs:
         adr_path = REPO / "docs" / "adr" / adr_name
@@ -260,10 +322,11 @@ def test_t70_markdownlint_policy_adrs_and_llms_txt():
         for section in ("## Context", "## Decision", "## Consequences"):
             assert section in adr_text, f"T70 ADR {adr_name} missing section '{section}'"
 
-    llms_path = REPO / "llms.txt"
-    assert llms_path.is_file(), "T70 missing llms.txt"
-    llms_links = check_docs_engineering.collect_local_links(llms_path, REPO)
-    assert len(llms_links) >= 15, f"T70 expected >= 15 resolved links in llms.txt, got {len(llms_links)}"
+    for llms_name in ("llms.txt", "llms-zh.txt"):
+        llms_path = REPO / llms_name
+        assert llms_path.is_file(), f"T70 missing {llms_name}"
+        llms_links = check_docs_engineering.collect_local_links(llms_path, REPO)
+        assert len(llms_links) >= 15, f"T70 expected >= 15 resolved links in {llms_name}, got {len(llms_links)}"
 
     print("[PASS] T70: markdownlint-cli2 policy, ADR completeness & llms.txt integrity")
 

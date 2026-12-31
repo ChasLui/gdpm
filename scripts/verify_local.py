@@ -22,6 +22,7 @@ import check_docs_engineering  # noqa: E402
 import check_github_hygiene  # noqa: E402
 import generate_docs  # noqa: E402
 import sync_embedded_schemas  # noqa: E402
+import sync_i18n_docs  # noqa: E402
 
 
 def run(cmd, env=None, label=""):
@@ -203,6 +204,17 @@ def _audit_cross_platform_and_structural_contracts() -> None:
             f"Bare assert forbidden in scripts/check_live_registry.py (line {getattr(node, 'lineno', '?')})",
         )
 
+    sync_i18n_path = REPO / "scripts/sync_i18n_docs.py"
+    sync_i18n_tree = ast.parse(sync_i18n_path.read_text(encoding="utf-8"), filename=str(sync_i18n_path))
+    for node in ast.walk(sync_i18n_tree):
+        require(
+            not isinstance(node, ast.Assert),
+            f"Bare assert forbidden in scripts/sync_i18n_docs.py (line {getattr(node, 'lineno', '?')})",
+        )
+
+    hook_txt = hook_file.read_text(encoding="utf-8")
+    require("sync_i18n_docs" in hook_txt, "Missing sync_i18n_docs check in .githooks/pre-commit")
+
     shared_cli_flags = (
         "--tag",
         "--source",
@@ -353,6 +365,9 @@ def static_audit():
     doc_drift = generate_docs.check_up_to_date(REPO)
     require(not doc_drift, "Generated documentation drift:\n" + "\n".join(doc_drift))
 
+    i18n_violations = sync_i18n_docs.audit_repository(REPO)
+    require(not i18n_violations, "Bilingual documentation parity violations:\n" + "\n".join(i18n_violations))
+
     doc_violations = check_docs_engineering.audit_repository(REPO, gdpm_bin=None, run_mermaid_cli=False)
     require(not doc_violations, "Markdown documentation engineering violations:\n" + "\n".join(doc_violations))
 
@@ -368,9 +383,10 @@ def static_audit():
         pages_violations = build_pages_site.verify_built_site(pages_out, REPO)
         require(not pages_violations, "GitHub Pages site violations:\n" + "\n".join(pages_violations))
 
+    pair_count = len(sync_i18n_docs.discover_bilingual_pairs(REPO))
     print(
         f"[PASS] Static audit: {len(schemas)} schemas, {len(gd_files)} GDScript files, "
-        f"{len(c_funcs)} C ABI symbols, 23/23 ERR_* parity (core/catalog/skill), Agent env (8 harnesses), Docs SSOT, GitHub Pages, Git/GitHub hygiene & privacy clean"
+        f"{len(c_funcs)} C ABI symbols, 23/23 ERR_* parity (core/catalog/skill), {pair_count} bilingual doc pairs, Agent env (8 harnesses), Docs SSOT, GitHub Pages, Git/GitHub hygiene & privacy clean"
     )
 
 

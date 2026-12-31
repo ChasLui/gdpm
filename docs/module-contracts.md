@@ -1,59 +1,59 @@
-# 核心模块接口契约与错误码规范（Module Contracts）
+# Core module interface contracts and error code specification
 
-> 本文档属于 **`gdpm` & `gdx`（Godot 4.7.2 多入口包管理方案）** 架构设计文档集。返回总览：[README.md](../README.md) · [文档中心](./README.md)。
-> 相关文档：[总体架构](./architecture.md) · [清单与依赖解析](./manifests-and-resolution.md) · [JSON Schema 规范](./json-schema.md) · [CAS 存储与链接引擎](./storage-and-linking.md) · [多注册表适配器](./registries.md) · [临时工具运行器 `gdx`](./gdx-runner.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [高性能架构](./performance.md) · [AI Agent 规范](./agent-integration.md) · [测试与验收矩阵](./testing-and-verification.md)
+> This document is part of the **`gdpm` and `gdx` (Godot 4.7.2 multi-entry package manager)** design documentation set. Navigation: [Repository Overview](../README.md) · [Documentation Hub](./README.md) · [简体中文](./zh-CN/module-contracts.md).
+> Related documents: [Architecture Overview](./architecture.md) · [Manifests and Resolution](./manifests-and-resolution.md) · [JSON Schema Specification](./json-schema.md) · [Storage and Linking Engine](./storage-and-linking.md) · [Multi-Registry Adapters](./registries.md) · [Ephemeral Tool Runner `gdx`](./gdx-runner.md) · [CLI and CI/CD](./cli-and-ci.md) · [Performance Architecture](./performance.md) · [AI Agent Integration](./agent-integration.md) · [Testing and Verification Matrix](./testing-and-verification.md)
 
-本文档为同源内核（`libgdpm_core` C++20 与纯 GDScript 兜底）下 10 个核心模块定义**零歧义的公开接口签名、强类型数据模型（DTO）、异步协程约定、全局稳定错误码映射表以及十一端 C ABI 绑定契约**，供 Phase 1–3 多端并行编码时严格遵循。契约已落地于 `core_cpp/` 与 `addons/gdpm/` 并由 `T1–T93` 自动化门禁持续校验。
+This document defines unambiguous public method signatures, typed data transfer objects (DTOs), async coroutine rules, canonical error-code mappings, and the 11-target C ABI binding contract for the 10 core modules shared by `libgdpm_core` (C++20) and the pure GDScript fallback. These contracts govern parallel implementation across Phase 1–3, live in `core_cpp/` and `addons/gdpm/`, and are continuously verified by `T1–T93`.
 
 ---
 
-## 1. 全局公共基础类型与错误码规范
+## 1. Shared base types and error code specification
 
-### 1.1 `GdpmResult` 统一返回对象（零异常传播）
+### 1.1 `GdpmResult` unified return object (zero exception propagation)
 
-所有可能失败的内核同步/异步函数一律返回 `GdpmResult`（详见 [总体架构 §3.1](./architecture.md#31-统一返回值与错误传播契约gdpmresult)），禁止裸返回 `null` 或裸 `Error` 枚举：
+Every core synchronous or asynchronous function that can fail returns `GdpmResult` (see [Architecture Overview §3.1](./architecture.md#31-unified-return-value-and-error-propagation-contract-gdpmresult)). Returning bare `null` or a bare `Error` enum is prohibited:
 
-| 工厂方法 / 字段 | 类型签名 | 说明 |
+| Factory method / helper | Type signature | Description |
 | --- | --- | --- |
-| `GdpmResult.success(val: Variant, warns: Array[String] = [])` | `static -> GdpmResult` | 构造成功结果（`ok = true`, `exit_code = 0`） |
-| `GdpmResult.fail(code: String, exit: int, msg: String, ctx: Dictionary = {})` | `static -> GdpmResult` | 构造失败结果（`ok = false`），附带机器可读错误码与诊断上下文 |
-| `merge_warnings(other: GdpmResult)` | `-> void` | 透传合并下游调用产生的非致命告警 |
+| `GdpmResult.success(val: Variant, warns: Array[String] = [])` | `static -> GdpmResult` | Builds a success result (`ok = true`, `exit_code = 0`) |
+| `GdpmResult.fail(code: String, exit: int, msg: String, ctx: Dictionary = {})` | `static -> GdpmResult` | Builds a failure result (`ok = false`) with a machine-readable error code and diagnostic context |
+| `merge_warnings(other: GdpmResult)` | `-> void` | Propagates non-fatal warnings from downstream calls |
 
-### 1.2 全局稳定错误码与 CLI 退出码映射表
+### 1.2 Canonical error code and CLI exit code mapping
 
-| `error_code`（机器可读） | 归属模块 | CLI 退出码 | 典型触发场景 |
+| `error_code` (machine-readable) | Owning module | CLI exit code | Typical trigger |
 | --- | --- | :---: | --- |
-| `ERR_INVALID_ARGS` | `cli` | `2` | 未知子命令、非法标志或缺少必填参数 |
-| `ERR_MANIFEST_INVALID` | `manifest` | `2` | `godot.json` 语法错误、包名非法、路径越界或大小写重复 |
-| `ERR_LOCKFILE_UNSUPPORTED` | `lockfile` | `2` | `lockfile_version` 高于当前内核支持版本或结构损坏 |
-| `ERR_SEMVER_CONFLICT` | `resolver` | `3` | 同名包 SemVer 区间交集为空且无根 `overrides` 裁决 |
-| `ERR_SOURCE_CONFLICT` | `resolver` | `3` | 同名包被不同上游仓库或不同注册表引用（跨源冲突） |
-| `ERR_GODOT_VERSION_INCOMPATIBLE` | `resolver` | `3` | 所有候选包版本均不满足当前宿主 Godot 4.7.2 版本 |
-| `ERR_ENGINE_FLAVOR_MISMATCH` | `resolver` | `3` | 包要求 `engine_flavor: "mono"`（或 `"standard"`）但与当前宿主引擎形态不匹配 |
-| `ERR_REGISTRY_NOT_FOUND` | `registry` | `4` | 包名、仓库或指定 Tag/Release 返回 HTTP 404 |
-| `ERR_AUTH_REQUIRED` | `registry` | `4` | 私有源返回 401/403（非限流）且未配置有效 Token |
-| `ERR_RATE_LIMITED` | `registry` | `4` | 触发 GitHub/上游 403/429 速率限制且重试耗尽 |
-| `ERR_UPSTREAM_5XX` | `registry` | `4` | 上游服务异常（含新版 Asset Store Beta 500） |
-| `ERR_NETWORK_TIMEOUT` | `registry` | `4` | 连接/读取超时或 TLS 证书校验失败 |
-| `ERR_SCHEMA_INVALID` | `registry` | `4` | 响应非合法 JSON（如 HTML/HTMX 页面）或缺少必要字段 |
-| `ERR_UNSUPPORTED_OPERATION` | `registry` | `4` | 适配器不支持目标能力（如旧版 AssetLib 传递依赖或未开启实验性 Asset Store） |
-| `ERR_HASH_MISMATCH` | `installer`, `cas_store` | `5` | 归档 SHA-256 或文件级 SHA-256 校验失败（排除 Tag 重压缩漂移） |
-| `ERR_ZIP_SECURITY_VIOLATION` | `installer` | `5` | 检测到 `..` 路径穿越、Zip Bomb、归档内大小写冲突或 Windows 保留名 |
-| `ERR_USER_REJECTED` | `installer`, `gdx_runner` | `5` | 用户拒绝审阅确认、非 TTY 缺 `--yes`、或拒绝 `executable_paths` |
-| `ERR_STORE_PERMISSION_UNSAFE` | `cas_store` | `5` | CAS 目录非当前用户独占权限（如多用户可写） |
-| `ERR_FS_IO_FAILED` | `cas_store`, `linker` | `6` | 磁盘满、权限不足、或跨卷硬链接被显式禁用降级 |
-| `ERR_LOCAL_DEP_MISSING` | `installer` | `6` | `ci-install` 模式下 `source: "local"` 相对路径不存在 |
-| `ERR_SELF_UPDATE_IN_EDITOR` | `installer`, `editor_bridge` | `6` | 试图在运行中的编辑器内热升级/卸载 `gdpm` 自身 |
-| `ERR_LOCKFILE_DRIFT` | `lockfile`, `installer` | `7` | `ci-install` / `--frozen-lockfile` 缺失锁文件或 `manifest_hash` 失配 |
-| `ERR_CANCELLED` | `installer`, `gdx_runner` | `130` | 收到 SIGINT 或编辑器进度条点击取消/停止 |
+| `ERR_INVALID_ARGS` | `cli` | `2` | Unknown subcommand, invalid flag, or missing required argument |
+| `ERR_MANIFEST_INVALID` | `manifest` | `2` | Invalid `godot.json` syntax, bad package name, path escape, or case collision |
+| `ERR_LOCKFILE_UNSUPPORTED` | `lockfile` | `2` | `lockfile_version` newer than supported or corrupted structure |
+| `ERR_SEMVER_CONFLICT` | `resolver` | `3` | Empty SemVer intersection for a package with no root `overrides` rule |
+| `ERR_SOURCE_CONFLICT` | `resolver` | `3` | Same package ID referenced from different upstream repos or registries |
+| `ERR_GODOT_VERSION_INCOMPATIBLE` | `resolver` | `3` | No candidate version matches the host Godot 4.7.2 version |
+| `ERR_ENGINE_FLAVOR_MISMATCH` | `resolver` | `3` | Package requires `engine_flavor: "mono"` (or `"standard"`) that mismatches the host build |
+| `ERR_REGISTRY_NOT_FOUND` | `registry` | `4` | Package name, repository, or requested tag/release returned HTTP 404 |
+| `ERR_AUTH_REQUIRED` | `registry` | `4` | Private source returned HTTP 401/403 (non-rate-limit) without a valid token |
+| `ERR_RATE_LIMITED` | `registry` | `4` | GitHub or upstream HTTP 403/429 rate limit exhausted after retries |
+| `ERR_UPSTREAM_5XX` | `registry` | `4` | Upstream server error (including Asset Store Beta HTTP 500) |
+| `ERR_NETWORK_TIMEOUT` | `registry` | `4` | Connection/read timeout or TLS certificate verification failure |
+| `ERR_SCHEMA_INVALID` | `registry` | `4` | Response is not valid JSON (such as HTML/HTMX) or misses required fields |
+| `ERR_UNSUPPORTED_OPERATION` | `registry` | `4` | Adapter lacks the capability (such as legacy AssetLib transitive deps or disabled experimental Asset Store) |
+| `ERR_HASH_MISMATCH` | `installer`, `cas_store` | `5` | Archive or per-file SHA-256 mismatch (excluding tag recompression drift) |
+| `ERR_ZIP_SECURITY_VIOLATION` | `installer` | `5` | Detected `..` traversal, zip bomb, archive case collision, or Windows reserved filename |
+| `ERR_USER_REJECTED` | `installer`, `gdx_runner` | `5` | User declined review, non-TTY lacked `--yes`, or `executable_paths` rejected |
+| `ERR_STORE_PERMISSION_UNSAFE` | `cas_store` | `5` | CAS directory is not restricted exclusively to the current user |
+| `ERR_FS_IO_FAILED` | `cas_store`, `linker` | `6` | Disk full, permission denied, or cross-volume hardlink fallback explicitly disabled |
+| `ERR_LOCAL_DEP_MISSING` | `installer` | `6` | Relative `source: "local"` path missing during `ci-install` |
+| `ERR_SELF_UPDATE_IN_EDITOR` | `installer`, `editor_bridge` | `6` | Attempted to hot-upgrade or uninstall `gdpm` inside a running editor |
+| `ERR_LOCKFILE_DRIFT` | `lockfile`, `installer` | `7` | Missing lockfile or `manifest_hash` mismatch under `ci-install` or `--frozen-lockfile` |
+| `ERR_CANCELLED` | `installer`, `gdx_runner` | `130` | Received `SIGINT` or editor cancel button clicked |
 
 ---
 
-## 2. 核心数据模型（DTO）契约
+## 2. Core data model (DTO) contracts
 
-所有 DTO 均继承 `RefCounted`，支持确定性 `to_dict() -> Dictionary` 与 `from_dict(d: Dictionary) -> GdpmResult`，严禁在 DTO 内部持有 `Node` 或 `EditorInterface` 引用（确保可安全跨线程或离线单测）：
+All DTOs extend `RefCounted` and expose deterministic `to_dict() -> Dictionary` and `from_dict(d: Dictionary) -> GdpmResult`. DTOs must never hold `Node` or `EditorInterface` references so they stay safe for background threads and offline unit tests:
 
-| 模型类名 | 核心字段 | 归属模块 |
+| Model class | Core fields | Owning module |
 | --- | --- | --- |
 | `ManifestModel` | `schema_uri: String`, `name: String`, `version: String`, `godot_version: String`, `engine_flavor: String`, `runtime: String`, `install_root: String`, `cache_dir: String`, `store_dir: String`, `import_method: String`, `registries: Dictionary`, `dependencies: Dictionary[String, DepSpec]`, `dev_dependencies: Dictionary[String, DepSpec]`, `overrides: Dictionary`, `bin: Dictionary`, `requires_editor: bool`, `executable_paths: PackedStringArray`, `resource_pack: String` | `manifest` |
 | `DepSpec` | `pkg_id: String`, `source: String`, `version_range: String`, `repo: String`, `registry: String`, `asset_id: String`, `store_url: String`, `subfolder: String`, `exclude: PackedStringArray`, `auto_enable: bool`, `local_path: String`, `link: bool`, `is_dev: bool` | `manifest` |
@@ -65,100 +65,100 @@
 
 ---
 
-## 3. 十大子系统公开方法签名契约
+## 3. Public method signature contracts for the 10 subsystems
 
-> 约定：下列 10 个子系统同时对应 **`libgdpm_core`（C++20 `gdpm::*Service`）** 与 **纯 GDScript 兜底（`addons/gdpm/core/*.gd`）** 的同源行为契约；错误码枚举、退出码映射与 Draft 2020-12 Schema 均由 SSOT 元数据自动生成。标注 `[async]` 的方法使用 Godot 4 协程（`await`），调用方必须 `await`；标注 `[thread-safe]` 的方法可安全在 `WorkerThreadPool` / C++ 线程池中调用，严禁触碰 SceneTree。
+> Convention: The 10 subsystems below define the shared behavioral contract for both **`libgdpm_core` (C++20 `gdpm::*Service`)** and the **pure GDScript fallback (`addons/gdpm/core/*.gd`)**. Error-code enums, exit-code maps, and Draft 2020-12 schemas come from SSOT metadata. Methods marked `[async]` are Godot 4 coroutines that callers must `await`. Methods marked `[thread-safe]` run safely on `WorkerThreadPool` or C++ thread pools and must not touch the `SceneTree`.
 
-### 3.1 `manifest.gd`（清单解析与校验）
+### 3.1 `manifest.gd` (manifest parsing and validation)
 
-- `load_from_file(abs_path: String) -> GdpmResult` — 解析并校验 `godot.json`，返回 `ManifestModel`。
-- `validate_manifest(model: ManifestModel, plugin_cfg_path: String = "") -> GdpmResult` — 执行包 ID 规范、路径沙箱、大小写重名及可选 `plugin.cfg` 版本一致性校验。
-- `compute_manifest_hash(model: ManifestModel) -> String` — 对影响求解与物化的字段子集按递归键序规范化后计算 `sha256:...`。
-- `save_to_file(abs_path: String, model: ManifestModel) -> GdpmResult` — 确定性 2 空格 LF 序列化，先写 `.tmp` 再原子 `rename`。
+- `load_from_file(abs_path: String) -> GdpmResult`: Parses and validates `godot.json`, returning `ManifestModel`.
+- `validate_manifest(model: ManifestModel, plugin_cfg_path: String = "") -> GdpmResult`: Enforces package ID format, path sandboxing, case-insensitive uniqueness, and optional `plugin.cfg` version match.
+- `compute_manifest_hash(model: ManifestModel) -> String`: Canonicalizes resolution- and materialization-affecting fields in recursive key order and computes `sha256:...`.
+- `save_to_file(abs_path: String, model: ManifestModel) -> GdpmResult`: Serializes deterministically with 2-space indent and LF endings, writes to `.tmp`, then atomically renames into place.
 
-### 3.2 `lockfile.gd`（确定性锁文件管理）
+### 3.2 `lockfile.gd` (deterministic lockfile management)
 
-- `load_from_file(abs_path: String) -> GdpmResult` — 校验 `lockfile_version == 1` 并返回 `LockfileModel`。
-- `verify_against_manifest(lock: LockfileModel, manifest: ManifestModel) -> GdpmResult` — 核对 `manifest_hash`，失配返回 `ERR_LOCKFILE_DRIFT`（退出码 `7`）。
-- `save_to_file(abs_path: String, lock: LockfileModel) -> GdpmResult` — 使用 `JSON.stringify(d, "  ", true)` 递归键序排序、末尾单 LF，原子替换落盘。
+- `load_from_file(abs_path: String) -> GdpmResult`: Checks `lockfile_version == 1` and returns `LockfileModel`.
+- `verify_against_manifest(lock: LockfileModel, manifest: ManifestModel) -> GdpmResult`: Compares `manifest_hash` and returns `ERR_LOCKFILE_DRIFT` (exit code `7`) on mismatch.
+- `save_to_file(abs_path: String, lock: LockfileModel) -> GdpmResult`: Serializes with `JSON.stringify(d, "  ", true)`, recursive key sort, single trailing LF, and atomic rename.
 
-### 3.3 `resolver.gd`（扁平化 SemVer 与来源冲突求解器）
+### 3.3 `resolver.gd` (flat SemVer and source-conflict solver)
 
-- `parse_semver(ver_str: String) -> GdpmResult` `[thread-safe]` — 解析为整数化 `(major, minor, patch, prerelease)` 结构。
-- `parse_range(range_str: String) -> GdpmResult` `[thread-safe]` — 解析 `^`/`~`/`>=`/`||` 为区间并集。
-- `intersect_ranges(a: Variant, b: Variant) -> Variant` `[thread-safe]` — O(1) 整数边界求交集。
-- `resolve(manifest: ManifestModel, existing_lock: LockfileModel, registry_router: Object, opts: Dictionary) -> GdpmResult` `[async]` — 执行来源一致性校验、Top-1 惰性预读、MRV 启发式与冲突记忆化回溯，输出扁平 `ResolvedGraph`。
+- `parse_semver(ver_str: String) -> GdpmResult` `[thread-safe]`: Parses into integer `(major, minor, patch, prerelease)`.
+- `parse_range(range_str: String) -> GdpmResult` `[thread-safe]`: Parses `^`, `~`, `>=`, and `||` into interval unions.
+- `intersect_ranges(a: Variant, b: Variant) -> Variant` `[thread-safe]`: Computes interval intersection in O(1) integer math.
+- `resolve(manifest: ManifestModel, existing_lock: LockfileModel, registry_router: Object, opts: Dictionary) -> GdpmResult` `[async]`: Enforces source consistency, Top-1 lazy prefetch, MRV heuristics, and memoized conflict backtracking to produce a flat `ResolvedGraph`.
 
-### 3.4 `registry_adapter.gd` 与多注册表路由（`registry`）
+### 3.4 `registry_adapter.gd` and multi-registry router (`registry`)
 
-- 统一基类契约见 [多注册表适配器 §2.1](./registries.md#21-核心方法接口契约-已确认规范)：`list_versions`、`fetch_version_manifest`、`resolve_download`、`search` 均返回 `GdpmResult` `[async]`。
-- `HttpPoolClient.request_json(url: String, headers: PackedStringArray, cache_opts: Dictionary) -> GdpmResult` `[async]` — 内置 Singleflight 去重、ETag/304、二进制 `.bin` 镜像（`allow_objects = false`）与指数退避重试。
-- `HttpPoolClient.download_file(url: String, dest_abs_path: String, headers: PackedStringArray) -> GdpmResult` `[async]` — 流式落盘，鉴权请求强制 `max_redirects = 0`，手动跟随重定向并在跨 Host 时剥离 `Authorization`/`Cookie`。
+- Base adapter contract (see [Multi-Registry Adapters §2.1](./registries.md#21-core-method-interface-contract-approved-spec)): `list_versions`, `fetch_version_manifest`, `resolve_download`, and `search` all return `GdpmResult` `[async]`.
+- `HttpPoolClient.request_json(url: String, headers: PackedStringArray, cache_opts: Dictionary) -> GdpmResult` `[async]`: Provides singleflight deduplication, ETag/304 caching, binary `.bin` mirror (`allow_objects = false`), and exponential backoff retries.
+- `HttpPoolClient.download_file(url: String, dest_abs_path: String, headers: PackedStringArray) -> GdpmResult` `[async]`: Streams directly to disk. Authenticated requests force `max_redirects = 0`, follow redirects manually, and strip `Authorization` and `Cookie` headers on cross-host hops.
 
-### 3.5 `cas_store.gd`（按卷分库 SHA-256 CAS）
+### 3.5 `cas_store.gd` (volume-sharded SHA-256 CAS)
 
-- `resolve_store_root(project_root: String, explicit_store_dir: String) -> GdpmResult` — 执行显式覆盖 → 系统默认卷探针 → 同卷 `.gdpm-store` → `.godot_pm/store` 回退决策。
-- `acquire_lock(store_root: String, timeout_ms: int = 10000) -> GdpmResult` / `release_lock(lock_handle: Variant) -> void` — 管理 `<store>/.lock` 跨进程排他锁与陈旧锁回收。
-- `check_blobs_present(store_root: String, files_map: Dictionary) -> Dictionary` — 批量检查 `files/<h[0:2]>/<h[2:]>` 存在性与大小，供**CAS 全命中零下载短路**判定。
-- `ingest_archive_parallel(store_root: String, zip_path: String, extraction_cfg: Dictionary) -> GdpmResult` — 主线程完成 ZIP 安全审计，经 `WorkerThreadPool.add_group_task()`（上限 `min(CPU, 8)`）并行解压 + 原生 `HASH_SHA256` 原子入库 + 单次批量设只读。
-- `register_project_refs(store_root: String, project_root: String, lockfile_sha256: String, hashes: PackedStringArray, trees: PackedStringArray) -> GdpmResult` — 原子写入 `<store>/projects/<proj_hash>.json`。
-- `status(store_root: String) -> GdpmResult` / `verify(store_root: String, opts: Dictionary) -> GdpmResult` / `prune(store_root: String, opts: Dictionary) -> GdpmResult` — 运维三件套（`verify` 支持 `--fast` 与多核并行；`prune` 持锁聚合 `projects/*.json` 并含 10 分钟活跃保护窗口与 `trees/` 同步回收）。
+- `resolve_store_root(project_root: String, explicit_store_dir: String) -> GdpmResult`: Evaluates explicit override, OS default volume probe, same-volume `.gdpm-store`, and `.godot_pm/store` fallback in order.
+- `acquire_lock(store_root: String, timeout_ms: int = 10000) -> GdpmResult` and `release_lock(lock_handle: Variant) -> void`: Manage the cross-process `<store>/.lock` exclusive lock with stale-lock reclamation.
+- `check_blobs_present(store_root: String, files_map: Dictionary) -> Dictionary`: Checks `files/<h[0:2]>/<h[2:]>` existence and byte size in batch to support zero-download CAS short-circuiting.
+- `ingest_archive_parallel(store_root: String, zip_path: String, extraction_cfg: Dictionary) -> GdpmResult`: Runs ZIP safety audit on the main thread, extracts in parallel via `WorkerThreadPool.add_group_task()` (capped at `min(CPU, 8)`), hashes atomically with native `HASH_SHA256`, and marks files read-only in one batch.
+- `register_project_refs(store_root: String, project_root: String, lockfile_sha256: String, hashes: PackedStringArray, trees: PackedStringArray) -> GdpmResult`: Atomically writes `<store>/projects/<proj_hash>.json`.
+- `status(store_root: String) -> GdpmResult`, `verify(store_root: String, opts: Dictionary) -> GdpmResult`, and `prune(store_root: String, opts: Dictionary) -> GdpmResult`: Maintenance trio (`verify` supports `--fast` and multi-core hashing; `prune` locks, aggregates `projects/*.json`, enforces a 10-minute active-write grace window, and reclaims orphaned `trees/`).
 
-### 3.6 `linker.gd`（跨平台批量物化与 `is_link()` 守卫）
+### 3.6 `linker.gd` (cross-platform batch materialization and `is_link()` guard)
 
-- `probe_capabilities(store_root: String, project_root: String) -> Dictionary` — 0 字节探针实测 `{ can_reflink, can_hardlink, can_symlink, can_junction }`。
-- `materialize_batch(store_root: String, target_staging_dir: String, files_map: Dictionary, method: String, tree_sha256: String = "") -> GdpmResult` — APFS 优先原子 `trees/<tree_sha256>/` + `cp -c -R`；Windows 优先 `-EncodedCommand` 单次 PowerShell UTF-8 批量 `New-Item -ItemType HardLink`（受限时回退分片 `cmd /c`）；POSIX 单次 `/bin/sh` 响应文件批处理。
-- `create_dir_link(link_path: String, target_path: String) -> GdpmResult` — Windows 优先 `cmd /c mklink /J`，POSIX 使用 `DirAccess.create_link()`。
-- `safe_remove_path(abs_path: String, allowed_root: String, cas_store_root: String = "") -> GdpmResult` — 强制先检 `DirAccess.is_link()`（防 #185）；Windows 清理只读硬链接后对 CAS 侧补回 `+R`。
+- `probe_capabilities(store_root: String, project_root: String) -> Dictionary`: Runs 0-byte probes to detect `{ can_reflink, can_hardlink, can_symlink, can_junction }`.
+- `materialize_batch(store_root: String, target_staging_dir: String, files_map: Dictionary, method: String, tree_sha256: String = "") -> GdpmResult`: Prefers atomic `trees/<tree_sha256>/` plus `cp -c -R` on APFS; uses a single `-EncodedCommand` UTF-8 PowerShell `New-Item -ItemType HardLink` batch on Windows (falling back to chunked `cmd /c` if restricted); uses a single `/bin/sh` response-file batch on POSIX.
+- `create_dir_link(link_path: String, target_path: String) -> GdpmResult`: Prefers `cmd /c mklink /J` on Windows and `DirAccess.create_link()` on POSIX.
+- `safe_remove_path(abs_path: String, allowed_root: String, cas_store_root: String = "") -> GdpmResult`: Calls `DirAccess.is_link()` first (prevents #185). On Windows, restores `+R` on the CAS blob after removing a read-only hardlink.
 
-### 3.7 `installer.gd`（事务编排器）
+### 3.7 `installer.gd` (transaction orchestrator)
 
-- `plan_install(project_root: String, opts: Dictionary) -> GdpmResult` `[async]` — 执行状态戳短路检查、依赖求解与审阅计划生成（返回 `Array[ReviewPlan]`，尚未修改 `res://addons/`）。
-- `execute_install(project_root: String, plans: Array[ReviewPlan], opts: Dictionary) -> GdpmResult` `[async]` — 执行下载/CAS 零下载 → 并行 Staging 预物化 → 停用旧插件 → Swap 原子切换（失败回滚 backup）→ 合并单次热重载 → 更新 `install-state.json` 与 `godot-lock.json`。
-- `eject_package(project_root: String, pkg_id: String, force: bool) -> GdpmResult` — 解绑硬链接/软链为独立可写副本并登记 `.godot_pm/ejected.json`。
-- `export_prepare(project_root: String, opts: Dictionary) -> GdpmResult` — 审计 `.gdextension` 软链（#109075）与大小写一致（#119526），支持 `--dereference` 与 `--restore`。
-- `pack_addon(addon_root: String, opts: Dictionary) -> GdpmResult` — 校验 `plugin.cfg`/`.uid`/`.import`/`executable_paths`，输出 ZIP 与双层 SHA-256 清单。
+- `plan_install(project_root: String, opts: Dictionary) -> GdpmResult` `[async]`: Runs state-stamp short-circuit checks, dependency solving, and review-plan construction (returns `Array[ReviewPlan]` without mutating `res://addons/`).
+- `execute_install(project_root: String, plans: Array[ReviewPlan], opts: Dictionary) -> GdpmResult` `[async]`: Runs download or CAS zero-download hit, parallel staging materialization, old-plugin disable, atomic swap (rolls back backup on failure), coalesced single reload, and updates `install-state.json` and `godot-lock.json`.
+- `eject_package(project_root: String, pkg_id: String, force: bool) -> GdpmResult`: Replaces a hardlink or symlink with an independent writable copy and records it in `.godot_pm/ejected.json`.
+- `export_prepare(project_root: String, opts: Dictionary) -> GdpmResult`: Audits `.gdextension` symlinks (#109075) and case consistency (#119526) with `--dereference` and `--restore` support.
+- `pack_addon(addon_root: String, opts: Dictionary) -> GdpmResult`: Validates `plugin.cfg`, `.uid`, `.import`, and `executable_paths`, then writes a ZIP archive and two-layer SHA-256 manifest.
 
-### 3.8 `editor_bridge.gd`（编辑器安全桥接）
+### 3.8 `editor_bridge.gd` (safe editor bridge)
 
-- `is_editor_runtime() -> bool` — **唯一判定入口**：严格返回 `Engine.is_editor_hint()`（严禁 `Engine.has_singleton("EditorInterface")`）。
-- `disable_plugins_before_swap(pkg_ids: PackedStringArray) -> Dictionary` — 记录原启用状态并安全停用目标插件。
-- `sync_filesystem_coalesced(changed_paths: PackedStringArray, requires_full_scan: bool) -> GdpmResult` `[async]` — 纯资产更新走 `update_file()`/`reimport_files()`；新增包/脚本走 `while fs.is_scanning()` → `fs.scan()` → `await fs.filesystem_changed`（规避 #83）。
-- `apply_plugin_enable_state(project_root: String, enable_map: Dictionary) -> GdpmResult` — 编辑器内调用 `set_plugin_enabled()`；无头模式仅在 `.godot/` 存在时合并保存 `project.godot` `[editor_plugins]`（严禁写无 `.godot/` 项目或 `override.cfg`）。
+- `is_editor_runtime() -> bool`: **Single source of truth** returning `Engine.is_editor_hint()` (never `Engine.has_singleton("EditorInterface")`).
+- `disable_plugins_before_swap(pkg_ids: PackedStringArray) -> Dictionary`: Records current enable states and disables target plugins safely.
+- `sync_filesystem_coalesced(changed_paths: PackedStringArray, requires_full_scan: bool) -> GdpmResult` `[async]`: Routes asset-only updates to `update_file()` and `reimport_files()`. Routes new packages or scripts through `while fs.is_scanning()`, then `fs.scan()`, then `await fs.filesystem_changed` (avoids #83).
+- `apply_plugin_enable_state(project_root: String, enable_map: Dictionary) -> GdpmResult`: Calls `set_plugin_enabled()` inside the editor. In headless mode, merges `[editor_plugins]` into `project.godot` only when `.godot/` already exists (never writes projects without `.godot/` or `override.cfg`).
 
-### 3.9 `gdx_runner.gd`（临时工具执行器）
+### 3.9 `gdx_runner.gd` (ephemeral tool runner)
 
-- `resolve_tool(tool_spec: String, project_root: String, opts: Dictionary) -> GdpmResult` `[async]` — 执行 Tier 1 → Tier 2 → Tier 3 解析链，返回待确认/待执行描述符。
-- `run_tool(prepared: Dictionary, tool_args: PackedStringArray, callbacks: Dictionary) -> GdpmResult` `[async]` — 自动识别 Windows `*_console.exe`，通过 `OS.execute_with_pipe()` + 日志读取 `Thread` 非阻塞运行，注入 `GDPM_TOOL_ROOT`/`GDPM_TOOL_DEPS_DIR`，支持 `cancel(run_id)` 触发 `OS.kill(pid)` 与临时目录清理。
+- `resolve_tool(tool_spec: String, project_root: String, opts: Dictionary) -> GdpmResult` `[async]`: Runs the Tier 1 to Tier 2 to Tier 3 lookup chain and returns a prepared descriptor.
+- `run_tool(prepared: Dictionary, tool_args: PackedStringArray, callbacks: Dictionary) -> GdpmResult` `[async]`: Detects Windows `*_console.exe`, runs non-blockingly via `OS.execute_with_pipe()` and a reader `Thread`, injects `GDPM_TOOL_ROOT` and `GDPM_TOOL_DEPS_DIR`, and handles `cancel(run_id)` via `OS.kill(pid)` plus temp cleanup.
 
-### 3.10 `cli.gd`（无头 `SceneTree` 入口）
+### 3.10 `cli.gd` (headless `SceneTree` entry point)
 
-- `_initialize() -> void` — 解析 `OS.get_cmdline_user_args()`（绝不读 `OS.get_cmdline_args()`），路由至对应内核命令（含 `validate`、`schema`、`mcp`、`--dry-run`/`--fields`/`--limit`），按 `--json` 输出单对象信封或人类可读终端日志，最后强制调用 `quit(res.exit_code)`。
+- `_initialize() -> void`: Parses `OS.get_cmdline_user_args()` (never `OS.get_cmdline_args()`), routes to core commands (including `validate`, `schema`, `mcp`, `--dry-run`, `--fields`, and `--limit`), prints either a single `--json` envelope or human-readable output, and calls `quit(res.exit_code)`.
 
 ---
 
-## 4. 多运行时 C ABI 与十一端语言绑定契约
+## 4. Multi-runtime C ABI and 11-target language binding contracts
 
-为保证十一类入口行为 **100% 字节级一致** 且零业务逻辑重复，所有原生、容器及多语言绑定均通过稳定版本化 C ABI（`core_cpp/include/gdpm_c_api.h`）或静态无运行时二进制调用 `libgdpm_core`：
+To guarantee **byte-level behavioral parity** across all 11 entry points with zero duplicated logic, every native, container, and language binding calls `libgdpm_core` through the versioned C ABI (`core_cpp/include/gdpm_c_api.h`) or the static runtime-free binary:
 
-### 4.1 稳定 C ABI 核心契约（`gdpm_c_api.h`）
+### 4.1 Stable C ABI contract (`gdpm_c_api.h`)
 
-- **ABI 版本协商**：暴露 `uint32_t gdpm_abi_version(void)`（v1 固定返回 `1`），语言绑定加载时先校验主版本号。
-- **不透明句柄与线程安全**：通过 `gdpm_ctx_t* gdpm_ctx_create(const char* config_json)` 与 `void gdpm_ctx_destroy(gdpm_ctx_t*)` 管理上下文生命周期；每个上下文内部持有独立 HTTP 连接池与线程池，可安全跨线程释放/回调。
-- **统一 JSON 信封交换与批量防抖**：核心命令统一通过 `gdpm_result_t gdpm_exec_command(gdpm_ctx_t* ctx, const char* req_json, gdpm_progress_cb progress_cb, void* user_data)` 执行，返回包含 `exit_code`（`0`–`7` / `130`）与标准 `--json` 信封字符串的 `gdpm_result_t`，并通过 `void gdpm_result_free(gdpm_result_t*)` 释放内存——彻底规避跨语言复杂结构体 ABI 对齐与所有权泄漏问题；对高频只读检索（如搜索分页、状态汇总）通过单次批量请求返回结果切片，严禁在 FFI 边界循环发起 N 次细粒度调用。
+- **ABI version negotiation:** Exposes `uint32_t gdpm_abi_version(void)` (fixed at `1` for v1). Bindings verify the major version at load time.
+- **Opaque handle and thread safety:** Manages context lifetime via `gdpm_ctx_t* gdpm_ctx_create(const char* config_json)` and `void gdpm_ctx_destroy(gdpm_ctx_t*)`. Each context owns its HTTP pool and thread pool and can release or invoke callbacks safely across threads.
+- **Unified JSON envelope exchange and batching:** Commands invoke `gdpm_result_t gdpm_exec_command(gdpm_ctx_t* ctx, const char* req_json, gdpm_progress_cb progress_cb, void* user_data)`, returning `exit_code` (`0`–`7` or `130`) and a standard `--json` envelope freed via `void gdpm_result_free(gdpm_result_t*)`. This avoids cross-language struct alignment bugs and ownership leaks. High-frequency reads (such as search pagination and status summaries) return a batch slice in one call instead of looping across the FFI boundary.
 
-### 4.2 十一端绑定与运行时职责表
+### 4.2 11-target binding and runtime responsibilities
 
-| 入口 / 绑定 | 底层对接方式 | 并发与生命周期规范 | 降级与特有能力 |
+| Entry point / binding | Integration layer | Concurrency and lifetime rules | Fallbacks and specific capabilities |
 | --- | --- | --- | --- |
-| **1. 无运行时 C++ CLI** | 静态链接 `libgdpm_core` | 原生 C++20 线程池 + OS Syscall（`openat`/`clonefile`/`CreateHardLinkW`/`DeviceIoControl`） | 零外部运行时；支持环境变量 `GDPM_LIBGODOT_PATH` 按需启用 `libgodot` |
-| **2. Godot C++ GDExtension** | `godot-cpp` 暴露 `GdpmCore` (`RefCounted`) | 后台 C++ 线程执行 I/O，经 `call_deferred` 发出 `progress` / `completed` 信号 | 缺失平台二进制时由 `plugin.gd` 自动回退纯 GDScript 内核 |
-| **3. `libgodot` 嵌入式宿主** | `dlopen` / `LoadLibraryW` 按需加载 `libgodot` | **严格单次生命周期**：同一 OS 进程内仅允许 1 次创建-执行-销毁闭环（避免引擎 C++ 静态状态跨轮残留）；多项目或 `requires_editor: true` 仍走外部子进程隔离 | 未配置 `libgodot` 时透明回退外部 `godot --headless` 子进程 |
-| **4. C#（`Godot_mono`）** | 编辑器内调 GDExtension `GdpmCore`；独立 .NET 进程 P/Invoke `gdpm_c_api.h` | 封装为标准 `Task<GdpmResult>`（支持 `CancellationToken`） | 联动 `MonoCsprojSync` 校验 `engine_flavor: "mono"` 并触发 `.csproj` 重载 |
-| **5. Rust 生态绑定（`bindings/rust/`）** | 手工 C ABI 封装（`src/lib.rs` + `build.rs`） | RAII `ResultGuard` 自动释放 `gdpm_result_t`，完整 RFC 8259 转义 | 动态链接 `libgdpm_core` C ABI |
-| **6. Node.js 生态绑定（`bindings/nodejs/`）** | ESM CLI 桥接封装（`index.mjs`） | 经 `execFile` 调用 `gdpm --json`（32 MiB 缓冲 + `AbortSignal`） | 参数安全插入 `--` 之前，支持 `planAndApply()` |
-| **7. Python 生态绑定（`bindings/python/`）** | `ctypes` 绑定（`gdpm/__init__.py`） | `RLock` 生命周期锁与回调异常保护 | 原生 Python API、`plan_and_apply()` 与进度回调 |
-| **8. Golang（`bindings/go/`）** | 构建标签双路径：`cgo` 直调 `gdpm_c_api.h`；`CGO_ENABLED=0` 提供 `!cgo` 存根（返回结构化 `ERR_UNSUPPORTED_OPERATION`） | 互斥锁 + `WaitGroup` 确保 `Close()` 与取消 goroutine 零竞态 | 支持 `context.Context` 取消传播 |
-| **9. WASM（Web / WASI）** | Emscripten 导出 JS Promise / WASI Preview 2 WIT 接口 | Web 端强制运行于 Dedicated Web Worker，优先使用 **OPFS `createSyncAccessHandle`**（降级 IndexedDB 批量事务），启用 SIMD128 | 自动降级 `import_method = "copy"`，禁用宿主链接原语 |
-| **10. Docker / OCI 容器** | 非 root 多阶段镜像（`debian:bookworm-slim` 与 Godot 4.7.2 无头 CI 变体） | 非 root 用户（`UID/GID 10001`）+ 共享 CAS 卷挂载 | 同卷挂载命中硬链接/Reflink，跨层自动降级 `copy`；支持容器化 `gdpm mcp --read-only` |
-| **11. 纯 GDScript 兜底** | 直接实现 §3 全部 10 个模块契约 | `WorkerThreadPool.add_group_task()` + `HTTPRequest` 双队列池 | 零原生二进制依赖，与 C ABI 产出字节级一致的锁文件与 `--json` 信封 |
+| **1. Runtime-free C++ CLI** | Statically links `libgdpm_core` | Native C++20 thread pool and OS syscalls (`openat`, `clonefile`, `CreateHardLinkW`, `DeviceIoControl`) | Zero external runtime; optional `GDPM_LIBGODOT_PATH` enables `libgodot` |
+| **2. Godot C++ GDExtension** | `godot-cpp` exposes `GdpmCore` (`RefCounted`) | Background C++ thread performs I/O; emits `progress` and `completed` via `call_deferred` | `plugin.gd` falls back to pure GDScript when the platform binary is missing |
+| **3. `libgodot` embedded host** | Loads `libgodot` on demand via `dlopen` or `LoadLibraryW` | **Strict single-use lifetime:** one create, run, destroy cycle per OS process to avoid static-state bleed. Multi-project runs or `requires_editor: true` use subprocess isolation | Falls back transparently to external `godot --headless` when `libgodot` is unset |
+| **4. C# (`Godot_mono`)** | Uses GDExtension `GdpmCore` in editor; P/Invokes `gdpm_c_api.h` in standalone .NET | Wrapped as `Task<GdpmResult>` with `CancellationToken` | Coordinates with `MonoCsprojSync` to check `engine_flavor: "mono"` and trigger `.csproj` reload |
+| **5. Rust binding (`bindings/rust/`)** | Manual C ABI wrapper (`src/lib.rs` and `build.rs`) | RAII `ResultGuard` frees `gdpm_result_t`; full RFC 8259 escaping | Dynamically links `libgdpm_core` C ABI |
+| **6. Node.js binding (`bindings/nodejs/`)** | ESM CLI bridge (`index.mjs`) | Calls `gdpm --json` via `execFile` (32 MiB buffer and `AbortSignal`) | Inserts args safely before `--`; provides `planAndApply()` |
+| **7. Python binding (`bindings/python/`)** | `ctypes` binding (`gdpm/__init__.py`) | `RLock` lifetime guard and callback exception isolation | Native Python API, `plan_and_apply()`, and progress callbacks |
+| **8. Golang (`bindings/go/`)** | Dual build tags: `cgo` calls `gdpm_c_api.h`; `CGO_ENABLED=0` compiles a `!cgo` stub returning structured `ERR_UNSUPPORTED_OPERATION` | Mutex plus `WaitGroup` prevents races between `Close()` and cancellation goroutines | Supports `context.Context` cancellation |
+| **9. WASM (Web / WASI)** | Emscripten JS Promise export or WASI Preview 2 WIT interface | Web runs strictly in a Dedicated Web Worker using **OPFS `createSyncAccessHandle`** (falling back to batched IndexedDB transactions) with SIMD128 | Forces `import_method = "copy"` and disables host link primitives |
+| **10. Docker / OCI images** | Non-root multi-stage builds (`debian:bookworm-slim` and Godot 4.7.2 headless CI variant) | Runs as non-root (`UID/GID 10001`) with shared CAS volume mount | Hits hardlink or reflink on same volume; degrades to `copy` across layers; supports containerized `gdpm mcp --read-only` |
+| **11. Pure GDScript fallback** | Implements all 10 module contracts from §3 directly | `WorkerThreadPool.add_group_task()` plus dual `HTTPRequest` pool | Zero native binary dependency; matches C ABI lockfiles and `--json` envelopes byte for byte |

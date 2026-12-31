@@ -121,6 +121,16 @@ def main() -> int:
             print(f"[pre-commit] ERROR: {violation}", file=sys.stderr)
         return 1
 
+    sync_i18n_script = repo_root / "scripts" / "sync_i18n_docs.py"
+    if sync_i18n_script.is_file() and (repo_root / "docs" / "zh-CN").is_dir():
+        i18n_res = subprocess.run(
+            [sys.executable, str(sync_i18n_script), "--check", "--staged"],
+            cwd=repo_root,
+        )
+        if i18n_res.returncode != 0:
+            print("[pre-commit] ERROR: bilingual documentation sync check failed", file=sys.stderr)
+            return i18n_res.returncode
+
     verify_script = repo_root / "scripts" / "verify_local.py"
     if verify_script.is_file() and os.environ.get("GDPM_SKIP_PRECOMMIT_STATIC") != "1":
         paseo_run = repo_root / "scripts" / "paseo_run.py"

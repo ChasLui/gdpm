@@ -1,21 +1,21 @@
-# 清单规范、确定性锁文件与扁平化依赖解析
+# Manifest specification, deterministic lockfile, and flat dependency resolution
 
-> **文档状态**：已落地并经 `T1–T93` 自动化门禁持续验证（权威 Schema 见 `schemas/v1/`）。
-> **目标引擎**：Godot 4.7.2（一核十一端：C++20 原生内核 + 纯 GDScript 兜底）
-> **图例约定**：本文明确区分 **`[基线]`**（源自方案参考规格的核心约定）与 **`[已确认规范]`**（补全 RFC-01 Schema 与求解器细化并完成评审定稿的工程规范）。
+> **Document status**: Implemented and verified by the `T1–T93` automated gate (authoritative schemas in `schemas/v1/`). · [Repository Overview](../README.md) · [Documentation Hub](./README.md) · [简体中文](./zh-CN/manifests-and-resolution.md)
+> **Target engine**: Godot 4.7.2 (one core, eleven targets: C++20 native core plus pure GDScript fallback)
+> **Legend**: This document distinguishes **`[Baseline]`** (core conventions from the reference design) from **`[Confirmed Spec]`** (finalized engineering details covering RFC-01 schemas and solver behavior).
 
-相关文档：[项目总览](../README.md) · [文档中心](./README.md) · [总体架构](./architecture.md) · [JSON Schema 规范](./json-schema.md) · [存储与链接引擎](./storage-and-linking.md) · [多注册表适配器](./registries.md) · [`gdx` 临时执行器](./gdx-runner.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [安全边界与路线图](./security-and-roadmap.md)
+Related docs: [Repository Overview](../README.md) · [Documentation Hub](./README.md) · [System Architecture](./architecture.md) · [JSON Schema Spec](./json-schema.md) · [Storage and Linking](./storage-and-linking.md) · [Multi-Registry Adapters](./registries.md) · [`gdx` Runner](./gdx-runner.md) · [CLI and CI/CD](./cli-and-ci.md) · [Security and Roadmap](./security-and-roadmap.md)
 
 ---
 
-## 1. 清单文件 `godot.json` 规范
+## 1. Manifest file `godot.json` specification
 
-`godot.json` 对标 npm 的 `package.json` 与 `GodotEnv` 的 `addons.json` `[基线]`，用于统一描述 **游戏业务项目** 与 **插件 / CLI 工具包** 的元数据、引擎兼容性、依赖声明、注册表路由、存储物化策略与受限权限白名单。
+`godot.json` plays the role of npm's `package.json` and `GodotEnv`'s `addons.json` `[Baseline]`. It describes metadata, engine compatibility, dependencies, registry routing, storage materialization policy, and restricted permission allowlists for both **game projects** and **plugin or CLI tool packages**.
 
-- **业务项目根目录**：将 `godot.json` 与 `godot-lock.json` 提交至 Git，同时将受管第三方 `res://addons/<pkg>/` 与 `.godot_pm/` 排除出版本控制（详见 [CLI 与 CI/CD 规范](./cli-and-ci.md)）。
-- **插件 / 工具包根目录**：与 Godot 原生 `plugin.cfg` 共存，补充依赖版本约束、可执行工具入口（`bin`）与原生二进制权限白名单（`executable_paths`）。
+- **Game project root**: Commit `godot.json` and `godot-lock.json` to Git. Exclude managed third-party `res://addons/<pkg>/` and `.godot_pm/` from version control (see [CLI and CI/CD](./cli-and-ci.md)).
+- **Plugin or tool package root**: Keep `godot.json` alongside Godot's native `plugin.cfg` to declare dependency constraints, runnable tool entry points (`bin`), and native binary allowlists (`executable_paths`).
 
-### 1.1 业务项目 `godot.json` 完整示例
+### 1.1 Game project `godot.json` example
 
 <!-- gdpm:schema=godot -->
 
@@ -57,9 +57,9 @@
 }
 ```
 
-### 1.2 插件与 CLI 工具包 `godot.json` 扩展示例
+### 1.2 Plugin and CLI tool `godot.json` extension example
 
-面向插件作者与一次性开发工具（供 `gdx` / `gdpm exec` / `gdpm dlx` 调用）的包清单，在基础字段之上增加 `bin`、`requires_editor` 与 `executable_paths` `[基线]`：
+Tool packages invoked by `gdx`, `gdpm exec`, or `gdpm dlx` add `bin`, `requires_editor`, and `executable_paths` on top of the base fields `[Baseline]`:
 
 <!-- gdpm:schema=godot -->
 
@@ -84,66 +84,66 @@
 }
 ```
 
-### 1.3 顶层字段逐项说明
+### 1.3 Top-level field reference
 
-| 字段名 | 类型 | 必填 | 默认值 | 规范状态 | 说明与约束 |
+| Field | Type | Required | Default | Status | Description and constraints |
 | :--- | :--- | :---: | :--- | :---: | :--- |
-| `$schema` | `string` | 否 | `""` | `[已确认规范]` | 可选的 JSON Schema（Draft 2020-12）引用 URI 或本地路径（如 `./.godot_pm/schemas/godot.schema.json`），供 IDE 实时补全与静态校验使用；**严格排除出 `manifest_hash` 计算**，切换本地/远程路径不触发锁文件漂移（详见 [JSON Schema 规范](./json-schema.md)）。 |
-| `name` | `string` | 是 | — | `[基线]` | 项目或包唯一标识。建议使用 `^[a-z0-9][a-z0-9_-]{0,63}$`（纯小写以避免跨平台导出时的 `Case mismatch` 警告，Issue `#119526`）。 |
-| `version` | `string` | 是 | — | `[基线]` | 遵循 SemVer 2.0.0 的自身版本号（如 `1.0.0`、`1.3.0-rc.1`）。插件包应与 `plugin.cfg` 中的 `version` 保持一致。 |
-| `godot_version` | `string` | 否 | `">=4.7.0 <5.0.0"` | `[基线]` | 兼容的 Godot 引擎 SemVer 区间。求解器会先基于宿主引擎版本（如 `4.7.2`）过滤不兼容候选版本。 |
-| `engine_flavor` | `string` | 否 | `"any"` | `[已确认规范]` | 目标引擎构建形态：`"any"`（标准版与 .NET 通用）、`"standard"`（标准 C++/GDScript 版）、`"mono"`（要求 `Godot_mono` / .NET C# 运行时）。求解器在安装前按当前宿主形态过滤不兼容包，避免把纯 C# 插件错装进标准版 Godot。 |
-| `runtime` | `string` | 否 | `"gdscript"` | `[已确认规范]` | 包主体实现形态声明：`"gdscript"`、`"csharp"`、`"cpp"`（GDExtension 原生库）、`"wasm"`（含 WebAssembly 模块）或 `"hybrid"`（多语言混合），供审阅视图、导出预检与跨平台二进制矩阵校验使用。 |
-| `install_root` | `string` | 否 | `"res://addons"` | `[基线]` | 受管依赖的扁平化安装根目录。仅允许 `res://` 相对路径，禁止包含 `..` 或绝对文件系统路径。 |
-| `cache_dir` | `string` | 否 | `".godot_pm/cache"` | `[基线]` | 项目局部缓存目录（元数据缓存、临时下载工作区）。初始化时自动写入空 `.gdignore` 以屏蔽编辑器扫描。 |
-| `store_dir` | `string` | 否 | `""` | `[基线]` | 全局内容寻址存储（CAS）路径。留空 `""` 时采用按磁盘卷自动匹配策略（详见 [存储与链接引擎](./storage-and-linking.md)）；显式指定则固定至目标路径（异盘时自动降级为 `copy`）。 |
-| `import_method` | `string` | 否 | `"auto"` | `[基线]` | 从 CAS 物化文件到 `install_root` 的策略枚举：`"auto"`（`clone` -> `hardlink` -> `copy`）、`"clone"`、`"hardlink"`、`"copy"`、`"virtual_link"`。 |
-| `registries` | `object` | 否 | `{}` | `[基线]` | 命名注册表映射表（`alias -> endpoint URL`）。`"default"` 为 `source: "registry"` 时的默认静态索引地址（`gdpm init` 默认写入社区索引 `https://raw.githubusercontent.com/ChasLui/gdpm-registry/main/index.json`，可用 `--no-default-registry` 置空或经 `GDPM_DEFAULT_REGISTRY` / `.gdpmrc` 覆盖），`"assetlib"` 指向旧版官方 Asset Library API。 |
-| `dependencies` | `object` | 否 | `{}` | `[基线]` | 运行时与核心插件依赖字典，键为安装目录名 `<pkg_id>`（安装至 `<install_root>/<pkg_id>/`），值为依赖描述符对象。 |
-| `dev_dependencies` | `object` | 否 | `{}` | `[已确认规范]` | 开发期/测试期依赖字典（如 GUT 测试框架、静态检查与迁移工具），结构与 `dependencies` 完全一致；安装时与 `dependencies` 共同参与扁平化求解（杜绝全局 `class_name` 冲突），支持通过 `ci-install --production` 或 `export-prepare` 在发布导出时识别与排除。 |
-| `overrides` | `object` | 否 | `{}` | `[基线]` | 冲突裁决表。主项目用于强制指定传递依赖的最终版本或替换来源（见第 4.4 节）。 |
-| `bin` | `object` | 否 | `{}` | `[基线]` | 插件/工具作者字段。命令行可执行入口映射（`<cmd_name> -> <relative_path.gd>`），由 `gdx` / `gdpm exec` 解析并调用（详见 [`gdx` 临时执行器](./gdx-runner.md)）。 |
-| `requires_editor` | `boolean` | 否 | `false` | `[基线]` | 插件/工具作者字段。声明 `bin` 工具是否依赖 `EditorInterface`（需以短生命周期 `--headless --editor` 启动）。首次远程运行时会向用户显式高亮警示。 |
-| `executable_paths` | `string[]` | 否 | `[]` | `[基线]` | 插件/工具作者字段。受限 POSIX 可执行权限白名单（相对包根路径，用于 GDExtension 辅助二进制或平台工具）。`gdpm` 禁止任意 `postinstall` 脚本，仅在用户确认后为列表内文件补全 `+x`。 |
-| `resource_pack` | `string` | 否 | `""` | `[已确认规范]` | 工具作者可选字段。声明随包附带的 `.pck` / `.zip` 资源包相对路径，供 `gdx` 运行前校验并在模式二（动态资源包挂载）预检挂载需求（详见 [`gdx` 临时执行器](./gdx-runner.md)）。 |
+| `$schema` | `string` | No | `""` | `[Confirmed Spec]` | Optional Draft 2020-12 JSON Schema URI or local path (such as `./.godot_pm/schemas/godot.schema.json`) for IDE completion and static validation. **Excluded from `manifest_hash`** so switching between local and remote schema paths never causes lockfile drift (see [JSON Schema Spec](./json-schema.md)). |
+| `name` | `string` | Yes | - | `[Baseline]` | Unique project or package identifier. Use `^[a-z0-9][a-z0-9_-]{0,63}$` (lowercase only to avoid cross-platform export `Case mismatch` warnings, Issue `#119526`). |
+| `version` | `string` | Yes | - | `[Baseline]` | Package SemVer 2.0.0 version (such as `1.0.0` or `1.3.0-rc.1`). For plugins, match the `version` field in `plugin.cfg`. |
+| `godot_version` | `string` | No | `">=4.7.0 <5.0.0"` | `[Baseline]` | Compatible Godot engine SemVer range. The solver filters out incompatible candidates using the host engine version (such as `4.7.2`). |
+| `engine_flavor` | `string` | No | `"any"` | `[Confirmed Spec]` | Target engine build flavor: `"any"` (standard and .NET), `"standard"` (C++ and GDScript), or `"mono"` (requires `Godot_mono` / .NET). Prevents installing C#-only plugins into standard Godot builds. |
+| `runtime` | `string` | No | `"gdscript"` | `[Confirmed Spec]` | Primary package runtime: `"gdscript"`, `"csharp"`, `"cpp"` (GDExtension native library), `"wasm"` (includes WebAssembly modules), or `"hybrid"`. Used by review dialogs, export preflight checks, and binary matrix checks. |
+| `install_root` | `string` | No | `"res://addons"` | `[Baseline]` | Flat installation root for managed dependencies. Only relative `res://` paths are allowed; `..` and absolute filesystem paths are rejected. |
+| `cache_dir` | `string` | No | `".godot_pm/cache"` | `[Baseline]` | Project-local cache directory for metadata and temporary downloads. Auto-initialized with an empty `.gdignore` file so the editor ignores it. |
+| `store_dir` | `string` | No | `""` | `[Baseline]` | Global CAS storage path. Leave empty `""` to auto-select per disk volume (see [Storage and Linking](./storage-and-linking.md)). Setting an explicit path pins the store (falling back to `copy` across volumes). |
+| `import_method` | `string` | No | `"auto"` | `[Baseline]` | Materialization strategy from CAS to `install_root`: `"auto"` (`clone` -> `hardlink` -> `copy`), `"clone"`, `"hardlink"`, `"copy"`, or `"virtual_link"`. |
+| `registries` | `object` | No | `{}` | `[Baseline]` | Named registry map (`alias -> endpoint URL`). `"default"` is used for `source: "registry"` (`gdpm init` sets `https://raw.githubusercontent.com/ChasLui/gdpm-registry/main/index.json`; clear it with `--no-default-registry` or override via `GDPM_DEFAULT_REGISTRY` / `.gdpmrc`). `"assetlib"` points to the legacy Asset Library API. |
+| `dependencies` | `object` | No | `{}` | `[Baseline]` | Runtime and core plugin dependencies keyed by install folder `<pkg_id>` (installed to `<install_root>/<pkg_id>/`). Each value is a dependency descriptor object. |
+| `dev_dependencies` | `object` | No | `{}` | `[Confirmed Spec]` | Development and test dependencies (such as GUT or linters), with the same schema as `dependencies`. Solved together with `dependencies` to prevent global `class_name` collisions, and skippable via `ci-install --production` or `export-prepare`. |
+| `overrides` | `object` | No | `{}` | `[Baseline]` | Conflict resolution map used by the root project to pin a transitive dependency's version or replace its source (see Section 4.4). |
+| `bin` | `object` | No | `{}` | `[Baseline]` | Plugin or tool author field mapping `<cmd_name> -> <relative_path.gd>` for `gdx` and `gdpm exec` (see [`gdx` Runner](./gdx-runner.md)). |
+| `requires_editor` | `boolean` | No | `false` | `[Baseline]` | Plugin or tool author field declaring whether `bin` requires `EditorInterface` (short-lived `--headless --editor` mode). Triggers a prominent warning on first remote run. |
+| `executable_paths` | `string[]` | No | `[]` | `[Baseline]` | Plugin or tool author field listing package-relative paths eligible for POSIX `+x` permissions (GDExtension helpers or platform tools). `gdpm` bans arbitrary `postinstall` scripts and only marks allowlisted files executable after confirmation. |
+| `resource_pack` | `string` | No | `""` | `[Confirmed Spec]` | Optional tool author field declaring a bundled `.pck` or `.zip` relative path for `gdx` preflight validation and Mode 2 dynamic resource-pack mounting (see [`gdx` Runner](./gdx-runner.md)). |
 
-### 1.4 `dependencies.<pkg_id>` 依赖描述符字段
+### 1.4 Dependency descriptor fields (`dependencies.<pkg_id>`)
 
-| 字段名 | 类型 | 适用 `source` | 默认值 | 规范状态 | 说明与约束 |
+| Field | Type | Applies to `source` | Default | Status | Description and constraints |
 | :--- | :--- | :--- | :--- | :---: | :--- |
-| `source` | `string` | 全部 | `"registry"` | `[基线]` | 依赖来源适配器：`github`、`registry`、`local`、`assetlib`、`asset_store`（最后一项为实验预留）。 |
-| `repo` | `string` | `github` | — | `[基线]` | GitHub 仓库标识 `owner/repo`（如 `nathanhoad/godot_dialogue_manager`）。 |
-| `registry` | `string` | `registry` | `"default"` | `[已确认规范]` | 指向顶层 `registries` 中的某个命名注册表键名，便于在同项目内混用团队私服与公共社区索引。 |
-| `version` | `string` | `github` / `registry` / `assetlib` / `asset_store` | — | `[基线]` | SemVer 2.0.0 版本范围表达式（如 `^3.4.0`、`~1.2.0`、`>=1.0.0 <2.0.0`、`1.5.2`）。`local` 源可省略。 |
-| `asset_id` | `string` | `assetlib` | — | `[已确认规范]` | 旧版官方 Asset Library 的数字资源 ID，用于精确锁定避免同名检索歧义。 |
-| `store_url` | `string` | `asset_store` | — | `[已确认规范]` | 新版官方 Asset Store 资产页面地址（`https://store.godotengine.org/asset/{publisher}/{slug}/`），现阶段用于桥接登记。 |
-| `subfolder` | `string` | 远程归档源 | `""` | `[基线]` | 归档解压并剥离单层包裹目录后，要提取的子目录相对路径（如 `addons/dialogue_manager`）。禁止包含 `..` 或以 `/` 开头。 |
-| `exclude` | `string[]` | 远程归档源 | `[]` | `[已确认规范]` | 相对包根路径的排除 glob 列表（如 `["examples/**", "docs/**"]`），用于在物化前过滤不需要的示例或文档目录；与编辑器文件树审阅框的取消勾选联动，同步写入锁文件 `extraction.exclude` 并参与 `manifest_hash` 计算，确保团队与 `ci-install` 结果确定一致。 |
-| `auto_enable` | `boolean` | 全部 | `false` | `[基线]` | 安装后是否自动启用编辑器插件。**默认必须为 `false`**，防止恶意 `@tool` 或 `EditorPlugin` 脚本未经审阅即在编辑器进程中执行。 |
-| `path` | `string` | `local` | — | `[基线]` | 本地自研插件目录路径（推荐使用相对项目根的相对路径如 `../my_local_kit`，保持团队仓库可移植）。 |
-| `link` | `boolean` | `local` | `false` | `[基线]` | 为 `true` 时在本地联调模式下建立目录链接（macOS/Linux 使用 `DirAccess.create_link()` 软链，Windows 使用 `cmd /c mklink /J` 目录联接）；为 `false` 时同步复制。 |
+| `source` | `string` | All | `"registry"` | `[Baseline]` | Source adapter: `github`, `registry`, `local`, `assetlib`, or `asset_store` (experimental reservation). |
+| `repo` | `string` | `github` | - | `[Baseline]` | GitHub repository slug `owner/repo` (such as `nathanhoad/godot_dialogue_manager`). |
+| `registry` | `string` | `registry` | `"default"` | `[Confirmed Spec]` | Key in top-level `registries`, allowing one project to mix private team indexes with public indexes. |
+| `version` | `string` | `github` / `registry` / `assetlib` / `asset_store` | - | `[Baseline]` | SemVer 2.0.0 range expression (such as `^3.4.0`, `~1.2.0`, `>=1.0.0 <2.0.0`, or `1.5.2`). Optional for `local`. |
+| `asset_id` | `string` | `assetlib` | - | `[Confirmed Spec]` | Numeric asset ID in the legacy Godot Asset Library to eliminate name-search ambiguity. |
+| `store_url` | `string` | `asset_store` | - | `[Confirmed Spec]` | New Godot Asset Store asset URL (`https://store.godotengine.org/asset/{publisher}/{slug}/`), reserved for bridge registration. |
+| `subfolder` | `string` | Remote archives | `""` | `[Baseline]` | Subdirectory relative path to extract after unpacking and stripping any single wrapping folder (such as `addons/dialogue_manager`). Cannot contain `..` or start with `/`. |
+| `exclude` | `string[]` | Remote archives | `[]` | `[Confirmed Spec]` | Package-relative glob patterns to omit before materialization (such as `["examples/**", "docs/**"]`). Synced with unchecked items in the editor review tree, written to `extraction.exclude` in the lockfile, and included in `manifest_hash`. |
+| `auto_enable` | `boolean` | All | `false` | `[Baseline]` | Whether to enable the editor plugin after installation. **Must default to `false`** so unreviewed `@tool` or `EditorPlugin` scripts never execute automatically inside the editor. |
+| `path` | `string` | `local` | - | `[Baseline]` | Path to a local plugin directory. Prefer a path relative to the project root (such as `../my_local_kit`) so the repository stays portable. |
+| `link` | `boolean` | `local` | `false` | `[Baseline]` | When `true`, links the directory (`DirAccess.create_link()` symlink on macOS/Linux, `cmd /c mklink /J` junction on Windows). When `false`, copies files. |
 
-### 1.5 路径与命名安全校验规则
+### 1.5 Path and naming security checks
 
-解析 `godot.json` 时必须执行前置静态校验，任一检查不通过立即中止：
+Run static checks when parsing `godot.json`, and abort on any failure:
 
-1. **包 ID 规范（`<pkg_id>`）与规范目录名校验**：仅允许 `[a-z0-9_-]` 且不得以 `.`、`-` 开头，严禁包含路径分隔符（`/`、`\`）或 `..`；同时校验同一项目中不存在仅大小写不同的包名（避免 macOS/Windows 大小写不敏感文件系统冲突及导出 `Case mismatch` 警告 `#119526`）。此外，由于大量 Godot 插件在代码与 `.tscn` 中硬编码了 `res://addons/<canonical_name>/...`，当 `dependencies` 键名与上游包 `godot.json.name` 或 `subfolder` 末段目录名不一致时，内核默认输出强警告（`--strict` 下报错），禁止无感知静默重命名。
-2. **路径沙箱约束**：`subfolder`、`exclude[*]`、`bin.*`、`executable_paths[*]` 与 `resource_pack` 均必须为包内规范化相对路径，不得越出包根目录；`install_root` 必须位于 `res://` 之内。
-3. **防依赖混淆（Dependency Confusion Prevention）**：多注册表场景下禁止跨源或跨注册表别名静默回退（如私有源未命中时自动回退公共 `"default"` 源）；任何同名包在两个源之间产生歧义时立即以 `ERR_SOURCE_CONFLICT`（退出码 `3`）中止。
-4. **凭据零落地原则**：`registries` 中的 URL 禁止内嵌明文 Token 或账号密码，认证凭据统一通过环境变量或被 Git 忽略的 `.gdpmrc` 注入（详见 [多注册表适配器](./registries.md)）。
+1. **Package ID (`<pkg_id>`) and canonical folder name checks.** Allow only `[a-z0-9_-]`, forbid leading `.` or `-`, and forbid `/`, `\`, or `..`. Reject case-only package ID collisions inside one project (avoiding overwrites on macOS/Windows and export `Case mismatch` warnings, `#119526`). Because many Godot plugins hardcode `res://addons/<canonical_name>/...` in code and `.tscn` files, emit a loud warning (error under `--strict`) when a key in `dependencies` differs from the upstream `godot.json.name` or final `subfolder` segment instead of renaming silently.
+2. **Path sandbox constraints.** `subfolder`, `exclude[*]`, `bin.*`, `executable_paths[*]`, and `resource_pack` must all be normalized paths inside the package root. `install_root` must stay inside `res://`.
+3. **Dependency confusion prevention.** Never fall back silently from a private registry alias to `"default"` or another source when a package is missing. Abort immediately with `ERR_SOURCE_CONFLICT` (exit code `3`) whenever two sources claim the same package name ambiguously.
+4. **Zero embedded credentials.** Do not place plaintext tokens or passwords in `registries` URLs. Supply credentials via environment variables or Git-ignored `.gdpmrc` (see [Multi-Registry Adapters](./registries.md)).
 
 ---
 
-## 2. 确定性锁文件 `godot-lock.json` 规范（补全 Spec Gap #1）
+## 2. Deterministic lockfile `godot-lock.json` specification (Spec Gap #1)
 
-`godot-lock.json` 记录每次依赖求解后的确定性快照 `[基线]`，确保不同操作系统、不同分支与 CI 流水线安装出**逐字节一致**的依赖内容。
+`godot-lock.json` records the deterministic result of dependency resolution `[Baseline]` so every operating system, branch, and CI runner installs **byte-for-byte identical** packages.
 
-> **规范边界说明**：
+> **Specification boundaries**:
 >
-> - **`[基线]`**：锁文件必须包含精确 SemVer 版本、最终下载归档 URL、归档 SHA-256 摘要、子目录剥离配置、传递依赖关系，以及面向 CAS 校验的文件级完整性摘要索引。
-> - **`[已确认规范]`**：下文给出的 `lockfile_version: 1` 完整 JSON 结构、字段命名、`manifest_hash` 漂移检测与 `files`（SHA-256）映射格式已通过 RFC-01 评审定稿。
+> - **`[Baseline]`**: The lockfile must store the exact SemVer version, final archive URL, archive SHA-256 digest, subdirectory stripping settings, transitive dependencies, and file-level integrity hashes for CAS validation.
+> - **`[Confirmed Spec]`**: The full `lockfile_version: 1` JSON structure, field names, `manifest_hash` drift check, and `files` (SHA-256) map below are finalized under RFC-01.
 
-### 2.1 `godot-lock.json`（`lockfile_version: 1`）完整示例 `[已确认规范]`
+### 2.1 `godot-lock.json` (`lockfile_version: 1`) full example `[Confirmed Spec]`
 
 <!-- gdpm:schema=lock -->
 
@@ -276,175 +276,173 @@
 }
 ```
 
-### 2.2 锁文件字段规范表
+### 2.2 Lockfile field specification
 
-| 字段路径 | 类型 | 说明 |
+| Field path | Type | Description |
 | :--- | :--- | :--- |
-| `lockfile_version` | `integer` | 锁文件格式版本号，固定为 `1`。未来不兼容升级时递增，客户端检测到未知版本拒绝盲目解析并提示升级 `gdpm`。 |
-| `gdpm_version` | `string` | 生成该锁文件的 `gdpm` 版本号，仅用于诊断与审计，不触发无意义重装。 |
-| `godot_version_constraint` | `string` | 快照生成时项目 `godot.json` 中的 `godot_version` 约束。 |
-| `manifest_hash` | `string` | 对 `godot.json` 中影响依赖解析与物化的子集（`godot_version`、`engine_flavor`、`install_root`、`registries`、`dependencies`、`dev_dependencies`、`overrides`，含 `exclude`）规范化序列化后的 SHA-256 摘要，用于快速判断清单与锁文件是否失配。 |
-| `root_dependencies` | `object` | 根项目直接依赖的原始约束快照（`pkg_id -> range_or_local_ref`），用于区分直接依赖与传递依赖。 |
-| `packages.<pkg_id>` | `object` | 扁平化后的全量已解析依赖表（包含直接依赖与所有传递依赖）。键名即 `res://addons/<pkg_id>/` 目录名。 |
-| `packages.<pkg_id>.version` | `string` | 求解后确定的精确 SemVer 版本（不含 `^` / `~` 范围符）。 |
-| `packages.<pkg_id>.dev` | `boolean` | 标记该包是否仅被 `dev_dependencies` 引入，供 `ci-install --production` 与导出裁剪判断。 |
-| `packages.<pkg_id>.source` | `string` | 来源适配器类型（`registry`、`github`、`assetlib`、`asset_store`、`local`）。 |
-| `packages.<pkg_id>.resolved_from` | `object` | 溯源元数据（如 `repo`、`tag`、`commit_sha`、`registry_url`、`asset_id`），用于审计、来源一致性校验与防上游 Tag 漂移。 |
-| `packages.<pkg_id>.download` | `object` | 包含精确下载 `url`（无凭据）与归档整体 `archive_sha256`（64 位小写十六进制）。 |
-| `packages.<pkg_id>.extraction` | `object` | 解压剥离配置：`strip_single_root`（是否剥离单层包裹目录，参照 `editor_asset_installer.cpp` 的 `open_asset(file, true)`）、`subfolder`、`exclude`（排除 glob 列表）以及受限 `executable_paths` 白名单。 |
-| `packages.<pkg_id>.dependencies` | `object` | 该包声明的直接传递依赖（`dep_id -> semver_range`），用于完整还原依赖图与验证冲突。 |
-| `packages.<pkg_id>.overridden` | `boolean` | 标记该包最终版本或来源是否由根项目 `overrides` 强制裁决。 |
-| `packages.<pkg_id>.files` | `object` | **文件级 CAS 完整性映射表**：键为安装到 `res://addons/<pkg_id>/` 后的相对路径（统一 `/` 分隔符），值包含 `sha256`（64 位小写十六进制，直接复用 Godot 原生 C++ `HashingContext.HASH_SHA256`）、`size`（字节数）与 `executable`（布尔值）。 |
+| `lockfile_version` | `integer` | Lockfile format version, fixed at `1`. Future breaking formats increment this integer; clients reject unknown versions and instruct you to upgrade `gdpm`. |
+| `gdpm_version` | `string` | Version of `gdpm` that generated the lockfile. Informational only; does not trigger reinstalls. |
+| `godot_version_constraint` | `string` | Engine constraint copied from `godot.json`'s `godot_version` when the lockfile was generated. |
+| `manifest_hash` | `string` | SHA-256 of the normalized resolution-affecting subset of `godot.json` (`godot_version`, `engine_flavor`, `install_root`, `registries`, `dependencies`, `dev_dependencies`, and `overrides`, including `exclude`). Detects drift between manifest and lockfile quickly. |
+| `root_dependencies` | `object` | Snapshot of direct constraints from the root manifest (`pkg_id -> range_or_local_ref`), distinguishing direct from transitive packages. |
+| `packages.<pkg_id>` | `object` | Complete flattened dependency table (direct and transitive). Each key matches `res://addons/<pkg_id>/`. |
+| `packages.<pkg_id>.version` | `string` | Exact resolved SemVer version (no `^` or `~` range operators). |
+| `packages.<pkg_id>.dev` | `boolean` | Marks packages reachable only through `dev_dependencies`, used by `ci-install --production` and export trimming. |
+| `packages.<pkg_id>.source` | `string` | Source adapter type (`registry`, `github`, `assetlib`, `asset_store`, or `local`). |
+| `packages.<pkg_id>.resolved_from` | `object` | Provenance metadata (`repo`, `tag`, `commit_sha`, `registry_url`, `asset_id`) for auditing, source consistency checks, and tag drift detection. |
+| `packages.<pkg_id>.download` | `object` | Exact download `url` (without credentials) and whole-archive `archive_sha256` (64-character lowercase hex). |
+| `packages.<pkg_id>.extraction` | `object` | Extraction settings: `strip_single_root` (mirrors `open_asset(file, true)` in `editor_asset_installer.cpp`), `subfolder`, `exclude` glob list, and allowlisted `executable_paths`. |
+| `packages.<pkg_id>.dependencies` | `object` | Direct transitive dependencies declared by the package (`dep_id -> semver_range`), used to reconstruct the graph and check conflicts. |
+| `packages.<pkg_id>.overridden` | `boolean` | `true` when root `overrides` forced this package's final version or source. |
+| `packages.<pkg_id>.files` | `object` | **File-level CAS integrity map**: keys are `/`-separated paths relative to `res://addons/<pkg_id>/`; values contain `sha256` (64-char lowercase hex computed via native C++ `HashingContext.HASH_SHA256`), `size` (bytes), and `executable` (boolean). |
 
-### 2.3 双层完整性校验与 `local` 依赖特例
+### 2.3 Two-layer integrity verification and `local` dependency rules
 
-1. **双层 SHA-256 校验机制**：
-   - **传输层（归档级 `archive_sha256`）**：首次下载 ZIP 归档时强制校验 `archive_sha256`，防止上游静默覆盖 GitHub Tag / Release Asset 或中间人篡改 `[基线]`；对于 GitHub 动态 Tag Archive，若遇上游压缩器升级导致的重压缩漂移，结合 `resolved_from.commit_sha` 与全量 `files.*.sha256` 区分漂移告警与内容篡改（详见 [多注册表适配器](./registries.md) §3.2）。
-   - **存储物化层（文件级 `files.*.sha256`）**：直接调用 Godot 原生 C++ `HashingContext.HASH_SHA256`（mbedTLS，规避引擎无原生 SHA-512 导致的纯脚本性能瓶颈），在入库同卷 CAS 及物化至 `res://addons/<pkg>/` 时逐文件核对 SHA-256，确保缓存未被意外改写（详见 [存储与链接引擎](./storage-and-linking.md)）。
-2. **`source: "local"` 依赖在锁文件与 CI 中的处理** `[已确认规范]`：
-   - 仅记录 `local_path`（相对路径）、`link` 标志与包自身声明的传递 `dependencies`，**不记录**本机绝对路径或高频变动的 `files` 哈希表，以免开发者在联调本地插件时产生海量无意义锁文件 Diff。
-   - **Monorepo 嵌套 `local` 路径锚定与环检测**：当本地包 A 内部再声明相对路径 `source: "local"` 依赖 B 时，B 的 `path` 必须相对于**声明方 `godot.json` 所在父目录**（而非进程 `cwd` 或根项目目录）解析，并基于规范化绝对路径 `canonical_path` 维护已访问集合，防止本地目录嵌套或软链环引发无限递归。
-   - 若本地插件内部声明了远程传递依赖，这些传递依赖仍正常参与扁平化求解并完整锁定在 `packages` 中。
-   - **CI 环境约束**：在 Monorepo 内相对路径存在时 `ci-install` 正常物化/链接；若在独立仓库 CI 中 `local_path` 不存在，默认以退出码 `6` 快速失败中止，防止静默缺包。
+1. **Two-layer SHA-256 verification:**
+   - **Transport layer (`archive_sha256`)**: Verifies the downloaded ZIP digest to block silent GitHub tag or release overwrites and man-in-the-middle tampering `[Baseline]`. For dynamic GitHub tag archives where upstream compressor upgrades change archive bytes, `gdpm` pairs `resolved_from.commit_sha` with full `files.*.sha256` checks to separate harmless recompression drift warnings from content tampering (see [Multi-Registry Adapters](./registries.md) §3.2).
+   - **Storage and materialization layer (`files.*.sha256`)**: Uses native C++ `HashingContext.HASH_SHA256` (mbedTLS, avoiding slow scripted SHA-512) to verify every file on CAS ingestion and materialization into `res://addons/<pkg>/` (see [Storage and Linking](./storage-and-linking.md)).
+2. **Rules for `source: "local"` in lockfiles and CI** `[Confirmed Spec]`:
+   - Records only relative `local_path`, `link`, and declared transitive `dependencies`. Omits host absolute paths and volatile `files` hashes so local edits do not spam lockfile diffs.
+   - **Nested `local` path anchoring and cycle detection in monorepos**: When local package A declares a relative `source: "local"` dependency B, resolve B's `path` relative to **A's `godot.json` parent directory** (never the process `cwd` or root project). Track visited `canonical_path` entries to prevent infinite recursion through nested folders or symlink loops.
+   - Any remote transitive dependencies declared inside a local package still enter flat resolution and lock normally in `packages`.
+   - **CI behavior**: `ci-install` materializes or links relative paths that exist in a monorepo checkout. In standalone repo CI where `local_path` is absent, `ci-install` fails fast with exit code `6` instead of silently skipping a dependency.
 
-### 2.4 确定性序列化与跨运行时逐字节一致规范 `[已确认规范]`
+### 2.4 Deterministic serialization and byte-for-byte cross-runtime parity `[Confirmed Spec]`
 
-为避免多人协作时锁文件产生无序抖动，并保证 C++20 原生内核与纯 GDScript 兜底内核产出**逐字节 100% 一致**的 `godot-lock.json`：
+To stop lockfile churn across teams and keep the C++20 core and pure GDScript fallback **100% byte-for-byte identical**:
 
-- **Godot 4.x `JSON.parse_string()` 整型强转不变式**：Godot 4.x 的 `JSON.parse_string()` 会将所有 JSON 数值统一解析为 `float`（导致整数 `1` 重序列化时变成 `1.0`），若不处理将直接破坏与 C++20 内核的跨运行时一致性。因此纯 GDScript 内核在反序列化与写出前，必须依据 Schema 对所有整型字段（`lockfile_version`、`size`、`exit_code`、`schema_version`、`duration_ms` 等）执行显式 `int()` 强转。
-- **键名全递归字典序排序（RFC 8785 风格）**：C++20 与 GDScript 均按 UTF-8 码点字典序递归排序全部对象键（GDScript 使用 `JSON.stringify(lock_data, "  ", true)` 启用 `sort_keys = true`）。
-- **统一编码、空白与换行**：固定 UTF-8 无 BOM、2 空格缩进、统一 LF（`\n`）换行符，并在文件末尾保留单个换行符（与 `.gitattributes` 规范一致）。
-- **无波动元数据**：严禁在锁文件中写入 `generated_at` 时间戳或本机绝对路径。
-- **CI 严格只读约束**：`ci-install` 模式下先比对 `manifest_hash` 与 `godot.json`；若发现未同步更新锁文件，直接返回非零退出码并中止安装，绝不静默改写 `godot-lock.json`。
+- **Godot 4.x `JSON.parse_string()` integer coercion invariant**: Godot 4.x parses every JSON number as `float`, so integer `1` would serialize back as `1.0` and break cross-runtime parity. Before writing output, the pure GDScript core must explicitly coerce every schema-defined integer field (`lockfile_version`, `size`, `exit_code`, `schema_version`, `duration_ms`, and similar fields) using `int()`.
+- **Recursive lexicographical key sorting (RFC 8785 style)**: Both C++20 and GDScript sort all object keys recursively by UTF-8 code point order (GDScript calls `JSON.stringify(lock_data, "  ", true)` with `sort_keys = true`).
+- **Fixed encoding, indentation, and newlines**: Always UTF-8 without BOM, 2-space indentation, LF (`\n`) line endings, and a single trailing newline (matching `.gitattributes`).
+- **No volatile metadata**: Never write `generated_at` timestamps or machine-specific absolute paths into the lockfile.
+- **Strict read-only CI mode**: `ci-install` compares `manifest_hash` against `godot.json` first and exits non-zero on mismatch without modifying `godot-lock.json`.
 
 ---
 
-## 3. 与 Godot 4.7.2 原生元数据的协同规范
+## 3. Interoperability with Godot 4.7.2 native metadata
 
-### 3.1 `godot.json` 与 `plugin.cfg` 共存分工 `[基线]`
+### 3.1 Coexistence of `godot.json` and `plugin.cfg` `[Baseline]`
 
-`gdpm` 不替代 Godot 原生插件描述符 `plugin.cfg`，二者按职责清晰分工：
+`gdpm` does not replace Godot's native `plugin.cfg`. Each file owns distinct metadata:
 
-| 维度 | `plugin.cfg`（Godot 原生） | `godot.json`（`gdpm` 清单） |
+| Dimension | `plugin.cfg` (Godot native) | `godot.json` (`gdpm` manifest) |
 | :--- | :--- | :--- |
-| 消费方 | Godot 编辑器插件系统（`ProjectSettings` / `EditorPlugin`） | `gdpm` 内核与 `gdx` 临时执行器 |
-| 核心职责 | 声明编辑器插件显示名、简介、作者、版本与 `EditorPlugin` 入口脚本路径 | 声明引擎版本范围、传递依赖、注册表源、存储策略、`bin` 工具入口、`requires_editor`、`executable_paths` |
-| 存在范围 | 仅编辑器插件需要（纯脚本库或独立 CLI 工具可不含 `plugin.cfg`） | 所有接入 `gdpm` 的项目、库、编辑器插件与 `gdx` 工具 |
-| 版本同步 | `[plugin]` 段下的 `version="x.y.z"` | 顶层 `"version": "x.y.z"`（`gdpm pack` 校验二者一致，不一致时报错提示） |
+| Consumer | Godot editor plugin system (`ProjectSettings` / `EditorPlugin`) | `gdpm` core and `gdx` runner |
+| Responsibility | Editor display name, description, author, version, and `EditorPlugin` script path | Engine version range, transitive dependencies, registries, storage policy, `bin` entries, `requires_editor`, `executable_paths` |
+| Presence | Required only for editor plugins (plain script libraries and CLI tools can omit it) | Used by all projects, libraries, editor plugins, and `gdx` tools managed by `gdpm` |
+| Version sync | `version="x.y.z"` under `[plugin]` | Top-level `"version": "x.y.z"` (`gdpm pack` fails if they diverge) |
 
-### 3.2 `.uid` 与 `.import` 伴生文件治理及 `gdpm pack` 约定 `[基线]`
+### 3.2 `.uid` and `.import` sidecar management and `gdpm pack` rules `[Baseline]`
 
-Godot 4.4 延续至 4.7.2 的 `.uid` 机制要求除二进制资源（`.png`、`.glb` 等的 `.import`）外，脚本与着色器也会在同级目录生成 `.gd.uid` / `.shader.uid` 伴生文件，官方亦明确建议不要将 `.uid` 写入 `.gitignore`。但当业务项目将受管 `res://addons/<pkg>/` 排除在 Git 版本控制之外时，会产生如下工程矛盾：
+From Godot 4.4 through 4.7.2, scripts and shaders generate `.gd.uid` and `.shader.uid` sidecars alongside `.import` files for binary assets (`.png`, `.glb`), and Godot recommends committing `.uid` files to Git. When a project ignores managed `res://addons/<pkg>/` directories, a conflict arises:
 
-> 若上游插件包未随分发 ZIP 附带 `.uid` 与 `.import` 文件，则开发者 A 与开发者 B 在各自机器打开项目时，Godot 编辑器会为同一插件脚本生成**不同的随机 UID**；一旦主工程场景（`.tscn`）或资源（`.tres`）中记录了 `uid://` 引用，就会出现跨机器引用失效或反复产生无意义的场景文件修改。
+> If an upstream plugin ZIP omits `.uid` and `.import` files, developer A and developer B generate **different random UIDs** when opening the project. Any `uid://` reference saved inside host scenes (`.tscn`) or resources (`.tres`) then breaks across machines or creates noisy diffs.
 
-`gdpm` 采用发布侧与消费侧双轨协同机制解决此问题 `[基线]`：
+`gdpm` resolves this on both the publish and consume sides `[Baseline]`:
 
-1. **发布侧（`gdpm pack` 规范）**：
-   - `gdpm pack` 在打包发布归档前自动扫描插件目录，检查脚本、着色器及二进制资产是否均附带经 Godot 编辑器生成的 `.uid` 与 `.import` 文件。
-   - 若检测到缺失，输出明确警告（或通过 `--strict` 阻止打包），建议插件作者先在 Godot 编辑器中完成一次导入后再打包发布，使所有下游项目共享一致的稳定 UID。
-   - 同时 `gdpm pack` 排除临时缓存（`.godot/`、`.godot_pm/`）并校验 `godot.json` 与 `plugin.cfg` 版本一致性。
-2. **消费侧（确定性 UID 合成 + 隔离重建）**：
-   - **确定性 `.uid` 合成（Deterministic UID Synthesis）**：对于未随包附带 `.gd.uid`/`.shader.uid` 的历史 GitHub 仓库，物化落盘后、调用 `EditorFileSystem.scan()` 之前，内核基于 `SHA-256("<pkg_id>/<rel_path>")` 截断为合法 63-bit 正整数（若截断值为 `0` 或 `ResourceUID.INVALID_ID` 则钳位为 `1`）并经 `ResourceUID.id_to_text()` 确定性合成标准 `.uid` 文件写入对应脚本同级目录。该合成文件仅作为当前项目本地伴生文件，**不覆盖上游已提供的 `.uid`、不写回全局 CAS、也不改写 `godot-lock.json` 的 `files` 映射**，从而在不引发锁漂移的前提下让不同机器与 CI 获得 100% 一致的 `uid://`。
-   - 二进制资产（`.png`/`.glb` 等）在**当前项目独立的真实目录** `res://addons/<pkg>/` 中经 `EditorFileSystem.scan()` 生成本地 `.import`；得益于文件级 Reflink / Hardlink 物理隔离，多项目互不污染（详见 [存储与链接引擎](./storage-and-linking.md)）。
+1. **Publish side (`gdpm pack`):**
+   - Scans the plugin directory before creating the release archive to check that scripts, shaders, and binary assets include editor-generated `.uid` and `.import` files.
+   - Emits a warning on missing sidecars (or aborts under `--strict`), advising authors to import the plugin once in Godot before packing so downstream consumers share identical UIDs.
+   - Excludes temporary caches (`.godot/`, `.godot_pm/`) and checks that `godot.json` and `plugin.cfg` versions match.
+2. **Consume side (deterministic UID synthesis and isolated re-import):**
+   - **Deterministic `.uid` synthesis**: For legacy GitHub repositories that omit `.gd.uid` or `.shader.uid`, after materialization and before `EditorFileSystem.scan()`, `gdpm` hashes `SHA-256("<pkg_id>/<rel_path>")`, truncates it to a valid 63-bit positive integer (clamping `0` or `ResourceUID.INVALID_ID` to `1`), formats it via `ResourceUID.id_to_text()`, and writes the local `.uid` file next to the script. This **never overwrites upstream `.uid` files, never writes back to CAS, and never alters `godot-lock.json` `files` entries**, giving all developers and CI identical `uid://` values with zero lockfile drift.
+   - Binary assets (`.png`, `.glb`) generate local `.import` files inside each project's **real, isolated directory** `res://addons/<pkg>/`. File-level reflinks or hardlinks keep projects from polluting each other (see [Storage and Linking](./storage-and-linking.md)).
 
-### 3.3 第三方依赖引用的 `res://` vs `uid://` 最佳实践 `[基线]`
+### 3.3 Best practices for `res://` vs `uid://` references `[Baseline]`
 
-| 引用方式 | 适用场景 | 风险与工程建议 |
+| Reference style | Best use case | Risk and guidance |
 | :--- | :--- | :--- |
-| `res://addons/<pkg>/...` | **业务代码引用第三方受管包脚本与资源（推荐首选）** | 路径与包目录名强绑定，在编辑器与导出后运行时均可稳定加载，不受上游包是否随包附带 `.uid` 影响。 |
-| `uid://...` | 主项目内部自有资源（`.uid` 已提交至 Git）；或明确随包固化 `.uid` 的受管插件 | **谨慎用于第三方脚本运行时查询**：社区已知问题表明，在导出包中 `ResourceLoader.get_resource_uid()` 在运行时可能返回 `-1`，若业务脚本依赖运行时 UID 反查易在发布包中失效。 |
+| `res://addons/<pkg>/...` | **Application code referencing managed third-party scripts and assets (preferred)** | Bound to the package directory name; loads reliably in both editor and exported builds whether or not upstream ships `.uid` files. |
+| `uid://...` | Host project assets (with `.uid` committed to Git), or managed plugins known to bundle `.uid` | **Use cautiously for third-party scripts at runtime.** Known community issues show `ResourceLoader.get_resource_uid()` may return `-1` in exported builds, breaking runtime UID lookups. |
 
-### 3.4 `Godot_mono`（C#）、GDExtension（C++）与 WASM 包协同规范 `[已确认规范]`
+### 3.4 Coordination with `Godot_mono` (C#), GDExtension (C++), and WASM packages `[Confirmed Spec]`
 
-为配合多入口架构下不同运行时形态的插件与项目：
-
-1. **`Godot_mono`（C#）工程协同**：
-   - 当插件声明 `"engine_flavor": "mono"` 或 `"runtime": "csharp"` 时，求解器核验当前宿主是否为 `Godot_mono`（检测 `.csproj` 或 `Engine.has_singleton("GodotSharp")`）；在标准版 Godot 上安装会以退出码 `3` 中止并提示切换 .NET 版引擎。
-   - 安装或卸载含 `.cs` 源码的受管包后，`editor_bridge` 在 `EditorFileSystem.scan()` 之后触发 C# 解决方案刷新/提示重建（CI 在两步导入前按需执行 `dotnet build`）；若插件声明外部 NuGet 依赖，仅在清单中显式提示，由项目 `.csproj` 的 `<PackageReference>` 统一交由 `dotnet restore` 管理，不与 NuGet 争抢托管库解析。
-2. **GDExtension（C++）多平台二进制协同**：
-   - 含 `.gdextension` 的包在审阅框中强制高亮原生二进制条目；`export-prepare --platform <target>` 除审计 macOS `.app` 动态库软链（#109075）外，还会解析 `.gdextension` 的 `[libraries]` 段，逐项校验目标平台/架构所需的动态库（`.dylib`/`.so`/`.dll`/`.wasm`）是否真实存在于 `res://addons/`，缺失时提前阻断导出。
-3. **WASM（Web 导出与 Web 编辑器）协同**：
-   - 声明 `"runtime": "wasm"` 或随包附带 `.wasm` 资产的插件在 Web 导出及 Web 编辑器中走安全拷贝物化，绝不依赖原生硬链接或桌面 `DirAccess.create_temp()`。
+1. **`Godot_mono` (C#) project coordination:**
+   - When a plugin sets `"engine_flavor": "mono"` or `"runtime": "csharp"`, the solver checks whether the host is `Godot_mono` (looking for `.csproj` or `Engine.has_singleton("GodotSharp")`). Installing into standard Godot fails with exit code `3` and prompts you to switch to the .NET edition.
+   - After installing or removing a package containing `.cs` files, `editor_bridge` requests a C# solution refresh or rebuild after `EditorFileSystem.scan()` (CI runs `dotnet build` before the import step as needed). External NuGet dependencies are only flagged for visibility; manage them via `<PackageReference>` in `.csproj` and `dotnet restore`.
+2. **GDExtension (C++) multi-platform binaries:**
+   - Review dialogs highlight native binaries in any package containing `.gdextension`. Beyond checking macOS `.app` symlinks (`#109075`), `export-prepare --platform <target>` parses the `[libraries]` section of `.gdextension` and confirms that every required `.dylib`, `.so`, `.dll`, or `.wasm` exists under `res://addons/`, aborting export early if any is missing.
+3. **WASM (Web export and Web editor):**
+   - Packages declaring `"runtime": "wasm"` or containing `.wasm` assets materialize via safe copy on Web targets instead of native hardlinks or desktop `DirAccess.create_temp()`.
 
 ---
 
-## 4. 单版本扁平化 SemVer 解析引擎
+## 4. Flat single-version SemVer resolution engine
 
-### 4.1 为什么 Godot 不能支持多版本嵌套安装 `[基线]`
+### 4.1 Why Godot cannot install nested duplicate versions `[Baseline]`
 
-与 Node.js 可以按路径层级维护多个 `node_modules/<pkg>` 不同，**Godot 4.7.2 必须在项目范围内强制执行单版本扁平化收敛策略**，同一包 ID 在 `res://addons/<pkg>/` 下只能存在唯一版本。其底层原因在于引擎的两个全局唯一命名空间：
+Unlike Node.js with nested `node_modules/<pkg>` trees, **Godot 4.7.2 requires flat single-version resolution across the entire project**. Only one version of any package ID may live at `res://addons/<pkg>/`. Two engine-wide namespaces enforce this constraint:
 
-1. **全局脚本类缓存（`.godot/global_script_class_cache.cfg`）**：凡是在项目 `res://` 任意子目录的 GDScript 中使用 `class_name Foo` 声明的类，都会被扫描并注册到全局类表，不存在按目录作用域隔离的模块命名空间。
-2. **全局单例（`Autoload`）**：插件启用时向 `project.godot` 注册的 `Autoload` 同样处于全局作用域。
+1. **Global script class cache (`.godot/global_script_class_cache.cfg`)**: Every `class_name Foo` declared anywhere under `res://` registers into one global table with no directory-scoped module namespace.
+2. **Global singletons (`Autoload`)**: `Autoload` entries registered in `project.godot` also share one global scope.
 
-社区在 Godot 4 中反复验证过该限制：一旦项目目录树下同时存在同一基础库的 `1.x` 与 `2.x` 两个版本（定义了相同的 `class_name`），或 `class_name` 与 `Autoload` 重名，编辑器便会直接抛出：
+Whenever a project contains both `1.x` and `2.x` of a library declaring the same `class_name`, or collides with an `Autoload`, the editor fails with:
 
 ```text
 Class "..." hides a global script class
 ```
 
-进而触发连锁脚本编译失败或插件静默无法启用。因此，`gdpm` 求解器在任何文件写入磁盘前，必须确保整棵依赖图收敛为**无版本分叉的扁平单版本集合**。
+This causes cascading script compile errors or silent plugin load failures. The `gdpm` solver must converge the whole graph to a **flat, fork-free single-version set** before writing a single file to disk.
 
-### 4.2 SemVer 2.0.0 版本范围语法规范 `[已确认规范]`
+### 4.2 SemVer 2.0.0 range syntax `[Confirmed Spec]`
 
-求解器采用纯 GDScript 实现的 SemVer 2.0.0 解析与比较器，支持以下标准范围表达式：
+The solver implements SemVer 2.0.0 range parsing and comparison with support for:
 
-| 语法形式 | 示例 | 等价区间语义 | 说明 |
+| Syntax | Example | Equivalent interval | Notes |
 | :--- | :--- | :--- | :--- |
-| 精确版本 | `1.2.3` | `>=1.2.3 <=1.2.3` | 严格匹配唯一版本 |
-| 插入符（Caret） | `^3.4.0` | `>=3.4.0 <4.0.0` | 兼容最左侧非零位；`^0.2.3` 等价 `>=0.2.3 <0.3.0`；`^0.0.3` 等价 `>=0.0.3 <0.0.4` |
-| 波浪符（Tilde） | `~1.2.0` | `>=1.2.0 <1.3.0` | 允许补丁版本升级，锁定主版本与次版本 |
-| 比较运算 | `>=4.7.0 <5.0.0` | `[4.7.0, 5.0.0)` | 空格分隔表示逻辑与（交集）；支持 `>`、`>=`、`=`、`<=`、`<` |
-| 逻辑或（备选） | `^1.5.0 \|\| ^2.0.0` | `[1.5.0, 2.0.0) ∪ [2.0.0, 3.0.0)` | 用于插件跨大版本兼容声明 |
-| 预发布标签 | `^1.2.0-beta.1` | 显式 opt-in | 默认区间（如 `^1.2.0`）**不匹配**预发布版本，仅当范围边界显式包含同主次补丁预发布标签时才允许选中 |
+| Exact version | `1.2.3` | `>=1.2.3 <=1.2.3` | Matches one version only |
+| Caret | `^3.4.0` | `>=3.4.0 <4.0.0` | Locks leftmost non-zero digit; `^0.2.3` is `>=0.2.3 <0.3.0`; `^0.0.3` is `>=0.0.3 <0.0.4` |
+| Tilde | `~1.2.0` | `>=1.2.0 <1.3.0` | Allows patch upgrades while locking major and minor |
+| Comparators | `>=4.7.0 <5.0.0` | `[4.7.0, 5.0.0)` | Whitespace means logical AND (intersection); supports `>`, `>=`, `=`, `<=`, `<` |
+| Logical OR | `^1.5.0 \|\| ^2.0.0` | `[1.5.0, 2.0.0) ∪ [2.0.0, 3.0.0)` | Allows plugins to declare multi-major compatibility |
+| Prerelease tags | `^1.2.0-beta.1` | Explicit opt-in | Standard ranges (like `^1.2.0`) **exclude** prereleases unless a bound specifies a matching prerelease tuple |
 
-> **引擎版本过滤（`godot_version`）**：每个候选包版本的 `godot_version` 字段都必须满足当前运行的宿主引擎版本（如 `4.7.2`）。不兼容当前 Godot 版本的候选包在求交前直接过滤，并在无可用版本时向用户指明“候选版本均不兼容 Godot 4.7.2”。
+> **Engine version filter (`godot_version`)**: Every candidate version's `godot_version` must match the running host engine (such as `4.7.2`). Incompatible candidates are dropped before intersection; if none survive, the error states that no candidate supports Godot 4.7.2.
 
-### 4.3 扁平化求交、回溯与菱形/环依赖处理
+### 4.3 Flat intersection, backtracking, diamond dependencies, and cycles
 
-#### 求解核心步骤 `[已确认规范]`
+#### Core solver steps `[Confirmed Spec]`
 
-1. **输入收集与锁优先（Lockfile Preference）**：
-   - 读取根项目 `godot.json` 的 `dependencies` 与 `overrides`。
-   - 若存在有效 `godot-lock.json` 且非全量升级模式（如普通 `install` 或新增单个依赖），将已锁定版本排在对应包的候选队列首位，尽量减少无关依赖的版本漂移。
-2. **元数据惰性预取与引擎兼容过滤**：
-   - 通过 `RegistryAdapter`（详见 [多注册表适配器](./registries.md)）获取候选版本列表，按宿主 `godot_version` 过滤不兼容及 `yanked: true` 候选后按整数化 SemVer 降序排列（锁版本优先时置顶）。
-   - **Top-1 惰性清单拉取**：仅对当前排名第一的候选版本拉取 `godot.json`（不预读历史版本），仅在发生冲突回溯时按需拉取次优版本。
-3. **来源一致性校验、整数区间求交与 MRV 记忆化回溯**：
-   - **跨源同名包冲突检测（Source Conflict）**：在对同名包 `pkg` 进行版本求交前，先校验所有引用方指向的规范化来源标识（如 `github:owner/repo`、`registry:<url>:<pkg>`、`assetlib:<id>`）是否一致。若 `pkg_a` 与 `pkg_b` 从不同仓库/不同注册表引入同名包 `pkg` 且根 `overrides` 未显式裁决，立即以退出码 `3` 中止并报告来源冲突链路。
-   - **高性能求解启发式**：SemVer 区间在入队时完成一次整数化编码，区间求交为 O(1) 边界比较；采用 **MRV（Minimum Remaining Values，最受限包优先）** 顺序展开决策，并维护冲突对记忆表（Incompatibility Memoization），避免菱形冲突回溯时重复探索已知不可行分支。
-   - 为每个被引用到的包维护约束列表 `constraints[pkg] = [(requester, range), ...]`，计算交集 $I(pkg) = \bigcap_i R_i$ 并在交集内选择最高优先候选版本展开传递依赖。
-4. **菱形依赖（Diamond Dependency）收敛**：
-   - 示例：项目依赖 `pkg_a` 与 `pkg_b`，`pkg_a` 要求 `shared_math: ^2.0.0`，`pkg_b` 要求 `shared_math: ^2.3.0`。
-   - 求交集得 `[2.3.0, 3.0.0)`，自动收敛至满足该交集且兼容 Godot 4.7.2 的最高单一版本（如 `2.5.1`），仅安装一份至 `res://addons/shared_math/`。
-5. **环依赖（Circular Dependency）处理**：
-   - 示例：`pkg_a@1.2.0 -> pkg_b (^1.0.0) -> pkg_a (^1.1.0)`。
-   - 求解器维护当前决策状态机（`UNVISITED` / `RESOLVING` / `RESOLVED`）：当遇到已在栈中的包 `pkg_a` 时，不陷入无限递归，而是将新约束 `^1.1.0` 合并进 `constraints["pkg_a"]` 并校验当前选中版本 `1.2.0` 是否满足新约束。
-   - 若满足则允许合法收敛并输出一条 `WARN: circular dependency detected (pkg_a -> pkg_b -> pkg_a)`；若不满足则触发回溯或冲突中止。
-6. **冲突中止与诊断报告（Fail-Fast）**：
-   - 若穷尽候选空间后仍有包交集为空，**立即在安装前中止**（不修改 `res://addons/` 与 `godot-lock.json`），并打印完整冲突链路：
+1. **Collect inputs and prefer the lockfile.**
+   - Read `dependencies` and `overrides` from root `godot.json`.
+   - When a valid `godot-lock.json` exists and the run is not a full upgrade, place the locked version first in each package's candidate queue to minimize unrelated version churn.
+2. **Prefetch metadata lazily and filter by engine version.**
+   - Query candidate versions via `RegistryAdapter` (see [Multi-Registry Adapters](./registries.md)), drop entries incompatible with host `godot_version` or marked `yanked: true`, and sort descending by integer-encoded SemVer (with locked versions first).
+   - **Top-1 lazy manifest fetch**: Fetch `godot.json` only for the top candidate version instead of pre-fetching older releases. Fetch lower candidates only when backtracking after a conflict.
+3. **Verify source consistency, intersect integer intervals, and backtrack with MRV memoization.**
+   - **Cross-source conflict check**: Before intersecting versions for package `pkg`, confirm every requester points to the same canonical source identifier (such as `github:owner/repo`, `registry:<url>:<pkg>`, or `assetlib:<id>`). If `pkg_a` and `pkg_b` pull `pkg` from different repositories or registries without a root `overrides` rule, abort immediately with exit code `3` and print the source conflict chain.
+   - **Fast heuristics**: Parse SemVer intervals once into integers for O(1) intersection. Expand packages in **MRV (Minimum Remaining Values)** order and memoize incompatible pairs so diamond backtracking does not re-explore dead branches.
+   - Track `constraints[pkg] = [(requester, range), ...]`, compute $I(pkg) = \bigcap_i R_i$, and expand transitive dependencies for the highest allowed candidate.
+4. **Diamond dependency convergence.**
+   - Example: `pkg_a` requests `shared_math: ^2.0.0` and `pkg_b` requests `shared_math: ^2.3.0`.
+   - Their intersection `[2.3.0, 3.0.0)` resolves to the highest version compatible with Godot 4.7.2 (such as `2.5.1`), installed once at `res://addons/shared_math/`.
+5. **Circular dependency handling.**
+   - Example: `pkg_a@1.2.0 -> pkg_b (^1.0.0) -> pkg_a (^1.1.0)`.
+   - The solver tracks states (`UNVISITED`, `RESOLVING`, `RESOLVED`). When hitting an active `pkg_a`, it merges `^1.1.0` into `constraints["pkg_a"]` instead of recursing forever and checks whether `1.2.0` satisfies it.
+   - If satisfied, resolution continues with `WARN: circular dependency detected (pkg_a -> pkg_b -> pkg_a)`. Otherwise, the solver backtracks or fails with a conflict report.
+6. **Fail-fast conflict abort and diagnostics.**
+   - If backtracking exhausts all candidates with an empty intersection, **abort before modifying `res://addons/` or `godot-lock.json`** and print the full conflict chain:
 
 ```text
-[gdpm ERROR] 依赖版本冲突：无法为 "shared_math" 找到同时满足所有约束的单一版本（Godot 仅支持扁平化单版本安装）
+[gdpm ERROR] Dependency version conflict: no single version of "shared_math" satisfies all constraints (Godot requires flat single-version installation)
 
-冲突约束链：
+Constraint chain:
   ├─ root (my-godot-game) -> ai_core@1.2.4 -> shared_math (^1.4.0)
   └─ root (my-godot-game) -> combat_fx@2.0.1 -> shared_math (^2.1.0)
 
-交集结果：空集 (empty intersection)
-修复建议：
-  1. 升级/调整其中一个直接依赖版本；或
-  2. 在项目根目录 godot.json 的 "overrides" 中显式裁决唯一版本，例如：
+Intersection: empty intersection
+Remediation:
+  1. Upgrade or adjust one of the direct dependency constraints; or
+  2. Pin a single version in root godot.json under "overrides", for example:
      "overrides": { "shared_math": "2.1.0" }
 ```
 
-### 4.4 `overrides` 优先级与裁决规则
+### 4.4 Precedence and rules for `overrides`
 
-当上游插件版本范围过严或存在跨大版本菱形冲突时，仅允许**主项目根 `godot.json`** 中的 `overrides` 进行最终裁决（传递子包内的 `overrides` 一律被忽略，避免子包劫持全局依赖树）`[基线]`：
+Only `overrides` in the **root project's `godot.json`** takes effect. `overrides` inside transitive packages are ignored so sub-packages cannot hijack the dependency graph `[Baseline]`:
 
-- **简写形式（版本覆盖）**：`"shared_math": "2.1.0"` 或 `"shared_math": "^2.1.0"`，强制将整棵树中对 `shared_math` 的约束替换为该版本/区间。
-- **完整对象形式（来源替换，如切换为团队修复后的 Fork）** `[已确认规范]`：
+- **Shorthand (version override)**: `"shared_math": "2.1.0"` or `"shared_math": "^2.1.0"` replaces constraints on `shared_math` across the graph.
+- **Full object form (source replacement, such as pointing to a patched fork)** `[Confirmed Spec]`:
 
   <!-- gdpm:schema=none -->
 
@@ -461,41 +459,41 @@ Class "..." hides a global script class
   }
   ```
 
-- **透明警告**：当 `overrides` 选定的版本超出了某个子包声明的原始版本范围时，求解器允许通过并在终端与编辑器面板输出显式 `WARN`，同时在 `godot-lock.json` 对应节点写入 `"overridden": true` 便于后续审计。
+- **Explicit warning**: When an override picks a version outside a consumer's declared range, the solver permits it, emits a `WARN` in the terminal and editor panel, and sets `"overridden": true` in `godot-lock.json`.
 
-### 4.5 依赖解析与冲突检测流水线图
+### 4.5 Dependency resolution and conflict-detection pipeline diagram
 
 ```mermaid
 flowchart TD
-    Start["读取根 godot.json 与已有 godot-lock.json"] --> Validate["校验包名与路径安全约束"]
-    Validate --> InitQueue["初始化约束表并应用根 overrides"]
-    InitQueue --> FetchMeta["通过 RegistryAdapter 获取候选版本与传递依赖"]
-    FetchMeta --> FilterGodot["按宿主 Godot 4.7.2 版本过滤不兼容候选"]
-    FilterGodot --> HasCompat{"是否存在兼容候选版本"}
-    HasCompat -- "否" --> FailCompat["中止安装并报告引擎版本不兼容链路"]
-    HasCompat -- "是" --> Intersect["对同名包全部 SemVer 区间求交集"]
-    Intersect --> NonEmpty{"交集是否非空"}
-    NonEmpty -- "否" --> CanBacktrack{"是否可回溯上游候选版本"}
-    CanBacktrack -- "是" --> Backtrack["回退并尝试次优兼容版本"]
+    Start["Read root godot.json and existing godot-lock.json"] --> Validate["Validate package IDs and path constraints"]
+    Validate --> InitQueue["Initialize constraint table and apply root overrides"]
+    InitQueue --> FetchMeta["Fetch candidate versions and transitive deps via RegistryAdapter"]
+    FetchMeta --> FilterGodot["Filter out candidates incompatible with Godot 4.7.2"]
+    FilterGodot --> HasCompat{"Compatible candidates exist?"}
+    HasCompat -- "No" --> FailCompat["Abort and report engine incompatibility chain"]
+    HasCompat -- "Yes" --> Intersect["Intersect all SemVer ranges for the package"]
+    Intersect --> NonEmpty{"Intersection non-empty?"}
+    NonEmpty -- "No" --> CanBacktrack{"Can backtrack upstream candidate?"}
+    CanBacktrack -- "Yes" --> Backtrack["Backtrack and try next compatible version"]
     Backtrack --> FetchMeta
-    CanBacktrack -- "否" --> FailConflict["中止安装并打印冲突链路与 overrides 建议"]
-    NonEmpty -- "是" --> PickVer["按锁优先与最高 SemVer 选择唯一版本"]
-    PickVer --> CheckCycle{"是否命中正在解析的环依赖"}
-    CheckCycle -- "是" --> VerifyCycle["校验已选版本满足环回约束并记录 WARN"]
-    CheckCycle -- "否" --> ExpandDeps["展开该版本的传递依赖加入约束表"]
-    VerifyCycle --> MoreDeps{"是否还有未收敛依赖"}
+    CanBacktrack -- "No" --> FailConflict["Abort and print conflict chain plus overrides hint"]
+    NonEmpty -- "Yes" --> PickVer["Select unique version (lockfile first, then highest SemVer)"]
+    PickVer --> CheckCycle{"Hit package currently in RESOLVING cycle?"}
+    CheckCycle -- "Yes" --> VerifyCycle["Verify chosen version satisfies back-edge and log WARN"]
+    CheckCycle -- "No" --> ExpandDeps["Expand transitive dependencies into constraint table"]
+    VerifyCycle --> MoreDeps{"More unresolved dependencies?"}
     ExpandDeps --> MoreDeps
-    MoreDeps -- "是" --> FetchMeta
-    MoreDeps -- "否" --> CheckClass["生成扁平单版本方案与 godot-lock.json"]
-    CheckClass --> ReadyInstall["进入下载校验与 CAS 物化流水线"]
+    MoreDeps -- "Yes" --> FetchMeta
+    MoreDeps -- "No" --> CheckClass["Emit flat single-version plan and godot-lock.json"]
+    CheckClass --> ReadyInstall["Proceed to download verification and CAS materialization"]
 ```
 
 ---
 
-## 5. 已确认设计决策汇总
+## 5. Summary of confirmed design decisions
 
-以下原待确认项均已评审拍板（汇总于 [安全边界与路线图](./security-and-roadmap.md) §4）：
+All formerly open decisions below are finalized (consolidated in [Security and Roadmap](./security-and-roadmap.md) §4):
 
-1. **`godot-lock.json` 文件级哈希与过滤（RFC-01 / RFC-06）**：文件级哈希统一采用原生 C++ **SHA-256**（64 位小写 hex，较 SHA-512 体积减半且零脚本性能损耗）；内联 `files` 映射表与 `extraction.exclude`（面向 1 GB 级超大美术资产包，后续可平滑扩展可选 `compact` 分片清单模式，将 `files` 映射外置至 `.gdpm-files/<pkg>.sha256`）。
-2. **`overrides` 演进策略**：Phase 1/2 先落地字符串版本覆盖，完整对象级来源替换（Fork 替换）纳入 Phase 2 求解器。
-3. **预发布版本匹配策略**：默认遵循 npm/Cargo 惯例，非显式声明预发布标签时不匹配 `-alpha`/`-beta`/`-rc`，后续可按需扩展 `--pre` 标志。
+1. **`godot-lock.json` file-level hashes and exclusions (RFC-01 / RFC-06)**: File-level hashes use native C++ **SHA-256** (64-char lowercase hex; half the size of SHA-512 with zero scripting overhead), with inline `files` maps and `extraction.exclude`. For 1 GB+ art asset packages, a future `compact` shard mode can externalize `files` into `.gdpm-files/<pkg>.sha256` without breaking compatibility.
+2. **`overrides` rollout**: Phase 1 and Phase 2 ship string version overrides first; full object-form source replacement (fork substitution) ships in the Phase 2 solver.
+3. **Prerelease matching policy**: Matches npm and Cargo defaults by excluding `-alpha`, `-beta`, and `-rc` unless requested explicitly in the constraint. An optional `--pre` flag can be added later.

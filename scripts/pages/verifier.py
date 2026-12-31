@@ -19,6 +19,7 @@ REQUIRED_SITE_FILES = (
     "robots.txt",
     "sitemap.xml",
     "llms.txt",
+    "llms-zh.txt",
     "LICENSE",
     "search-index.json",
     "api/ssot.json",
@@ -43,6 +44,49 @@ PLACEHOLDER_LEAK_RE = re.compile(r"\x00|PH\d+\x00")
 CONTROL_AND_WS_RE = re.compile(r"[\x00-\x20\x7f]+")
 UNSAFE_URI_RE = re.compile(r"^(?:javascript|data|vbscript):", re.IGNORECASE)
 URI_ATTRS = frozenset({"href", "src", "action", "formaction", "xlink:href", "poster"})
+PORTAL_CHROME_BASE_PAGES = frozenset({
+    "index.html",
+    "404.html",
+    "errors/index.html",
+    "schemas/index.html",
+    "playground/index.html",
+})
+CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+class _DocBodyTextParser(html.parser.HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._article_depth = 0
+        self._skip_depth = 0
+        self.parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if self._article_depth > 0:
+            if tag_l == "article":
+                self._article_depth += 1
+            elif tag_l in ("pre", "code", "script", "style"):
+                self._skip_depth += 1
+        elif tag_l == "article" and "doc-body" in attr_map.get("class", "").split():
+            self._article_depth = 1
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_l = tag.lower()
+        if self._article_depth > 0:
+            if self._skip_depth > 0 and tag_l in ("pre", "code", "script", "style"):
+                self._skip_depth -= 1
+            elif tag_l == "article":
+                self._article_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._article_depth > 0 and self._skip_depth == 0:
+            self.parts.append(data)
+
+    def prose(self) -> str:
+        text = " ".join(self.parts)
+        return text.replace("简体中文", "").replace("English", "")
 
 
 class _SiteSecurityParser(html.parser.HTMLParser):
@@ -63,6 +107,8 @@ class _SiteSecurityParser(html.parser.HTMLParser):
         for raw_name, raw_val in attrs:
             name_l = raw_name.lower()
             val = raw_val or ""
+            if name_l == "class" and "source-lang-notice" in val.split():
+                self.security_issues.append("forbidden source-lang-notice fallback banner present")
             if name_l.startswith("on"):
                 self.security_issues.append(f"forbidden event handler attribute '{name_l}' on <{tag_l}>")
             if name_l == "srcdoc":
@@ -220,6 +266,16 @@ def verify_built_site(out_dir: Path, repo_root: Path, require_wasm: bool = False
         for hreflang in ("en", "zh-CN", "x-default"):
             if f'hreflang="{hreflang}"' not in content:
                 violations.append(f"{rel_html}: missing hreflang=\"{hreflang}\" alternate link")
+        logical_rel = rel_html[len("zh-CN/") :] if rel_html.startswith("zh-CN/") else rel_html
+        if logical_rel not in PORTAL_CHROME_BASE_PAGES:
+            body_parser = _DocBodyTextParser()
+            body_parser.feed(content)
+            body_parser.close()
+            cjk_len = len(CJK_CHAR_RE.findall(body_parser.prose()))
+            if expected_lang == "en" and cjk_len > 25:
+                violations.append(f"{rel_html}: EN doc body contains {cjk_len} CJK prose chars (max 25)")
+            elif expected_lang == "zh-CN" and cjk_len < 20:
+                violations.append(f"{rel_html}: zh-CN doc body contains only {cjk_len} CJK prose chars (min 20)")
         for ref in parser.refs:
             decoded_ref = ref.strip()
             if not decoded_ref or decoded_ref.startswith(("http://", "https://", "mailto:")):

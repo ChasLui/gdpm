@@ -9,21 +9,22 @@
 - [GEMINI.md](./GEMINI.md): Gemini CLI workspace instructions and invariants
 - [Documentation Hub](./docs/README.md): Role-based reading paths and invariant summary
 - [SSOT Reference Matrix](./docs/reference-matrix.md): Auto-generated tables for schemas, C ABI, error codes, MCP, CLI, and tests
+- [简体中文 LLM 索引](./llms-zh.txt): Simplified Chinese documentation mirror index
 
 ## Technical Specifications
 
-- [AI Agent 友好架构规范（CLI / MCP / Skill / Code Mode）](./docs/agent-integration.md)
-- [系统架构与 Godot 4.7.2 多入口引擎协同设计](./docs/architecture.md)
-- [CLI 规范、CI/CD 流水线与编辑器 UX 设计](./docs/cli-and-ci.md)
-- [临时工具执行器与脚手架机制（`gdx` Runner）](./docs/gdx-runner.md)
-- [JSON Schema 规范与跨运行时校验契约（Draft 2020-12）](./docs/json-schema.md)
-- [清单规范、确定性锁文件与扁平化依赖解析](./docs/manifests-and-resolution.md)
-- [核心模块接口契约与错误码规范（Module Contracts）](./docs/module-contracts.md)
-- [高性能架构与热路径优化规范（Performance Engineering）](./docs/performance.md)
-- [多注册表适配器与网络可靠性设计](./docs/registries.md)
-- [安全边界、威胁模型与分阶段实施路线](./docs/security-and-roadmap.md)
-- [存储引擎与混合链接机制（Storage & Linking）](./docs/storage-and-linking.md)
-- [测试策略、跨平台验证与性能基准矩阵（Testing & Verification）](./docs/testing-and-verification.md)
+- [AI agent integration specification (CLI, MCP, Skill, and Code Mode)](./docs/agent-integration.md)
+- [System architecture and Godot 4.7.2 multi-target engine design](./docs/architecture.md)
+- [CLI Specification, CI/CD Pipelines, and Editor UX Design](./docs/cli-and-ci.md)
+- [Ephemeral Tool Runner and Scaffolding (`gdx` Runner)](./docs/gdx-runner.md)
+- [JSON Schema specification and cross-runtime validation contract (Draft 2020-12)](./docs/json-schema.md)
+- [Manifest specification, deterministic lockfile, and flat dependency resolution](./docs/manifests-and-resolution.md)
+- [Core module interface contracts and error code specification](./docs/module-contracts.md)
+- [Performance engineering and hot-path optimization](./docs/performance.md)
+- [Multi-Registry Adapters and Network Reliability Design](./docs/registries.md)
+- [Security boundaries, threat model, and phased roadmap](./docs/security-and-roadmap.md)
+- [Storage engine and hybrid linking (Storage & Linking)](./docs/storage-and-linking.md)
+- [Testing Strategy, Cross-Platform Verification, and Performance Benchmark Matrix](./docs/testing-and-verification.md)
 
 ## Architecture Decision Records
 
@@ -31,6 +32,7 @@
 - [ADR-0001: Single C++20 Core, 7-Function C ABI, and Eleven Entrypoints](./docs/adr/0001-single-core-eleven-entrypoints.md)
 - [ADR-0002: Flat Single-Version SemVer and Volume-Sharded SHA-256 CAS](./docs/adr/0002-flat-semver-and-volume-sharded-cas.md)
 - [ADR-0003: Agent-First MCP, Verbatim-Embedded Schemas, and Documentation SSOT](./docs/adr/0003-agent-first-mcp-and-schema-ssot.md)
+- [ADR-0004: Bilingual Documentation SSOT and Anti-Split-Brain Gates](./docs/adr/0004-bilingual-documentation-ssot-and-anti-split-brain.md)
 
 ## Agent Skill & Recipes
 

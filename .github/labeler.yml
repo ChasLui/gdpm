@@ -58,6 +58,7 @@ documentation:
           - docs/**
           - "*.md"
           - llms.txt
+          - llms-zh.txt
           - .markdownlint-cli2.jsonc
 
 pages:

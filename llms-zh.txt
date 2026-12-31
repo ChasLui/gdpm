@@ -1,0 +1,48 @@
+# gdpm
+
+> 面向 Godot 4.7.2 的零依赖 C++20 内核（含纯 GDScript 兜底）包管理器与临时 `gdx` 运行器，统一覆盖 11 个入口、7 份 Draft 2020-12 JSON Schema、23 个规范 `ERR_*` 错误码与内置 MCP 服务端。
+
+## 核心入口与守则
+
+- [README.zh-CN.md](./README.zh-CN.md): 项目总览、核心特性与快速上手
+- [AGENTS.md（中文）](./docs/zh-CN/AGENTS.md): 不可违背的架构不变量与验证命令
+- [GEMINI.md（中文）](./docs/zh-CN/GEMINI.md): Gemini CLI 工作区指令与不变量
+- [文档中心](./docs/zh-CN/README.md): 按角色阅读路径与不变量摘要
+- [SSOT 参考矩阵](./docs/zh-CN/reference-matrix.md): Schema、C ABI、错误码、MCP、CLI 与测试自动生成矩阵
+- [English LLM Index](./llms.txt): 英文原版文档索引
+
+## 技术规范
+
+- [AI Agent 友好架构规范（CLI / MCP / Skill / Code Mode）](./docs/zh-CN/agent-integration.md)
+- [系统架构与 Godot 4.7.2 多入口引擎协同设计](./docs/zh-CN/architecture.md)
+- [CLI 规范、CI/CD 流水线与编辑器 UX 设计](./docs/zh-CN/cli-and-ci.md)
+- [临时工具执行器与脚手架机制（`gdx` Runner）](./docs/zh-CN/gdx-runner.md)
+- [JSON Schema 规范与跨运行时校验契约（Draft 2020-12）](./docs/zh-CN/json-schema.md)
+- [清单规范、确定性锁文件与扁平化依赖解析](./docs/zh-CN/manifests-and-resolution.md)
+- [核心模块接口契约与错误码规范（Module Contracts）](./docs/zh-CN/module-contracts.md)
+- [高性能架构与热路径优化规范（Performance Engineering）](./docs/zh-CN/performance.md)
+- [多注册表适配器与网络可靠性设计](./docs/zh-CN/registries.md)
+- [安全边界、威胁模型与分阶段实施路线](./docs/zh-CN/security-and-roadmap.md)
+- [存储引擎与混合链接机制（Storage & Linking）](./docs/zh-CN/storage-and-linking.md)
+- [测试策略、跨平台验证与性能基准矩阵（Testing & Verification）](./docs/zh-CN/testing-and-verification.md)
+
+## 架构决策记录（ADR）
+
+- [ADR-0000：架构决策记录模板](./docs/zh-CN/adr/0000-template.md)
+- [ADR-0001：单一 C++20 核心、7 函数 C ABI 与十一类入口](./docs/zh-CN/adr/0001-single-core-eleven-entrypoints.md)
+- [ADR-0002：单版本扁平化 SemVer 与按卷分库 SHA-256 CAS](./docs/zh-CN/adr/0002-flat-semver-and-volume-sharded-cas.md)
+- [ADR-0003：Agent-First MCP、原文内嵌 Schema 与文档 SSOT](./docs/zh-CN/adr/0003-agent-first-mcp-and-schema-ssot.md)
+- [ADR-0004：双语文档单一事实源与防双写脑裂门禁](./docs/zh-CN/adr/0004-bilingual-documentation-ssot-and-anti-split-brain.md)
+
+## Agent 技能与范例
+
+- [gdpm Agent 技能](./docs/zh-CN/skills/gdpm/SKILL.md): 渐进式工作流与安全规则
+- [CLI JSON Schema 与 MCP 参考](./docs/zh-CN/skills/gdpm/references/cli-json-schema.md): `--json` 响应信封、参数、MCP 工具、资源与提示词
+- [错误修复手册](./docs/zh-CN/skills/gdpm/references/error-remediation.md): 全部 23 个规范 `ERR_*` 错误码与修复建议
+- [Code Mode 范例](./docs/zh-CN/skills/gdpm/references/codemode-recipes.md): Python 与 Node.js SDK 编排示例
+
+## 治理与自动化
+
+- [CONTRIBUTING.md（中文）](./docs/zh-CN/CONTRIBUTING.md): 分支规范、Conventional Commits、钩子与验证
+- [SECURITY.md（中文）](./docs/zh-CN/SECURITY.md): 安全政策、覆盖范围与私密上报渠道
+- [CHANGELOG.md（中文）](./docs/zh-CN/CHANGELOG.md): 发布与里程碑历史

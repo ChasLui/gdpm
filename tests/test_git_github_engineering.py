@@ -172,6 +172,21 @@ def test_t63_pre_commit_hook():
         proc = run_pre_commit_on_repo(repo_dir)
         assert proc.returncode == 0, f"T63 rejected clean staged files: {proc.stderr}"
 
+        shutil.copy2(REPO / "scripts" / "sync_i18n_docs.py", repo_dir / "scripts" / "sync_i18n_docs.py") if (repo_dir / "scripts").is_dir() else (
+            (repo_dir / "scripts").mkdir(parents=True, exist_ok=True),
+            shutil.copy2(REPO / "scripts" / "sync_i18n_docs.py", repo_dir / "scripts" / "sync_i18n_docs.py"),
+        )
+        (repo_dir / "docs" / "zh-CN").mkdir(parents=True, exist_ok=True)
+        en_arch = repo_dir / "docs" / "architecture.md"
+        zh_arch = repo_dir / "docs" / "zh-CN" / "architecture.md"
+        en_arch.write_text("# Architecture\n\n## Overview\n\nDeterministic design.\n", encoding="utf-8")
+        zh_arch.write_text("# 架构\n\n<!-- gdpm:i18n canonical=docs/architecture.md sha256=0000000000000000 -->\n\n## 概览\n\n面向 Godot 的确定性包管理器架构设计与跨端约束说明文档。\n", encoding="utf-8")
+        subprocess.run(["git", "add", "docs/architecture.md", "docs/zh-CN/architecture.md"], cwd=repo_dir, check=True)
+        proc = run_pre_commit_on_repo(repo_dir)
+        assert proc.returncode != 0 and "bilingual documentation sync check failed" in proc.stderr, (
+            f"T63 did not block stale bilingual staged commit: {proc.stderr}"
+        )
+
     print("[PASS] T63: pre-commit conflict/secret/path/JSON checks")
 
 

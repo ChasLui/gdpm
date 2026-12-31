@@ -265,6 +265,15 @@ def test_t75_cross_harness_ssot_and_gitignore_hygiene():
         assert any("unknown paseo_run action" in item for item in paseo_violations), paseo_violations
         assert any("missing target script" in item for item in paseo_violations), paseo_violations
 
+    assert check_agent_environment.audit_doc_i18n_harness_parity(REPO) == []
+    with tempfile.TemporaryDirectory(prefix="gdpm_t75_i18n_harness_") as tmp:
+        tmp_root = Path(tmp)
+        target_rel = Path(".claude/commands/sync-docs.md")
+        (tmp_root / target_rel.parent).mkdir(parents=True, exist_ok=True)
+        (tmp_root / target_rel).write_text("# Sync\n\nNo i18n script.\n", encoding="utf-8")
+        parity_errs = check_agent_environment.audit_doc_i18n_harness_parity(tmp_root)
+        assert any("sync_i18n_docs.py" in item for item in parity_errs), parity_errs
+
     print("[PASS] T75: Cross-harness SSOT parity, devcontainer & local-override hygiene")
 
 
