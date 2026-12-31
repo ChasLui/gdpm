@@ -40,7 +40,7 @@
   },
   "metadataGeneration": {
     "title": {
-      "instructions": "使用简体中文撰写简短、准确的任务标题，保留技术术语、模块名、测试编号和代码标识符原文（例如 core_cpp、paseo.json、opfs-vfs.js、T85-T92）。"
+      "instructions": "使用简体中文撰写简短、准确的任务标题，保留技术术语、模块名、测试编号和代码标识符原文（例如 core_cpp、paseo.json、opfs-vfs.js、T85-T93）。"
     },
     "branchName": {
       "instructions": "使用简短的小写英文 kebab-case 分支名，按改动类型添加 feat/、fix/、refactor/、perf/、docs/、test/、ci/ 或 chore/ 前缀（例如 feat/paseo-project-config），保留有意义的 issue 或 PR 编号。"

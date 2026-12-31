@@ -217,7 +217,7 @@ def test_t82_pages_determinism_and_ssot_parity():
         assert invariants["mcp_prompts"] == 4
         assert invariants["harnesses"] == 8
         expected_tests = sum(int(suite["count"]) for suite in generate_docs.extract_test_suites(REPO))
-        assert expected_tests >= 92, f"T82 expected at least 92 tests, got {expected_tests}"
+        assert expected_tests >= 93, f"T82 expected at least 93 tests, got {expected_tests}"
         assert invariants["tests"] == expected_tests, (
             f"T82 expected {expected_tests} tests in api/ssot.json, got {invariants['tests']}"
         )
