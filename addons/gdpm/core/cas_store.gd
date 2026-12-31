@@ -33,7 +33,18 @@ static func ensure_gdignore(dir_path: String) -> void:
 		if f != null:
 			f.close()
 
+static func _is_hex64(text: String) -> bool:
+	if text.length() != 64:
+		return false
+	for idx in range(text.length()):
+		var code := text.unicode_at(idx)
+		if not ((code >= 48 and code <= 57) or (code >= 97 and code <= 102)):
+			return false
+	return true
+
 static func blob_path(store_root: String, sha256_hex: String) -> String:
+	if not _is_hex64(sha256_hex):
+		return ""
 	return store_root.path_join("files").path_join(sha256_hex.substr(0, 2)).path_join(sha256_hex.substr(2))
 
 static func sha256_bytes(data: PackedByteArray) -> String:

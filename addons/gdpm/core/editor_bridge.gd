@@ -20,14 +20,16 @@ static func sync_filesystem_coalesced() -> RefCounted:
 	_sync_in_progress = true
 	var editor_iface: Object = Engine.get_singleton("EditorInterface")
 	var fs: Object = editor_iface.call("get_resource_filesystem")
-	if fs != null:
-		while true:
-			_sync_pending = false
-			while bool(fs.call("is_scanning")):
-				await fs.filesystem_changed
-			fs.call("scan")
+	if fs == null:
+		_sync_in_progress = false
+		return ResultScript.success(false)
+	while true:
+		_sync_pending = false
+		if bool(fs.call("is_scanning")):
 			await fs.filesystem_changed
-			if not _sync_pending:
-				break
+		fs.call("scan")
+		await fs.filesystem_changed
+		if not _sync_pending:
+			break
 	_sync_in_progress = false
 	return ResultScript.success(true)

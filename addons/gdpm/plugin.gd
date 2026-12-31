@@ -1,6 +1,7 @@
 @tool
 extends EditorPlugin
 
+const CasStoreScript := preload("res://addons/gdpm/core/cas_store.gd")
 const EditorBridgeScript := preload("res://addons/gdpm/core/editor_bridge.gd")
 const PanelScript := preload("res://addons/gdpm/ui/gdpm_panel.gd")
 
@@ -35,7 +36,7 @@ func _exit_tree() -> void:
 
 func _write_editor_pid() -> void:
 	var dir_path := ProjectSettings.globalize_path("res://.godot_pm")
-	DirAccess.make_dir_recursive_absolute(dir_path)
+	CasStoreScript.ensure_gdignore(dir_path)
 	var f := FileAccess.open(dir_path.path_join("editor.pid"), FileAccess.WRITE)
 	if f != null:
 		f.store_string(str(OS.get_process_id()))

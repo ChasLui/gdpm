@@ -32,6 +32,7 @@ public sealed class GdpmClient : IDisposable
 {
     private readonly GdpmContextHandle _ctx;
     private readonly object _sync = new();
+    private readonly object _execSync = new();
     private bool _disposed;
 
     [DllImport("gdpm_core", CallingConvention = CallingConvention.Cdecl)]
@@ -107,6 +108,8 @@ public sealed class GdpmClient : IDisposable
 
     public GdpmClient(string configJson = "{}")
     {
+        if (configJson.Contains('\0'))
+            throw new ArgumentException("NUL character forbidden in configJson", nameof(configJson));
         if (gdpm_abi_version() != 1)
             throw new InvalidOperationException("Unsupported gdpm ABI version");
         _ctx = gdpm_ctx_create(configJson);
@@ -116,27 +119,35 @@ public sealed class GdpmClient : IDisposable
 
     public void Cancel()
     {
+        bool added = false;
         lock (_sync)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            bool added = false;
-            try
-            {
-                _ctx.DangerousAddRef(ref added);
-                gdpm_cancel(_ctx.DangerousGetHandle());
-            }
-            finally
-            {
-                if (added) _ctx.DangerousRelease();
-            }
+            if (_disposed)
+                return;
+            _ctx.DangerousAddRef(ref added);
+        }
+        try
+        {
+            gdpm_cancel(_ctx.DangerousGetHandle());
+        }
+        finally
+        {
+            if (added) _ctx.DangerousRelease();
         }
     }
 
     public (int ExitCode, string JsonEnvelope) ExecCommand(string reqJson, Action<string, ulong, ulong>? progressCallback = null)
     {
-        lock (_sync)
+        if (reqJson.Contains('\0'))
+            throw new ArgumentException("NUL character forbidden in reqJson", nameof(reqJson));
+        lock (_execSync)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            bool added = false;
+            lock (_sync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                _ctx.DangerousAddRef(ref added);
+            }
             GdpmNativeProgressCallback? nativeCallback = null;
             if (progressCallback != null)
             {
@@ -152,17 +163,36 @@ public sealed class GdpmClient : IDisposable
                     }
                 };
             }
-            bool added = false;
             try
             {
-                _ctx.DangerousAddRef(ref added);
                 var res = gdpm_exec_command(_ctx.DangerousGetHandle(), reqJson, nativeCallback, IntPtr.Zero);
                 GC.KeepAlive(nativeCallback);
                 try
                 {
-                    string json = res.JsonEnvelope != IntPtr.Zero
-                        ? Marshal.PtrToStringUTF8(res.JsonEnvelope, checked((int)res.JsonLen)) ?? "{}"
-                        : "{}";
+                    if (res.JsonEnvelope == IntPtr.Zero)
+                    {
+                        int exitCode = res.ExitCode != 0 ? res.ExitCode : 1;
+                        var errEnv = JsonSerializer.Serialize(new Dictionary<string, object?>
+                        {
+                            ["schema_version"] = 1,
+                            ["command"] = "unknown",
+                            ["gdpm_version"] = CoreVersion,
+                            ["ok"] = false,
+                            ["exit_code"] = exitCode,
+                            ["duration_ms"] = 0,
+                            ["data"] = null,
+                            ["warnings"] = Array.Empty<string>(),
+                            ["error"] = new Dictionary<string, object?>
+                            {
+                                ["code"] = "ERR_FS_IO_FAILED",
+                                ["message"] = "gdpm_exec_command returned null json_envelope",
+                                ["context"] = new Dictionary<string, object?>(),
+                                ["remediation"] = Array.Empty<object>(),
+                            },
+                        });
+                        return (exitCode, errEnv);
+                    }
+                    string json = Marshal.PtrToStringUTF8(res.JsonEnvelope, checked((int)res.JsonLen)) ?? "{}";
                     return (res.ExitCode, json);
                 }
                 finally
@@ -215,8 +245,12 @@ public sealed class GdpmClient : IDisposable
     public (int ExitCode, string JsonEnvelope) Search(string project, string query = "", int limit = 50, int cursor = 0) =>
         ExecProjectCommand("search", project, new Dictionary<string, object?> { ["query"] = query, ["limit"] = limit, ["cursor"] = cursor });
 
-    public (int ExitCode, string JsonEnvelope) Override(string project, string pkg, string version = "", bool remove = false) =>
-        ExecProjectCommand("override", project, new Dictionary<string, object?> { ["pkg"] = pkg, ["version"] = version, ["remove"] = remove });
+    public (int ExitCode, string JsonEnvelope) Override(string project, string pkg, string version = "", bool remove = false)
+    {
+        var extras = new Dictionary<string, object?> { ["pkg"] = pkg, ["remove"] = remove };
+        if (!remove || !string.IsNullOrEmpty(version)) extras["version"] = version;
+        return ExecProjectCommand("override", project, extras);
+    }
 
     public (int ExitCode, string JsonEnvelope) Eject(string project, string pkg, bool dryRun = false) =>
         ExecProjectCommand("eject", project, new Dictionary<string, object?> { ["pkg"] = pkg, ["dry_run"] = dryRun });
@@ -263,11 +297,19 @@ public sealed class GdpmClient : IDisposable
         return ExecProjectCommand("store_prune", project, extras);
     }
 
-    public (int ExitCode, string JsonEnvelope) Pack(string project, string outDir = "", bool strict = false, bool dryRun = false) =>
-        ExecProjectCommand("pack", project, new Dictionary<string, object?> { ["out"] = outDir, ["strict"] = strict, ["dry_run"] = dryRun });
+    public (int ExitCode, string JsonEnvelope) Pack(string project, string outDir = "", bool strict = false, bool dryRun = false)
+    {
+        var extras = new Dictionary<string, object?> { ["strict"] = strict, ["dry_run"] = dryRun };
+        if (!string.IsNullOrEmpty(outDir)) extras["out"] = outDir;
+        return ExecProjectCommand("pack", project, extras);
+    }
 
-    public (int ExitCode, string JsonEnvelope) Schema(string target = "godot", string format = "jsonschema", string outPath = "") =>
-        ExecProjectCommand("schema", ".", new Dictionary<string, object?> { ["target"] = target, ["format"] = format, ["out"] = outPath });
+    public (int ExitCode, string JsonEnvelope) Schema(string target = "godot", string format = "jsonschema", string outPath = "")
+    {
+        var extras = new Dictionary<string, object?> { ["target"] = target, ["format"] = format };
+        if (!string.IsNullOrEmpty(outPath)) extras["out"] = outPath;
+        return ExecProjectCommand("schema", ".", extras);
+    }
 
     public (int ExitCode, string JsonEnvelope) Dlx(string project, string tool, bool yes = false) =>
         ExecProjectCommand("dlx", project, new Dictionary<string, object?> { ["tool"] = tool, ["yes"] = yes });
@@ -281,8 +323,8 @@ public sealed class GdpmClient : IDisposable
         {
             if (!_disposed)
             {
-                _ctx.Dispose();
                 _disposed = true;
+                _ctx.Dispose();
             }
         }
     }

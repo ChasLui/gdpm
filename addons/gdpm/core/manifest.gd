@@ -55,15 +55,21 @@ static func is_hex64(text: String) -> bool:
 			return false
 	return true
 
-static func is_safe_rel_path(raw: String) -> bool:
+static func is_safe_rel_path(raw: String, allow_trailing_slash: bool = true) -> bool:
 	if raw.is_empty() or raw.begins_with("/") or raw.begins_with("\\"):
+		return false
+	if not allow_trailing_slash and raw.ends_with("/"):
 		return false
 	if raw.length() >= 2 and raw[1] == ":":
 		return false
-	if raw.find("\\") != -1:
+	if raw.find("\\") != -1 or raw.find(":") != -1:
 		return false
 	for idx in range(raw.length()):
-		if raw.unicode_at(idx) == 0:
+		var code := raw.unicode_at(idx)
+		if code < 0x20 or code == 0x7F:
+			return false
+		var ch := raw[idx]
+		if ch in ["<", ">", "\"", "|", "?", "*"]:
 			return false
 	var parts := raw.split("/")
 	for idx in range(parts.size()):
@@ -73,7 +79,10 @@ static func is_safe_rel_path(raw: String) -> bool:
 		if seg.is_empty() and idx < parts.size() - 1:
 			return false
 		if not seg.is_empty():
-			var base := seg.split(".")[0].to_lower()
+			if seg.ends_with(" ") or seg.ends_with("."):
+				return false
+			var trimmed := seg.rstrip(" .")
+			var base := trimmed.split(".")[0].to_lower()
 			if base in RESERVED_WIN_NAMES:
 				return false
 	return true
@@ -160,7 +169,7 @@ static func validate_dict(doc: Dictionary) -> RefCounted:
 		violations.append({"pointer": "/import_method", "keyword": "enum", "message": "Invalid import_method"})
 	if doc.has("install_root"):
 		var ir := str(doc["install_root"])
-		if not ir.begins_with("res://") or ir.find("..") != -1 or ir.find("\\") != -1 or (ir.length() > 6 and ir.substr(6).begins_with("/")):
+		if not ir.begins_with("res://") or ir.length() <= 6 or ir.substr(6).begins_with("/") or not is_safe_rel_path(ir.substr(6), false):
 			violations.append({"pointer": "/install_root", "keyword": "pattern", "message": "install_root must be a safe res:// path"})
 	if doc.has("registries") and typeof(doc["registries"]) == TYPE_DICTIONARY:
 		for alias in doc["registries"].keys():
@@ -196,7 +205,7 @@ static func validate_lockfile(doc: Dictionary) -> RefCounted:
 	for k in doc.keys():
 		if not (str(k) in ALLOWED_LOCK_ROOT_KEYS):
 			violations.append({"pointer": "/" + str(k), "keyword": "additionalProperties", "message": "Unknown lockfile property '" + str(k) + "'"})
-	if not doc.has("lockfile_version") or int(doc["lockfile_version"]) != 1:
+	if not doc.has("lockfile_version") or typeof(doc["lockfile_version"]) not in [TYPE_INT, TYPE_FLOAT] or not is_finite(float(doc["lockfile_version"])) or floorf(float(doc["lockfile_version"])) != float(doc["lockfile_version"]) or int(doc["lockfile_version"]) != 1:
 		violations.append({"pointer": "/lockfile_version", "keyword": "const", "message": "lockfile_version must be integer 1"})
 	if not doc.has("gdpm_version") or typeof(doc["gdpm_version"]) != TYPE_STRING or str(doc["gdpm_version"]).is_empty():
 		violations.append({"pointer": "/gdpm_version", "keyword": "required", "message": "Missing required property 'gdpm_version'"})

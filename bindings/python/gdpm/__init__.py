@@ -30,16 +30,22 @@ def _default_lib_path() -> Path:
         name = "gdpm_core.dll"
     else:
         name = "libgdpm_core.so"
-    pkg_local = Path(__file__).resolve().parent / name
+    here = Path(__file__).resolve()
+    pkg_local = here.parent / name
     if pkg_local.is_file():
         return pkg_local
-    repo_build = Path(__file__).resolve().parents[3] / "build" / name
-    if repo_build.is_file():
+    if len(here.parents) > 3:
+        repo_build = here.parents[3] / "build" / name
+        if repo_build.is_file():
+            return repo_build
+        found = ctypes.util.find_library("gdpm_core")
+        if found:
+            return Path(found)
         return repo_build
     found = ctypes.util.find_library("gdpm_core")
     if found:
         return Path(found)
-    return repo_build
+    return pkg_local
 
 
 class GdpmClient:
@@ -65,19 +71,31 @@ class GdpmClient:
         if abi_ver != 1:
             raise RuntimeError(f"Unsupported gdpm ABI version: {abi_ver}")
 
-        self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._exec_lock = threading.Lock()
+        self._done_cond = threading.Condition(self._state_lock)
+        self._in_flight = 0
+        self._closing = False
         self.project = str(project)
         cfg_bytes = json.dumps(config or {}).encode("utf-8")
+        if b"\x00" in cfg_bytes:
+            raise ValueError("NUL byte forbidden in config JSON")
         ctx = self._lib.gdpm_ctx_create(cfg_bytes)
         if not ctx:
             raise RuntimeError("gdpm_ctx_create returned NULL")
         self._ctx: Optional[int] = int(ctx)
 
     def close(self) -> None:
-        lock = getattr(self, "_lock", None)
-        if lock is None:
+        state_lock = getattr(self, "_state_lock", None)
+        if state_lock is None:
             return
-        with lock:
+        with state_lock:
+            self._closing = True
+            ctx = getattr(self, "_ctx", None)
+            if ctx and self._in_flight > 0:
+                self._lib.gdpm_cancel(ctx)
+            while self._in_flight > 0:
+                self._done_cond.wait()
             ctx = getattr(self, "_ctx", None)
             if ctx:
                 self._ctx = None
@@ -102,8 +120,8 @@ class GdpmClient:
         return raw.decode("utf-8") if raw else ""
 
     def cancel(self) -> None:
-        with self._lock:
-            if self._ctx:
+        with self._state_lock:
+            if self._ctx and not self._closing:
                 self._lib.gdpm_cancel(self._ctx)
 
     def exec(self, command: str, progress_cb: Optional[ProgressCallback] = None, **kwargs: Any) -> Dict[str, Any]:
@@ -111,6 +129,8 @@ class GdpmClient:
         payload["project"] = payload.get("project", self.project)
         payload["command"] = command
         raw_req = json.dumps(payload).encode("utf-8")
+        if b"\x00" in raw_req:
+            raise ValueError("NUL byte forbidden in request JSON")
         if progress_cb is not None:
             def _trampoline(stage_ptr: bytes, current: int, total: int, _ud: Any) -> None:
                 try:
@@ -121,17 +141,26 @@ class GdpmClient:
             c_cb = _CProgressFn(_trampoline)
         else:
             c_cb = _CProgressFn(0)
-        with self._lock:
-            if not self._ctx:
-                raise RuntimeError("GdpmClient is closed")
-            res = self._lib.gdpm_exec_command(self._ctx, raw_req, c_cb, None)
+        with self._exec_lock:
+            with self._state_lock:
+                if self._closing or not self._ctx:
+                    raise RuntimeError("GdpmClient is closed")
+                ctx = self._ctx
+                self._in_flight += 1
             try:
-                if not res.json_envelope:
-                    raise RuntimeError("gdpm_exec_command returned NULL json_envelope")
-                raw_json = ctypes.string_at(res.json_envelope, res.json_len).decode("utf-8")
-                return json.loads(raw_json)
+                res = self._lib.gdpm_exec_command(ctx, raw_req, c_cb, None)
+                try:
+                    if not res.json_envelope:
+                        raise RuntimeError("gdpm_exec_command returned NULL json_envelope")
+                    raw_json = ctypes.string_at(res.json_envelope, res.json_len).decode("utf-8")
+                    return json.loads(raw_json)
+                finally:
+                    self._lib.gdpm_result_free(ctypes.byref(res))
             finally:
-                self._lib.gdpm_result_free(ctypes.byref(res))
+                with self._state_lock:
+                    self._in_flight -= 1
+                    if self._in_flight == 0:
+                        self._done_cond.notify_all()
 
     def init(self, **kwargs: Any) -> Dict[str, Any]:
         return self.exec("init", **kwargs)
@@ -250,10 +279,29 @@ class GdpmClient:
         allow_requires_editor: bool = False,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        plan_res = self.plan(**kwargs)
+        plan_kwargs = {k: v for k, v in kwargs.items() if k != "fields"}
+        plan_res = self.plan(**plan_kwargs)
         if not plan_res.get("ok"):
             return plan_res
         plan_data = plan_res.get("data") or {}
+        plan_hash = plan_data.get("plan_hash")
+        if not isinstance(plan_hash, str) or not plan_hash:
+            return {
+                "schema_version": 1,
+                "command": "plan_and_apply",
+                "gdpm_version": self.core_version,
+                "ok": False,
+                "exit_code": 7,
+                "duration_ms": plan_res.get("duration_ms", 0),
+                "data": None,
+                "warnings": plan_res.get("warnings", []),
+                "error": {
+                    "code": "ERR_LOCKFILE_DRIFT",
+                    "message": "Plan response missing plan_hash.",
+                    "context": {},
+                    "remediation": [],
+                },
+            }
         risk_summary = plan_data.get("risk_summary") or {}
         blocked_risks: Dict[str, Any] = {}
         if not allow_tool_scripts and risk_summary.get("tool_scripts"):
@@ -293,14 +341,35 @@ class GdpmClient:
                 },
             }
         mode = str(kwargs.get("mode", "install"))
-        apply_kwargs = {k: v for k, v in kwargs.items() if k not in ("mode", "dry_run")}
+        apply_kwargs = {k: v for k, v in kwargs.items() if k not in ("mode", "dry_run", "fields")}
         if mode == "install":
-            apply_kwargs["expected_plan_hash"] = plan_data.get("plan_hash", "")
+            apply_kwargs["expected_plan_hash"] = plan_hash
             apply_res = self.install(**apply_kwargs)
         elif mode == "update":
-            apply_kwargs["expected_plan_hash"] = plan_data.get("plan_hash", "")
+            apply_kwargs["expected_plan_hash"] = plan_hash
             apply_res = self.update(**apply_kwargs)
         elif mode == "remove":
+            recheck_res = self.plan(**plan_kwargs)
+            if not recheck_res.get("ok"):
+                return recheck_res
+            recheck_hash = (recheck_res.get("data") or {}).get("plan_hash")
+            if recheck_hash != plan_hash:
+                return {
+                    "schema_version": 1,
+                    "command": "plan_and_apply",
+                    "gdpm_version": self.core_version,
+                    "ok": False,
+                    "exit_code": 7,
+                    "duration_ms": plan_res.get("duration_ms", 0) + recheck_res.get("duration_ms", 0),
+                    "data": None,
+                    "warnings": list(plan_res.get("warnings", [])) + list(recheck_res.get("warnings", [])),
+                    "error": {
+                        "code": "ERR_LOCKFILE_DRIFT",
+                        "message": "State drifted between plan and remove; re-run plan_and_apply.",
+                        "context": {"expected_plan_hash": plan_hash, "actual_plan_hash": recheck_hash},
+                        "remediation": [],
+                    },
+                }
             apply_res = self.remove(**apply_kwargs)
         else:
             raise ValueError(f"Unsupported plan_and_apply mode: {mode}")

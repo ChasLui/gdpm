@@ -1,6 +1,7 @@
 use std::ffi::{CStr, CString};
 use std::fmt::Write;
 use std::os::raw::{c_char, c_void};
+use std::sync::{Arc, Condvar, Mutex};
 
 #[repr(C)]
 pub struct GdpmCtx {
@@ -115,9 +116,56 @@ impl JsonBuilder {
     }
 }
 
-pub struct Client {
+struct SharedCtxState {
     ctx: *mut GdpmCtx,
+    in_flight: usize,
+    closing: bool,
 }
+
+unsafe impl Send for SharedCtxState {}
+
+struct SharedCtx {
+    state: Mutex<SharedCtxState>,
+    done: Condvar,
+    exec_mu: Mutex<()>,
+}
+
+impl Drop for SharedCtx {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.closing = true;
+            while st.in_flight > 0 {
+                st = self.done.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            if !st.ctx.is_null() {
+                unsafe { gdpm_ctx_destroy(st.ctx) };
+                st.ctx = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct CancelHandle {
+    inner: Arc<SharedCtx>,
+}
+
+impl CancelHandle {
+    pub fn cancel(&self) {
+        if let Ok(st) = self.inner.state.lock() {
+            if !st.closing && !st.ctx.is_null() {
+                unsafe { gdpm_cancel(st.ctx) };
+            }
+        }
+    }
+}
+
+pub struct Client {
+    inner: Arc<SharedCtx>,
+}
+
+unsafe impl Send for Client {}
+unsafe impl Sync for Client {}
 
 impl Client {
     pub fn abi_version() -> u32 {
@@ -145,28 +193,57 @@ impl Client {
         if ctx.is_null() {
             return Err("gdpm_ctx_create returned null".to_string());
         }
-        Ok(Self { ctx })
+        Ok(Self {
+            inner: Arc::new(SharedCtx {
+                state: Mutex::new(SharedCtxState {
+                    ctx,
+                    in_flight: 0,
+                    closing: false,
+                }),
+                done: Condvar::new(),
+                exec_mu: Mutex::new(()),
+            }),
+        })
+    }
+
+    pub fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle {
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     pub fn cancel(&self) {
-        if !self.ctx.is_null() {
-            unsafe { gdpm_cancel(self.ctx) };
-        }
+        self.cancel_handle().cancel();
     }
 
     pub fn exec_command(&self, req_json: &str) -> Result<(i32, String), String> {
         let c_req = CString::new(req_json).map_err(|e| e.to_string())?;
-        let guard = ResultGuard(unsafe {
-            gdpm_exec_command(self.ctx, c_req.as_ptr(), None, std::ptr::null_mut())
-        });
-        let out = if guard.0.json_envelope.is_null() {
-            "{}".to_string()
-        } else {
-            let bytes = unsafe {
-                std::slice::from_raw_parts(guard.0.json_envelope.cast::<u8>(), guard.0.json_len)
-            };
-            String::from_utf8_lossy(bytes).into_owned()
+        let _exec_guard = self.inner.exec_mu.lock().map_err(|_| "exec lock poisoned".to_string())?;
+        let ctx_ptr = {
+            let mut st = self.inner.state.lock().map_err(|_| "state lock poisoned".to_string())?;
+            if st.closing || st.ctx.is_null() {
+                return Err("Client is closed".to_string());
+            }
+            st.in_flight += 1;
+            st.ctx
         };
+        let guard = ResultGuard(unsafe {
+            gdpm_exec_command(ctx_ptr, c_req.as_ptr(), None, std::ptr::null_mut())
+        });
+        {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.in_flight -= 1;
+            if st.in_flight == 0 {
+                self.inner.done.notify_all();
+            }
+        }
+        if guard.0.json_envelope.is_null() {
+            return Err("gdpm_exec_command returned null json_envelope".to_string());
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(guard.0.json_envelope.cast::<u8>(), guard.0.json_len)
+        };
+        let out = String::from_utf8_lossy(bytes).into_owned();
         Ok((guard.0.exit_code, out))
     }
 
@@ -368,9 +445,11 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        if !self.ctx.is_null() {
-            unsafe { gdpm_ctx_destroy(self.ctx) };
-            self.ctx = std::ptr::null_mut();
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.closing = true;
+            if st.in_flight > 0 && !st.ctx.is_null() {
+                unsafe { gdpm_cancel(st.ctx) };
+            }
         }
     }
 }

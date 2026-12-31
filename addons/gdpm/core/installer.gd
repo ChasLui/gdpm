@@ -38,52 +38,97 @@ static func _inspect_zip_central_directory(zip_path: String) -> RefCounted:
 	if eocd_rel == -1:
 		f.close()
 		return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Missing valid ZIP EOCD record")
+	var eocd_abs := file_len - scan_len + eocd_rel
+	var entries_on_disk := tail.decode_u16(eocd_rel + 8)
 	var entry_count := tail.decode_u16(eocd_rel + 10)
 	var cd_size := tail.decode_u32(eocd_rel + 12)
 	var cd_offset := tail.decode_u32(eocd_rel + 16)
+	if entries_on_disk != entry_count or entry_count == 0xFFFF or entries_on_disk == 0xFFFF:
+		f.close()
+		return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Ambiguous or ZIP64 central directory entry count")
 	if entry_count > MAX_ZIP_ENTRIES:
 		f.close()
 		return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "ZIP Bomb: entry count exceeds limit")
-	if cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF or cd_offset + cd_size > file_len:
+	if cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF or cd_offset + cd_size > eocd_abs:
 		f.close()
 		return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Invalid ZIP central directory bounds")
 	f.seek(cd_offset)
 	var cd := f.get_buffer(cd_size)
-	f.close()
 	if cd.size() != cd_size:
+		f.close()
 		return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Short read of ZIP central directory")
 	var off := 0
 	var total_uncomp := 0
 	var total_comp := 0
 	for _i in range(entry_count):
 		if off + 46 > cd.size() or cd.decode_u32(off) != 0x02014b50:
+			f.close()
 			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Corrupt ZIP central directory entry")
 		var version_made_by := cd.decode_u16(off + 4)
+		var gp_flags := cd.decode_u16(off + 8)
 		var method := cd.decode_u16(off + 10)
+		var crc32 := cd.decode_u32(off + 16)
 		var comp_size := cd.decode_u32(off + 20)
 		var uncomp_size := cd.decode_u32(off + 24)
 		var name_len := cd.decode_u16(off + 28)
 		var extra_len := cd.decode_u16(off + 30)
 		var comment_len := cd.decode_u16(off + 32)
 		var external_attr := cd.decode_u32(off + 38)
+		var local_off := cd.decode_u32(off + 42)
 		var next_off := off + 46 + name_len + extra_len + comment_len
 		if next_off > cd.size():
+			f.close()
 			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Truncated ZIP entry header")
+		if (gp_flags & 1) != 0:
+			f.close()
+			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Encrypted ZIP entries forbidden")
+		if (external_attr & 0x0400) != 0:
+			f.close()
+			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "ZIP reparse point entry forbidden")
 		var made_os := version_made_by >> 8
 		var unix_mode := (external_attr >> 16) & 0xF000
-		if (made_os == 3 or made_os == 19) and unix_mode == 0xA000:
-			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "ZIP symlink entry forbidden")
+		if (made_os == 3 or made_os == 19) and unix_mode != 0 and unix_mode != 0x8000 and unix_mode != 0x4000:
+			f.close()
+			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "ZIP special/symlink entry forbidden")
+		var entry_name := cd.slice(off + 46, off + 46 + name_len).get_string_from_utf8()
+		if entry_name.ends_with("/") and (uncomp_size > 0 or comp_size > 0):
+			f.close()
+			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Non-empty ZIP directory entry forbidden")
+		if local_off + 30 > cd_offset:
+			f.close()
+			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Invalid ZIP local file header offset")
+		f.seek(local_off)
+		var lfh := f.get_buffer(30)
+		if lfh.size() != 30 or lfh.decode_u32(0) != 0x04034b50:
+			f.close()
+			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Invalid ZIP local file header signature")
+		var lfh_flags := lfh.decode_u16(6)
+		var lfh_method := lfh.decode_u16(8)
+		var lfh_crc := lfh.decode_u32(14)
+		var lfh_comp := lfh.decode_u32(18)
+		var lfh_uncomp := lfh.decode_u32(22)
+		if (lfh_flags & 1) != 0 or lfh_method != method:
+			f.close()
+			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "ZIP LFH/CD header mismatch")
+		if (lfh_flags & 8) == 0 and (lfh_crc != crc32 or lfh_comp != comp_size or lfh_uncomp != uncomp_size):
+			f.close()
+			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "ZIP LFH/CD size or CRC mismatch")
 		if uncomp_size > MAX_SINGLE_FILE_BYTES:
+			f.close()
 			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "ZIP Bomb: single file exceeds size limit")
 		if method == 8 and uncomp_size >= 65536 and (comp_size == 0 or uncomp_size > comp_size * MAX_COMPRESSION_RATIO):
+			f.close()
 			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "ZIP Bomb: decompression ratio exceeds limit")
 		total_uncomp += uncomp_size
 		total_comp += comp_size
 		if total_uncomp > MAX_TOTAL_BYTES:
+			f.close()
 			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "ZIP Bomb: total uncompressed size exceeds limit")
-		if total_uncomp >= 1048576 and (total_comp == 0 or total_uncomp > total_comp * MAX_COMPRESSION_RATIO):
+		if total_uncomp >= 65536 and (total_comp == 0 or total_uncomp > total_comp * MAX_COMPRESSION_RATIO):
+			f.close()
 			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "ZIP Bomb: aggregate decompression ratio exceeds limit")
 		off = next_off
+	f.close()
 	return ResultScript.success(true)
 
 static func _synthesize_missing_uids(staging: String, pkg_id: String, files_meta: Dictionary) -> void:

@@ -30,8 +30,14 @@ func TestClientParity(t *testing.T) {
 		if err := json.Unmarshal([]byte(env), &parsed); err != nil {
 			t.Fatalf("wazero stub returned invalid JSON: %v", err)
 		}
-		if _, ok := parsed["command"]; !ok {
-			t.Fatalf("wazero stub envelope missing command field: %s", env)
+		if parsed["command"] != "list" {
+			t.Fatalf("wazero stub envelope expected command=list, got: %s", env)
+		}
+		client.Close()
+		client.Close()
+		closedCode, closedEnv := client.List(context.Background(), ".")
+		if closedCode != 2 || !strings.Contains(closedEnv, "ERR_INVALID_ARGS") {
+			t.Fatalf("expected ERR_INVALID_ARGS on closed wazero client, got code=%d env=%s", closedCode, closedEnv)
 		}
 		return
 	}
@@ -42,7 +48,14 @@ func TestClientParity(t *testing.T) {
 	}
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, _ = client.Schema(canceledCtx, "godot", "jsonschema")
+	cancelCode, cancelEnv := client.Schema(canceledCtx, "godot", "jsonschema")
+	if cancelCode != 130 || !strings.Contains(cancelEnv, "ERR_CANCELLED") {
+		t.Fatalf("expected exit 130 ERR_CANCELLED on pre-cancelled ctx, got code=%d env=%s", cancelCode, cancelEnv)
+	}
+	nulCode, nulEnv := client.List(context.Background(), "bad\x00path")
+	if nulCode != 2 || !strings.Contains(nulEnv, "ERR_INVALID_ARGS") {
+		t.Fatalf("expected ERR_INVALID_ARGS on NUL-byte argument, got code=%d env=%s", nulCode, nulEnv)
+	}
 	afterCode, afterEnv := client.Schema(context.Background(), "godot", "jsonschema")
 	if afterCode != 0 || !strings.Contains(afterEnv, "urn:gdpm:schema:v1:godot") {
 		t.Fatalf("client poisoned after cancel: code=%d env=%s", afterCode, afterEnv)
