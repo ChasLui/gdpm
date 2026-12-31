@@ -169,7 +169,7 @@ def main():
         print("[PASS] T23: schema --target (all 7), validate lockfile auto-detect & --help completeness")
 
         # T24: gdx --help / --version exit 0, pack --strict missing .uid exit 2, hardlink 0444, idempotent install
-        gdx_bin = BUILD_DIR / "gdx"
+        gdx_bin = BUILD_DIR / ("gdx.exe" if sys.platform == "win32" else "gdx")
         for flag, expected in [("--help", "Usage: gdx"), ("-h", "Usage: gdx"), ("--version", "gdx "), ("-V", "gdx ")]:
             p = subprocess.run([str(gdx_bin), flag], stdin=subprocess.DEVNULL, capture_output=True, text=True)
             assert p.returncode == 0 and expected in p.stdout, f"gdx {flag} failed: rc={p.returncode} out={p.stdout} err={p.stderr}"

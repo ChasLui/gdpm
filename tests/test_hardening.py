@@ -775,9 +775,14 @@ def test_t89_multi_runtime_sdk_safety():
         np = subprocess.run(["node", "--input-type=module", "-e", node_script], capture_output=True, text=True, timeout=30)
         assert np.returncode == 0, f"Node SDK safety failed:\n{np.stdout}\n{np.stderr}"
 
-        if shutil.which("go"):
+        if shutil.which("go") and (sys.platform != "win32" or shutil.which("gcc") or shutil.which("clang")):
             go_env = os.environ.copy()
             go_env["CGO_ENABLED"] = "1"
+            if sys.platform == "win32":
+                go_env["CGO_LDFLAGS"] = f"-L{BUILD_DIR.as_posix()} -lgdpm_core"
+                go_env["PATH"] = f"{BUILD_DIR}{os.pathsep}{go_env.get('PATH', '')}"
+            else:
+                go_env["CGO_LDFLAGS"] = f"-L{BUILD_DIR} -lgdpm_core -Wl,-rpath,{BUILD_DIR}"
             go_env["GDPM_BUILD_DIR"] = str(BUILD_DIR)
             gp = subprocess.run(
                 ["go", "test", "-race", "-v", "./..."],
@@ -805,15 +810,17 @@ def test_t90_gdscript_fallback_hardening():
         (proj / "project.godot").write_text('config_version=5\n[application]\nconfig/name="T90"\n')
         shutil.copytree(REPO / "addons" / "gdpm", proj / "addons" / "gdpm")
 
-        harness = tmp_path / "t90_harness.gd"
+        harness = tmp_path / "t90_unit.gd"
         harness.write_text(
             "extends SceneTree\n\n"
             "const CasStoreScript := preload(\"res://addons/gdpm/core/cas_store.gd\")\n"
+            "const InstallerScript := preload(\"res://addons/gdpm/core/installer.gd\")\n"
             "const LinkerScript := preload(\"res://addons/gdpm/core/linker.gd\")\n"
-            "const SemverScript := preload(\"res://addons/gdpm/core/semver.gd\")\n"
-            "const GdpmCliScript := preload(\"res://addons/gdpm/cli.gd\")\n\n"
+            "const SemverScript := preload(\"res://addons/gdpm/core/semver.gd\")\n\n"
             "func _init() -> void:\n"
             "\tvar ok := _run_all()\n"
+            "\tif ok:\n"
+            "\t\tprint(\"T90_UNIT_OK\")\n"
             "\tquit(0 if ok else 1)\n\n"
             "func _fail(msg: String) -> bool:\n"
             "\tprinterr(\"T90 FAIL: \" + msg)\n"
@@ -823,67 +830,83 @@ def test_t90_gdscript_fallback_hardening():
             "\tvar empty_file := root + \"/empty.bin\"\n"
             "\tvar ef := FileAccess.open(empty_file, FileAccess.WRITE)\n"
             "\tef.close()\n"
-            "\tvar empty_sha: String = CasStoreScript.sha256_file(empty_file)\n"
-            "\tif empty_sha != \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\":\n"
-            "\t\treturn _fail(\"0-byte SHA-256 mismatch: \" + empty_sha)\n"
+            "\tvar empty_expected := \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"\n"
+            "\tvar empty_bytes_sha: String = CasStoreScript.sha256_bytes(PackedByteArray())\n"
+            "\tif empty_bytes_sha != empty_expected:\n"
+            "\t\treturn _fail(\"0-byte sha256_bytes mismatch: \" + empty_bytes_sha)\n"
+            "\tvar empty_file_sha: String = InstallerScript._sha256_file(empty_file)\n"
+            "\tif empty_file_sha != empty_expected:\n"
+            "\t\treturn _fail(\"0-byte _sha256_file mismatch: \" + empty_file_sha)\n"
             "\tif SemverScript.satisfies(\"1.2.0-alpha.1\", \"^1.0.0\"):\n"
             "\t\treturn _fail(\"SemVer ^1.0.0 must reject prerelease 1.2.0-alpha.1\")\n"
             "\tvar dang_link := root + \"/dangling_link\"\n"
-            "\tOS.execute(\"ln\", [\"-s\", root + \"/does_not_exist\", dang_link])\n"
+            "\tif OS.get_name() == \"Windows\":\n"
+            "\t\tvar dang_target := root + \"/dangling_target\"\n"
+            "\t\tDirAccess.make_dir_recursive_absolute(dang_target)\n"
+            "\t\tvar mk_res := LinkerScript.create_dir_link(dang_link, dang_target)\n"
+            "\t\tif not mk_res.ok:\n"
+            "\t\t\treturn _fail(\"create_dir_link failed on Windows: \" + str(mk_res.message))\n"
+            "\t\tDirAccess.remove_absolute(dang_target)\n"
+            "\telse:\n"
+            "\t\tOS.execute(\"ln\", [\"-s\", root + \"/does_not_exist\", dang_link])\n"
             "\tif not LinkerScript.is_link_path(dang_link + \"/\"):\n"
             "\t\treturn _fail(\"is_link_path failed on dangling symlink with trailing slash\")\n"
-            "\tvar cli := GdpmCliScript.new()\n"
-            "\tvar local_dep := root + \"/local_src\"\n"
-            "\tDirAccess.make_dir_recursive_absolute(local_dep)\n"
-            "\tvar lf := FileAccess.open(local_dep + \"/mod.gd\", FileAccess.WRITE)\n"
-            "\tlf.store_string(\"extends Node\\n\")\n"
-            "\tlf.close()\n"
-            "\tvar lm := FileAccess.open(local_dep + \"/.hidden\", FileAccess.WRITE)\n"
-            "\tlm.store_string(\"dotfile\")\n"
-            "\tlm.close()\n"
-            "\tvar mf := FileAccess.open(root + \"/godot.json\", FileAccess.WRITE)\n"
-            "\tmf.store_string(JSON.stringify({\n"
-            "\t\t\"name\": \"t90\",\n"
-            "\t\t\"version\": \"1.0.0\",\n"
-            "\t\t\"dependencies\": {\"loc_copy\": {\"source\": \"local\", \"path\": \"local_src\", \"link\": false}}\n"
-            "\t}))\n"
-            "\tmf.close()\n"
-            "\tvar rem_res: Dictionary = cli.execute([\"remove\", \"../../evil\", \"--project\", root, \"--json\"])\n"
-            "\tif bool(rem_res.get(\"ok\", false)):\n"
-            "\t\treturn _fail(\"remove ../../evil must be rejected\")\n"
-            "\tvar inst_res: Dictionary = cli.execute([\"install\", \"--project\", root, \"--json\"])\n"
-            "\tif not bool(inst_res.get(\"ok\", false)):\n"
-            "\t\treturn _fail(\"initial local install failed: \" + str(inst_res))\n"
-            "\tif not FileAccess.file_exists(root + \"/addons/loc_copy/.hidden\"):\n"
-            "\t\treturn _fail(\"hidden dotfile not copied\")\n"
-            "\tvar ci_res: Dictionary = cli.execute([\"ci-install\", \"--offline\", \"--project\", root, \"--json\"])\n"
-            "\tif not bool(ci_res.get(\"ok\", false)):\n"
-            "\t\treturn _fail(\"offline ci-install failed: \" + str(ci_res))\n"
-            "\tif not FileAccess.file_exists(root + \"/addons/loc_copy/mod.gd\"):\n"
-            "\t\treturn _fail(\"offline ci-install dropped non-linked local dep\")\n"
-            "\tvar ej_res: Dictionary = cli.execute([\"eject\", \"loc_copy\", \"--project\", root, \"--json\"])\n"
-            "\tif not bool(ej_res.get(\"ok\", false)):\n"
-            "\t\treturn _fail(\"eject failed: \" + str(ej_res))\n"
-            "\tif not FileAccess.file_exists(root + \"/.godot_pm/ejected.json\"):\n"
-            "\t\treturn _fail(\"ejected.json missing after eject\")\n"
-            "\tvar ef2 := FileAccess.open(root + \"/addons/loc_copy/mod.gd\", FileAccess.WRITE)\n"
-            "\tef2.store_string(\"# edited\\n\")\n"
-            "\tef2.close()\n"
-            "\tvar inst2: Dictionary = cli.execute([\"install\", \"--project\", root, \"--json\"])\n"
-            "\tif not bool(inst2.get(\"ok\", false)):\n"
-            "\t\treturn _fail(\"post-eject install failed: \" + str(inst2))\n"
-            "\tvar after_txt := FileAccess.get_file_as_string(root + \"/addons/loc_copy/mod.gd\")\n"
-            "\tif after_txt != \"# edited\\n\":\n"
-            "\t\treturn _fail(\"install overwrote ejected package: \" + after_txt)\n"
+            "\tvar rm_dang := LinkerScript.safe_remove_path(dang_link)\n"
+            "\tif not rm_dang.ok:\n"
+            "\t\treturn _fail(\"safe_remove_path failed on dangling link: \" + str(rm_dang.message))\n"
             "\treturn true\n"
         )
         proc = subprocess.run(
             [godot_bin, "--headless", "--path", str(proj), "-s", str(harness)],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=60,
         )
-        assert proc.returncode == 0, f"T90 Godot harness failed:\n{proc.stdout}\n{proc.stderr}"
+        assert proc.returncode == 0, f"T90 unit harness failed:\n{proc.stdout}\n{proc.stderr}"
+        assert "T90_UNIT_OK" in proc.stdout, f"T90 unit harness missed sentinel:\n{proc.stdout}\n{proc.stderr}"
+        assert "SCRIPT ERROR" not in proc.stderr, f"T90 unit harness script error:\n{proc.stderr}"
+        assert "Failed to load script" not in proc.stderr, f"T90 unit harness load error:\n{proc.stderr}"
+
+        gd_store = tmp_path / "t90_store"
+        local_dep = proj / "local_src"
+        local_dep.mkdir()
+        (local_dep / "mod.gd").write_text("extends Node\n", encoding="utf-8")
+        (local_dep / ".hidden").write_text("dotfile", encoding="utf-8")
+        (proj / "godot.json").write_text(json.dumps({
+            "name": "t90",
+            "version": "1.0.0",
+            "dependencies": {"loc_copy": {"source": "local", "path": "local_src", "link": False}},
+        }), encoding="utf-8")
+
+        def run_gd(user_args):
+            cli_proc = subprocess.run(
+                [godot_bin, "--headless", "--path", str(proj), "--script", "res://addons/gdpm/cli.gd", "--"] + user_args,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            assert "SCRIPT ERROR" not in cli_proc.stderr, f"T90 CLI script error:\n{cli_proc.stderr}"
+            assert "Failed to load script" not in cli_proc.stderr, f"T90 CLI load error:\n{cli_proc.stderr}"
+            json_line = next(line for line in reversed(cli_proc.stdout.splitlines()) if line.strip().startswith("{"))
+            return cli_proc.returncode, json.loads(json_line)
+
+        rc_rem, rem_res = run_gd(["remove", "../../evil", "--json"])
+        assert rc_rem != 0 and rem_res["ok"] is False, f"remove ../../evil must be rejected: {rem_res}"
+        rc_inst, inst_res = run_gd(["install", "--store-dir", str(gd_store), "--json"])
+        assert rc_inst == 0 and inst_res["ok"] is True, f"initial local install failed: {inst_res}"
+        assert (proj / "addons" / "loc_copy" / ".hidden").exists(), "hidden dotfile not copied"
+        rc_ci, ci_res = run_gd(["ci-install", "--offline", "--store-dir", str(gd_store), "--json"])
+        assert rc_ci == 0 and ci_res["ok"] is True, f"offline ci-install failed: {ci_res}"
+        assert (proj / "addons" / "loc_copy" / "mod.gd").exists(), "offline ci-install dropped non-linked local dep"
+        rc_ej, ej_res = run_gd(["eject", "loc_copy", "--json"])
+        assert rc_ej == 0 and ej_res["ok"] is True, f"eject failed: {ej_res}"
+        assert (proj / ".godot_pm" / "ejected.json").exists(), "ejected.json missing after eject"
+        (proj / "addons" / "loc_copy" / "mod.gd").write_text("# edited\n", encoding="utf-8")
+        rc_inst2, inst2_res = run_gd(["install", "--store-dir", str(gd_store), "--json"])
+        assert rc_inst2 == 0 and inst2_res["ok"] is True, f"post-eject install failed: {inst2_res}"
+        assert (proj / "addons" / "loc_copy" / "mod.gd").read_text(encoding="utf-8") == "# edited\n", "install overwrote ejected package"
 
     print("[PASS] T90: Pure GDScript fallback hardening on live Godot")
 
@@ -1080,6 +1103,8 @@ def test_t92_guard_hook_and_hygiene_hardening():
         prev_yaml_mod = sys.modules.get("yaml", False)
         sys.modules["yaml"] = None
         try:
+            import check_agent_environment  # noqa: E402
+
             wf_issues_noyaml = check_github_hygiene.audit_workflow_file(wf_file, wf_root)
             assert any("pull_request_target" in x for x in wf_issues_noyaml), wf_issues_noyaml
             assert any("write-all" in x for x in wf_issues_noyaml), wf_issues_noyaml
@@ -1087,11 +1112,15 @@ def test_t92_guard_hook_and_hygiene_hardening():
             assert sum(1 for x in wf_issues_noyaml if "untrusted expression interpolation" in x) >= 2, wf_issues_noyaml
             repo_issues_noyaml = check_github_hygiene.audit_repository(REPO)
             assert not repo_issues_noyaml, repo_issues_noyaml
+            agent_env_noyaml = check_agent_environment.audit_repository(REPO)
+            assert not agent_env_noyaml, agent_env_noyaml
         finally:
             if prev_yaml_mod is False:
                 sys.modules.pop("yaml", None)
             else:
                 sys.modules["yaml"] = prev_yaml_mod
+
+    assert _audit_common.scan_text_privacy('var home = "/home/web_user/work";', "gdpm.js") == []
 
     opt_env = os.environ.copy()
     opt_env["PYTHONOPTIMIZE"] = "1"
@@ -1122,6 +1151,7 @@ def test_t92_guard_hook_and_hygiene_hardening():
     pre_commit = importlib.util.module_from_spec(spec)
     loader.exec_module(pre_commit)
     audit_common = pre_commit._load_audit_common(REPO)
+    assert pre_commit.FALLBACK_PERSONAL_PATH_PATTERN.pattern == _audit_common.PERSONAL_PATH_PATTERN.pattern
     sample = b"ghp_dummy_token_for_test " + b"ghp_" + b"1234567890abcdef1234\n"
     issues = pre_commit.check_staged_content("sample.txt", sample, audit_common=audit_common)
     assert any("secret" in item.lower() for item in issues), f"pre-commit missed secret after dummy token: {issues}"

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 import argparse
+import ast
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -30,6 +33,98 @@ def run(cmd, env=None, label=""):
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise AssertionError(message)
+
+
+def _audit_without_pyyaml() -> None:
+    prev_yaml_mod = sys.modules.get("yaml", False)
+    sys.modules["yaml"] = None
+    try:
+        hygiene_noyaml = check_github_hygiene.audit_repository(REPO)
+        require(not hygiene_noyaml, "Git/GitHub hygiene violations without PyYAML:\n" + "\n".join(hygiene_noyaml))
+        agent_env_noyaml = check_agent_environment.audit_repository(REPO)
+        require(not agent_env_noyaml, "Multi-agent environment violations without PyYAML:\n" + "\n".join(agent_env_noyaml))
+    finally:
+        if prev_yaml_mod is False:
+            sys.modules.pop("yaml", None)
+        else:
+            sys.modules["yaml"] = prev_yaml_mod
+
+
+def _audit_cross_platform_and_structural_contracts() -> None:
+    self_tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=__file__)
+    guarded_funcs = {"static_audit", "_audit_without_pyyaml", "_audit_cross_platform_and_structural_contracts"}
+    found_funcs = set()
+    for node in ast.walk(self_tree):
+        if isinstance(node, ast.FunctionDef) and node.name in guarded_funcs:
+            found_funcs.add(node.name)
+            for inner in ast.walk(node):
+                require(not isinstance(inner, ast.Assert), f"Bare assert forbidden in {node.name} (line {getattr(inner, 'lineno', '?')})")
+    require(found_funcs == guarded_funcs, f"Missing audited functions in verify_local.py: {guarded_funcs - found_funcs}")
+
+    cmake_txt = (REPO / "core_cpp/CMakeLists.txt").read_text(encoding="utf-8")
+    m_msvc = re.search(r"if\(MSVC\)(.*?)else\(\)", cmake_txt, re.DOTALL)
+    require(bool(m_msvc), "Missing if(MSVC) block in core_cpp/CMakeLists.txt")
+    msvc_block = m_msvc.group(1) if m_msvc else ""
+    for flag in ("/W4", "/WX", "/utf-8", "_CRT_SECURE_NO_WARNINGS", "NOMINMAX", "WIN32_LEAN_AND_MEAN"):
+        require(flag in msvc_block, f"Missing MSVC strict build token '{flag}' in core_cpp/CMakeLists.txt")
+
+    py_init_txt = (REPO / "bindings/python/gdpm/__init__.py").read_text(encoding="utf-8")
+    require("os.add_dll_directory" in py_init_txt, "Missing os.add_dll_directory in bindings/python/gdpm/__init__.py")
+
+    go_cgo_txt = (REPO / "bindings/go/gdpm_cgo.go").read_text(encoding="utf-8")
+    require("func containsNul(" in go_cgo_txt and "containsNul(payload)" in go_cgo_txt, "Missing pre-marshal containsNul guard in bindings/go/gdpm_cgo.go")
+
+    wasm_script_txt = (REPO / "scripts/build_wasm.py").read_text(encoding="utf-8")
+    for token in ("_format_bind_mount", "--mount", "em++.bat"):
+        require(token in wasm_script_txt, f"Missing '{token}' in scripts/build_wasm.py")
+    require('f"{repo_root}:/work"' not in wasm_script_txt, "Forbidden -v colon-unsafe host mount in scripts/build_wasm.py")
+
+    csproj_txt = (REPO / "bindings/csharp/Gdpm.Bindings.csproj").read_text(encoding="utf-8")
+    require(
+        "<DefaultItemExcludes>$(DefaultItemExcludes);obj/**;bin/**</DefaultItemExcludes>" in csproj_txt,
+        "Missing out-of-tree DefaultItemExcludes guard in bindings/csharp/Gdpm.Bindings.csproj",
+    )
+
+    godot_df_txt = (REPO / "docker/godot-ci.Dockerfile").read_text(encoding="utf-8")
+    for token in ("ARG GDPM_SLIM_IMAGE=", "ARG TARGETARCH", "ARG GODOT_SHA256=", "USER 10001:10001", "WORKDIR /workspace"):
+        require(token in godot_df_txt, f"Missing '{token}' in docker/godot-ci.Dockerfile")
+
+    hook_file = REPO / ".githooks/pre-commit"
+    loader = importlib.machinery.SourceFileLoader("gdpm_pre_commit_audit", str(hook_file))
+    spec = importlib.util.spec_from_loader("gdpm_pre_commit_audit", loader)
+    require(spec is not None, "Could not load .githooks/pre-commit spec")
+    pre_commit = importlib.util.module_from_spec(spec)
+    loader.exec_module(pre_commit)
+    require(
+        pre_commit.FALLBACK_PERSONAL_PATH_PATTERN.pattern == _audit_common.PERSONAL_PATH_PATTERN.pattern,
+        "PERSONAL_PATH_PATTERN mismatch between scripts/_audit_common.py and .githooks/pre-commit",
+    )
+    require(
+        pre_commit.FALLBACK_SECRET_PATTERN.pattern == _audit_common.SECRET_PATTERN.pattern,
+        "SECRET_PATTERN mismatch between scripts/_audit_common.py and .githooks/pre-commit",
+    )
+    require(
+        pre_commit.FALLBACK_ALLOWED_DUMMY.pattern == _audit_common.ALLOWED_DUMMY_TOKENS.pattern,
+        "ALLOWED_DUMMY_TOKENS mismatch between scripts/_audit_common.py and .githooks/pre-commit",
+    )
+    require(
+        pre_commit.FALLBACK_CONFLICT_MARKER_PATTERN.pattern == _audit_common.CONFLICT_MARKER_PATTERN.pattern,
+        "CONFLICT_MARKER_PATTERN mismatch between scripts/_audit_common.py and .githooks/pre-commit",
+    )
+    require("web_user" in _audit_common.PERSONAL_PATH_PATTERN.pattern, "Missing web_user exemption in PERSONAL_PATH_PATTERN")
+
+    bin_pat = re.compile(r"""BUILD_DIR\s*/\s*["'](?:gdpm|gdx)["']""")
+    mjs_pat = re.compile(r"""index\.mjs["']\)\.as_posix\(\)""")
+    for test_file in sorted((REPO / "tests").glob("*.py")):
+        t_txt = test_file.read_text(encoding="utf-8")
+        require(not bin_pat.search(t_txt), f"Hardcoded non-Windows binary path in {test_file.relative_to(REPO)}")
+        require(not mjs_pat.search(t_txt), f"Non-URI Node ESM import (.as_posix()) in {test_file.relative_to(REPO)}")
+
+    hardening_txt = (REPO / "tests/test_hardening.py").read_text(encoding="utf-8")
+    require("T90_UNIT_OK" in hardening_txt and "SCRIPT ERROR" in hardening_txt, "Missing Godot -s parse-error sentinel check in tests/test_hardening.py")
+
+    cmd_exec_txt = (REPO / "core_cpp/src/cmd_exec.cpp").read_text(encoding="utf-8")
+    require("CreateProcessW" in cmd_exec_txt, "Missing Win32 CreateProcessW spawn support in core_cpp/src/cmd_exec.cpp")
 
 
 def static_audit():
@@ -163,6 +258,9 @@ def static_audit():
 
     agent_env_violations = check_agent_environment.audit_repository(REPO)
     require(not agent_env_violations, "Multi-agent environment violations:\n" + "\n".join(agent_env_violations))
+
+    _audit_without_pyyaml()
+    _audit_cross_platform_and_structural_contracts()
 
     with tempfile.TemporaryDirectory(prefix="gdpm_pages_static_") as tmp_pages_dir:
         pages_out = Path(tmp_pages_dir) / "site"
