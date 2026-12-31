@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import ast
 import json
 import os
 import re
@@ -102,6 +103,68 @@ ALLOWED_CODEX_SANDBOX_MODES = {"read-only", "workspace-write"}
 ALLOWED_CODEX_APPROVAL_POLICIES = {"on-request", "never"}
 ALLOWED_PI_EXPOSURES = {"codemode", "deferred", "direct", "hidden"}
 HARNESS_SCAN_DIRS = (".agents", ".claude", ".codex", ".gemini", ".omp", ".pi", ".dsh", ".devcontainer")
+PASEO_ALLOWED_ACTIONS = {"py", "test-wasm", "lint", "docs-sync", "pages-preview"}
+
+
+def audit_paseo_config(repo_root: Path) -> list[str]:
+    violations: list[str] = []
+    paseo_path = repo_root / "paseo.json"
+    if not paseo_path.is_file():
+        return violations
+    raw_text = paseo_path.read_text(encoding="utf-8")
+    violations.extend(_audit_common.scan_text_privacy(raw_text, "paseo.json", allow_dummy_tokens=True))
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as error:
+        return [*violations, f"paseo.json: invalid JSON ({error})"]
+    if not isinstance(parsed, dict):
+        return [*violations, "paseo.json: root JSON value must be an object"]
+
+    runner_path = repo_root / "scripts/paseo_run.py"
+    if not runner_path.is_file():
+        violations.append("paseo.json: missing scripts/paseo_run.py")
+    else:
+        try:
+            ast.parse(runner_path.read_text(encoding="utf-8"), filename=str(runner_path))
+        except SyntaxError as error:
+            violations.append(f"scripts/paseo_run.py: invalid Python syntax ({error})")
+
+    commands: list[tuple[str, str]] = []
+    worktree_cfg = parsed.get("worktree")
+    if isinstance(worktree_cfg, dict) and isinstance(worktree_cfg.get("setup"), list):
+        for idx, item in enumerate(worktree_cfg["setup"]):
+            if isinstance(item, str):
+                commands.append((f"worktree.setup[{idx}]", item))
+    scripts_cfg = parsed.get("scripts")
+    if isinstance(scripts_cfg, dict):
+        for name, cfg in scripts_cfg.items():
+            if isinstance(cfg, dict) and isinstance(cfg.get("command"), str):
+                commands.append((f"scripts.{name}.command", cfg["command"]))
+
+    for label, cmd in commands:
+        try:
+            tokens = shlex.split(cmd)
+        except ValueError as error:
+            violations.append(f"paseo.json:{label}: invalid shell command ({error})")
+            continue
+        for idx, tok in enumerate(tokens):
+            if tok.endswith("scripts/paseo_run.py"):
+                if idx + 1 >= len(tokens):
+                    violations.append(f"paseo.json:{label}: missing action after scripts/paseo_run.py")
+                    break
+                action = tokens[idx + 1]
+                if action not in PASEO_ALLOWED_ACTIONS:
+                    violations.append(f"paseo.json:{label}: unknown paseo_run action '{action}'")
+                    break
+                if action == "py":
+                    if idx + 2 >= len(tokens):
+                        violations.append(f"paseo.json:{label}: missing script path after 'paseo_run.py py'")
+                    else:
+                        script_rel = tokens[idx + 2]
+                        if not (repo_root / script_rel).is_file():
+                            violations.append(f"paseo.json:{label}: missing target script '{script_rel}'")
+                break
+    return violations
 
 
 def parse_frontmatter(text: str) -> dict[str, object] | None:
@@ -720,6 +783,9 @@ def audit_repository(repo_root: Path) -> list[str]:
             post_create = dc_data.get("postCreateCommand")
             if not isinstance(post_create, str) or not post_create.strip():
                 violations.append(".devcontainer/devcontainer.json: missing postCreateCommand")
+
+    if (repo_root / "paseo.json").is_file():
+        violations.extend(audit_paseo_config(repo_root))
 
     gitignore_path = repo_root / ".gitignore"
     if gitignore_path.is_file():

@@ -247,6 +247,24 @@ def test_t75_cross_harness_ssot_and_gitignore_hygiene():
     for pattern in check_agent_environment.LOCAL_OVERRIDE_IGNORE_PATTERNS:
         assert pattern in gitignore_lines, f"T75 .gitignore missing local override pattern: {pattern}"
 
+    assert check_agent_environment.audit_paseo_config(REPO) == []
+    with tempfile.TemporaryDirectory(prefix="gdpm_t75_paseo_") as tmp:
+        tmp_root = Path(tmp)
+        (tmp_root / "scripts").mkdir()
+        shutil.copy2(REPO / "scripts" / "paseo_run.py", tmp_root / "scripts" / "paseo_run.py")
+        (tmp_root / "paseo.json").write_text(
+            json.dumps({
+                "scripts": {
+                    "bad": {"command": "python3 scripts/paseo_run.py bad-action"},
+                    "missing": {"command": "python3 scripts/paseo_run.py py scripts/no_such_script.py"},
+                }
+            }),
+            encoding="utf-8",
+        )
+        paseo_violations = check_agent_environment.audit_paseo_config(tmp_root)
+        assert any("unknown paseo_run action" in item for item in paseo_violations), paseo_violations
+        assert any("missing target script" in item for item in paseo_violations), paseo_violations
+
     print("[PASS] T75: Cross-harness SSOT parity, devcontainer & local-override hygiene")
 
 
