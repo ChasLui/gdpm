@@ -13,6 +13,7 @@ COPY --from=builder /src/build/gdpm /usr/local/bin/gdpm
 COPY --from=builder /src/build/gdx /usr/local/bin/gdx
 COPY --from=builder /src/build/libgdpm_core.so /usr/local/lib/libgdpm_core.so
 COPY --from=builder /src/core_cpp/include/gdpm_c_api.h /usr/local/include/gdpm_c_api.h
-RUN ldconfig
+RUN ldconfig && mkdir -p /workspace && chown 10001:10001 /workspace
 USER 10001:10001
+WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/gdpm"]

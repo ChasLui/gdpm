@@ -19,14 +19,15 @@ BINARY_EXTENSIONS = (
 )
 FALLBACK_CONFLICT_MARKER_PATTERN = re.compile(r"^(<<<<<<< |=======$|>>>>>>> )", re.MULTILINE)
 FALLBACK_SECRET_PATTERN = re.compile(
-    r"(?:ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|"
+    r"(?:ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|ghs_[A-Za-z0-9]{16,}|"
+    r"ghu_[A-Za-z0-9]{16,}|ghr_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|"
     r"glpat-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|"
     r"AKIA[0-9A-Z]{16}|-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----)"
 )
 FALLBACK_PERSONAL_PATH_PATTERN = re.compile(
-    r"(?:/Users/(?!dev/)[A-Za-z0-9._-]+(?:/|$)"
-    r"|/home/(?!runner/|dev/|gdpm/)[A-Za-z0-9._-]+(?:/|$)"
-    r"|[A-Za-z]:\\Users\\(?!runneradmin\\|dev\\)[A-Za-z0-9._-]+(?:\\|$))"
+    r"(?:/Users/(?!dev(?:/|\"|'|\s|$)|runner(?:/|\"|'|\s|$))[A-Za-z0-9._-]+(?:/|\"|'|\s|$)"
+    r"|/home/(?!runner(?:/|\"|'|\s|$)|dev(?:/|\"|'|\s|$)|gdpm(?:/|\"|'|\s|$)|web_user(?:/|\"|'|\s|$))[A-Za-z0-9._-]+(?:/|\"|'|\s|$)"
+    r"|[A-Za-z]:\\{1,2}Users\\{1,2}(?!runneradmin(?:\\|\"|'|\s|$)|dev(?:\\|\"|'|\s|$))[A-Za-z0-9._-]+(?:\\|\"|'|\s|$))"
 )
 FALLBACK_ALLOWED_DUMMY = re.compile(r"^(?:ghp_x+|ghp_dummy_token_for_test)$")
 
@@ -49,7 +50,7 @@ def _load_audit_common(repo_root: Path):
 
 def list_staged_entries(repo_root: Path) -> list[tuple[str, str]]:
     output = subprocess.check_output(
-        ["git", "diff", "--cached", "--raw", "--diff-filter=ACM", "-z"],
+        ["git", "diff", "--cached", "--raw", "--no-renames", "--diff-filter=ACMT", "-z"],
         cwd=repo_root,
     )
     if not output:
@@ -68,7 +69,7 @@ def list_staged_entries(repo_root: Path) -> list[tuple[str, str]]:
 
 
 def read_staged_blob(repo_root: Path, relative_path: str) -> bytes:
-    return subprocess.check_output(["git", "show", f":{relative_path}"], cwd=repo_root)
+    return subprocess.check_output(["git", "cat-file", "blob", f":0:{relative_path}"], cwd=repo_root)
 
 
 def check_staged_content(relative_path: str, raw_bytes: bytes, audit_common=None) -> list[str]:
@@ -110,7 +111,7 @@ def main() -> int:
     violations: list[str] = []
 
     for mode, relative_path in list_staged_entries(repo_root):
-        if mode == "160000":
+        if mode in ("160000", "120000"):
             continue
         raw_bytes = read_staged_blob(repo_root, relative_path)
         violations.extend(check_staged_content(relative_path, raw_bytes, audit_common=audit_common))
@@ -122,7 +123,12 @@ def main() -> int:
 
     verify_script = repo_root / "scripts" / "verify_local.py"
     if verify_script.is_file() and os.environ.get("GDPM_SKIP_PRECOMMIT_STATIC") != "1":
-        result = subprocess.run([sys.executable, str(verify_script), "--static-only"], cwd=repo_root)
+        paseo_run = repo_root / "scripts" / "paseo_run.py"
+        if sys.version_info < (3, 11) and paseo_run.is_file():
+            cmd = [sys.executable, str(paseo_run), "py", str(verify_script), "--static-only"]
+        else:
+            cmd = [sys.executable, str(verify_script), "--static-only"]
+        result = subprocess.run(cmd, cwd=repo_root)
         if result.returncode != 0:
             print("[pre-commit] ERROR: static verification gate failed", file=sys.stderr)
             return result.returncode

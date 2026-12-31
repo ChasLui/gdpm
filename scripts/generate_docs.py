@@ -112,7 +112,7 @@ def extract_doc_metadata(doc_path: Path) -> dict[str, object]:
             title = line[2:].strip()
             break
     mermaid_count = len(re.findall(r"^\s*```mermaid\s*$", text, re.MULTILINE))
-    schema_tags = re.findall(r"<!--\s*gdpm:schema=([a-z0-9-]+)\s*-->", text)
+    schema_tags = [tag for tag in re.findall(r"<!--\s*gdpm:schema=([a-z0-9-]+)\s*-->", text) if tag != "none"]
     return {
         "filename": doc_path.name,
         "title": title,
@@ -201,8 +201,9 @@ def build_adr_index_block(repo_root: Path) -> str:
                     title = line[2:].strip()
                 elif line.startswith("- **Status**:"):
                     status = line.split(":", 1)[1].strip()
+            escaped_title = title.replace("|", "\\|")
             escaped_status = status.replace("|", "\\|")
-            rows.append(f"| [{adr_path.name}](./adr/{adr_path.name}) | {title} | {escaped_status} |")
+            rows.append(f"| [{adr_path.name}](./adr/{adr_path.name}) | {escaped_title} | {escaped_status} |")
     return "\n".join(rows)
 
 

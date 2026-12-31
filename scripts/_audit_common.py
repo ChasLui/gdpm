@@ -22,9 +22,9 @@ SECRET_PATTERN = re.compile(
 ALLOWED_DUMMY_TOKENS = re.compile(r"^(?:ghp_x+|ghp_dummy_token_for_test)$")
 
 PERSONAL_PATH_PATTERN = re.compile(
-    r"(?:/Users/(?!dev/)[A-Za-z0-9._-]+(?:/|$)"
-    r"|/home/(?!runner/|dev/|gdpm/)[A-Za-z0-9._-]+(?:/|$)"
-    r"|[A-Za-z]:\\Users\\(?!runneradmin\\|dev\\)[A-Za-z0-9._-]+(?:\\|$))"
+    r"(?:/Users/(?!dev(?:/|\"|'|\s|$)|runner(?:/|\"|'|\s|$))[A-Za-z0-9._-]+(?:/|\"|'|\s|$)"
+    r"|/home/(?!runner(?:/|\"|'|\s|$)|dev(?:/|\"|'|\s|$)|gdpm(?:/|\"|'|\s|$)|web_user(?:/|\"|'|\s|$))[A-Za-z0-9._-]+(?:/|\"|'|\s|$)"
+    r"|[A-Za-z]:\\{1,2}Users\\{1,2}(?!runneradmin(?:\\|\"|'|\s|$)|dev(?:\\|\"|'|\s|$))[A-Za-z0-9._-]+(?:\\|\"|'|\s|$))"
 )
 
 CONFLICT_MARKER_PATTERN = re.compile(r"^(<<<<<<< |=======$|>>>>>>> )", re.MULTILINE)
@@ -40,7 +40,7 @@ def scan_text_privacy(text: str, label: str, *, allow_dummy_tokens: bool = False
             issues.append(f"{label}:{lineno}: potential credential token leaked ({tok[:10]}...)")
         for match in PERSONAL_PATH_PATTERN.finditer(line):
             snippet = match.group(0)
-            if "example" in snippet.lower() or "your-user" in snippet.lower() or "<user>" in line.lower():
+            if "example" in snippet.lower() or "your-user" in snippet.lower():
                 continue
             issues.append(f"{label}:{lineno}: personal path leaked ({snippet})")
     return issues

@@ -27,45 +27,61 @@ def run(cmd, env=None, label=""):
         sys.exit(p.returncode)
 
 
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
+
+
 def static_audit():
     print("==> Static audit (Schemas, GDScript res:// paths, C ABI bindings parity)")
     schemas = sorted((REPO / "schemas/v1").glob("*.schema.json"))
-    assert len(schemas) == 7, f"Expected 7 schemas, found {len(schemas)}"
+    require(len(schemas) == 7, f"Expected 7 schemas, found {len(schemas)}")
     for s in schemas:
         d = json.loads(s.read_text(encoding="utf-8"))
-        assert "$schema" in d and "$id" in d, f"Invalid schema header in {s}"
+        require("$schema" in d and "$id" in d, f"Invalid schema header in {s}")
 
     gd_files = sorted((REPO / "addons/gdpm").rglob("*.gd"))
-    assert len(gd_files) >= 16, f"Expected >= 16 GDScript files, found {len(gd_files)}"
+    require(len(gd_files) >= 16, f"Expected >= 16 GDScript files, found {len(gd_files)}")
     seen_classes = {}
     for f in gd_files:
         txt = f.read_text(encoding="utf-8")
         for m in re.finditer(r"class_name\s+(\w+)", txt):
             cn = m.group(1)
-            assert cn not in seen_classes, f"Duplicate class_name {cn}: {seen_classes[cn]} vs {f}"
+            if cn in seen_classes:
+                raise AssertionError(f"Duplicate class_name {cn}: {seen_classes[cn]} vs {f}")
             seen_classes[cn] = str(f)
         for m in re.finditer(r'"(res://[^"]+)"', txt):
             rel = m.group(1).replace("res://", "")
             if rel.startswith("addons/gdpm/"):
-                assert (REPO / rel).exists(), f"Broken res:// path {m.group(1)} in {f}"
+                require((REPO / rel).exists(), f"Broken res:// path {m.group(1)} in {f}")
 
     hdr = (REPO / "core_cpp/include/gdpm_c_api.h").read_text(encoding="utf-8")
     c_funcs = set(re.findall(r"GDPM_API\s+[\w\s\*]+?\s+(gdpm_\w+)\s*\(", hdr))
-    assert len(c_funcs) == 7, f"Expected 7 C ABI exports, found {len(c_funcs)}"
+    require(len(c_funcs) == 7, f"Expected 7 C ABI exports, found {len(c_funcs)}")
     for rel in ["bindings/csharp/GdpmClient.cs", "bindings/rust/src/lib.rs", "bindings/go/gdpm_cgo.go"]:
         txt = (REPO / rel).read_text(encoding="utf-8")
         for req_sym in ["gdpm_ctx_create", "gdpm_exec_command", "gdpm_result_free", "gdpm_ctx_destroy"]:
-            assert req_sym in txt, f"Missing {req_sym} in {rel}"
+            require(req_sym in txt, f"Missing {req_sym} in {rel}")
 
     gdext_cfg = (REPO / "addons/gdpm/gdpm.gdextension").read_text(encoding="utf-8")
     m_sym = re.search(r'entry_symbol\s*=\s*"([^"]+)"', gdext_cfg)
-    assert m_sym and m_sym.group(1) in (REPO / "core_cpp/targets/gdextension/gdpm_gdextension.cpp").read_text(encoding="utf-8")
+    require(
+        bool(m_sym) and m_sym.group(1) in (REPO / "core_cpp/targets/gdextension/gdpm_gdextension.cpp").read_text(encoding="utf-8"),
+        "GDExtension entry_symbol mismatch",
+    )
 
     err_codes = [str(entry["code"]) for entry in generate_docs.parse_error_catalog(REPO)]
-    assert len(err_codes) == 23, f"Expected 23 ERR_* codes in catalog, found {len(err_codes)}"
+    require(len(err_codes) == 23, f"Expected 23 ERR_* codes in catalog, found {len(err_codes)}")
     cpp_txt = "\n".join(p.read_text(encoding="utf-8") for p in (REPO / "core_cpp").rglob("*") if p.suffix in {".cpp", ".hpp", ".h"})
     missing_errs = [c for c in err_codes if len(re.findall(rf'"{c}"', cpp_txt)) < 2]
-    assert not missing_errs, f"ERR_* codes not emitted in C++ core: {missing_errs}"
+    require(not missing_errs, f"ERR_* codes not emitted in C++ core: {missing_errs}")
+    non_as_txt = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in (REPO / "core_cpp").rglob("*")
+        if p.suffix in {".cpp", ".hpp", ".h"} and p.name != "agent_support.hpp"
+    )
+    missing_non_as = [c for c in err_codes if f'"{c}"' not in non_as_txt]
+    require(not missing_non_as, f"ERR_* codes only in agent_support.hpp: {missing_non_as}")
 
     agent_support_txt = (REPO / "core_cpp/src/agent_support.hpp").read_text(encoding="utf-8")
     remediation_doc_txt = (REPO / "skills/gdpm/references/error-remediation.md").read_text(encoding="utf-8")
@@ -73,17 +89,17 @@ def static_audit():
     missing_catalog = [c for c in err_codes if f'"{c}"' not in agent_support_txt]
     missing_skill_doc = [c for c in err_codes if f"`{c}`" not in remediation_doc_txt]
     missing_gd_err = [c for c in err_codes if f'"{c}"' not in gdpm_result_txt]
-    assert not missing_catalog, f"ERR_* codes missing from agent_support.hpp: {missing_catalog}"
-    assert not missing_skill_doc, f"ERR_* codes missing from error-remediation.md: {missing_skill_doc}"
-    assert not missing_gd_err, f"ERR_* codes missing from addons/gdpm/core/gdpm_result.gd: {missing_gd_err}"
+    require(not missing_catalog, f"ERR_* codes missing from agent_support.hpp: {missing_catalog}")
+    require(not missing_skill_doc, f"ERR_* codes missing from error-remediation.md: {missing_skill_doc}")
+    require(not missing_gd_err, f"ERR_* codes missing from addons/gdpm/core/gdpm_result.gd: {missing_gd_err}")
 
     schema_drift = sync_embedded_schemas.check_up_to_date(REPO)
-    assert not schema_drift, "Embedded schema drift:\n" + "\n".join(schema_drift)
+    require(not schema_drift, "Embedded schema drift:\n" + "\n".join(schema_drift))
 
     raw_schema_checks = (REPO / "core_cpp/src/embedded_schemas.hpp").read_text(encoding="utf-8")
     for schema_path in schemas:
         raw_schema = schema_path.read_text(encoding="utf-8")
-        assert raw_schema in raw_schema_checks, f"Embedded schema drift for {schema_path.name}"
+        require(raw_schema in raw_schema_checks, f"Embedded schema drift for {schema_path.name}")
 
     binding_checks = {
         "bindings/python/gdpm/__init__.py": ["validate_many", "dlx", "exec_tool", "progress_cb"],
@@ -96,7 +112,7 @@ def static_audit():
     for rel_bind, symbols in binding_checks.items():
         btxt = (REPO / rel_bind).read_text(encoding="utf-8")
         for sym in symbols:
-            assert sym in btxt, f"Missing helper '{sym}' in {rel_bind}"
+            require(sym in btxt, f"Missing helper '{sym}' in {rel_bind}")
 
     for required_doc in [
         "AGENTS.md",
@@ -110,49 +126,49 @@ def static_audit():
         "docker/slim.Dockerfile",
         "docker/godot-ci.Dockerfile",
     ]:
-        assert (REPO / required_doc).exists(), f"Missing required project file: {required_doc}"
+        require((REPO / required_doc).exists(), f"Missing required project file: {required_doc}")
     for df_rel in ("docker/slim.Dockerfile", "docker/godot-ci.Dockerfile"):
         df_txt = (REPO / df_rel).read_text(encoding="utf-8")
-        assert "USER 10001:10001" in df_txt, f"Missing non-root USER in {df_rel}"
-    assert "AS builder" in (REPO / "docker/slim.Dockerfile").read_text(encoding="utf-8")
+        require("USER 10001:10001" in df_txt, f"Missing non-root USER in {df_rel}")
+    require("AS builder" in (REPO / "docker/slim.Dockerfile").read_text(encoding="utf-8"), "Missing builder stage in slim.Dockerfile")
     skill_lines = (REPO / "skills/gdpm/SKILL.md").read_text(encoding="utf-8").splitlines()
-    assert skill_lines and skill_lines[0].strip() == "---", "skills/gdpm/SKILL.md missing YAML frontmatter"
-    assert len(skill_lines) <= 200, f"skills/gdpm/SKILL.md exceeds 200 lines ({len(skill_lines)})"
+    require(bool(skill_lines) and skill_lines[0].strip() == "---", "skills/gdpm/SKILL.md missing YAML frontmatter")
+    require(len(skill_lines) <= 200, f"skills/gdpm/SKILL.md exceeds 200 lines ({len(skill_lines)})")
 
     tracked_out = subprocess.check_output(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
         cwd=REPO,
-        text=True,
     )
-    for rel_file in tracked_out.splitlines():
-        if not rel_file.strip():
+    for raw_entry in tracked_out.split(b"\x00"):
+        if not raw_entry:
             continue
+        rel_file = raw_entry.decode("utf-8", errors="surrogateescape")
         file_path = REPO / rel_file
         if not file_path.is_file():
             continue
         raw_bytes = file_path.read_bytes()
-        assert b"\x00" not in raw_bytes[:4096], f"Unexpected binary tracked file: {rel_file}"
+        require(b"\x00" not in raw_bytes[:4096], f"Unexpected binary tracked file: {rel_file}")
         text_content = raw_bytes.decode("utf-8", errors="replace")
         privacy_issues = _audit_common.scan_text_privacy(text_content, rel_file, allow_dummy_tokens=True)
-        assert not privacy_issues, "Privacy/secret scan failed:\n" + "\n".join(privacy_issues)
+        require(not privacy_issues, "Privacy/secret scan failed:\n" + "\n".join(privacy_issues))
 
     hygiene_violations = check_github_hygiene.audit_repository(REPO)
-    assert not hygiene_violations, "Git/GitHub hygiene violations:\n" + "\n".join(hygiene_violations)
+    require(not hygiene_violations, "Git/GitHub hygiene violations:\n" + "\n".join(hygiene_violations))
 
     doc_drift = generate_docs.check_up_to_date(REPO)
-    assert not doc_drift, "Generated documentation drift:\n" + "\n".join(doc_drift)
+    require(not doc_drift, "Generated documentation drift:\n" + "\n".join(doc_drift))
 
     doc_violations = check_docs_engineering.audit_repository(REPO, gdpm_bin=None, run_mermaid_cli=False)
-    assert not doc_violations, "Markdown documentation engineering violations:\n" + "\n".join(doc_violations)
+    require(not doc_violations, "Markdown documentation engineering violations:\n" + "\n".join(doc_violations))
 
     agent_env_violations = check_agent_environment.audit_repository(REPO)
-    assert not agent_env_violations, "Multi-agent environment violations:\n" + "\n".join(agent_env_violations)
+    require(not agent_env_violations, "Multi-agent environment violations:\n" + "\n".join(agent_env_violations))
 
     with tempfile.TemporaryDirectory(prefix="gdpm_pages_static_") as tmp_pages_dir:
         pages_out = Path(tmp_pages_dir) / "site"
         build_pages_site.build_site(REPO, pages_out, build_pages_site.DEFAULT_BASE_URL)
         pages_violations = build_pages_site.verify_built_site(pages_out, REPO)
-        assert not pages_violations, "GitHub Pages site violations:\n" + "\n".join(pages_violations)
+        require(not pages_violations, "GitHub Pages site violations:\n" + "\n".join(pages_violations))
 
     print(
         f"[PASS] Static audit: {len(schemas)} schemas, {len(gd_files)} GDScript files, "
@@ -182,15 +198,16 @@ def main():
 
     cmake_base = ["cmake", "-S", "core_cpp", "-G", "Ninja"]
     if sys.platform == "darwin":
-        sdk_path = SDK_PATH
-        if not Path(sdk_path).exists():
-            try:
-                probed = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True, timeout=10).strip()
-                if probed and Path(probed).exists():
-                    sdk_path = probed
-            except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                sdk_path = ""
-        if sdk_path and Path(sdk_path).exists():
+        sdk_path = ""
+        try:
+            probed = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True, timeout=10).strip()
+            if probed and Path(probed).exists():
+                sdk_path = probed
+        except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            sdk_path = ""
+        if not sdk_path and Path(SDK_PATH).exists():
+            sdk_path = SDK_PATH
+        if sdk_path:
             cmake_base += [f"-DCMAKE_OSX_SYSROOT={sdk_path}"]
 
     run(cmake_base + ["-B", "build", "-DCMAKE_BUILD_TYPE=Release"], env=clean_env, label="Configure Release build")
@@ -210,6 +227,11 @@ def main():
     run([sys.executable, "tests/test_hardening.py"], env=clean_env, label="Run Release T85-T92")
 
     if arguments.skip_asan:
+        print("\nRELEASE VERIFICATION GATES PASSED (Static + Release T1-T92).")
+        return
+
+    if os.name == "nt":
+        print("\n[INFO] Skipping GCC/Clang ASan+UBSan pass on Windows.")
         print("\nRELEASE VERIFICATION GATES PASSED (Static + Release T1-T92).")
         return
 

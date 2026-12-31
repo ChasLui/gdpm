@@ -18,12 +18,14 @@ function resolveHookScript(cwd: string): string {
 }
 
 function runGuardHook(hookPath: string, command: string): Promise<string> {
+  const pythonBin = process.platform === "win32" ? "python" : "python3";
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = execFile("python3", [hookPath, "--harness", "pi"], { encoding: "utf8", timeout: 5000 }, (err, stdout) => {
+    const child = execFile(pythonBin, [hookPath, "--harness", "pi"], { encoding: "utf8", timeout: 5000 }, (err, stdout) => {
       if (err) rejectPromise(err);
       else resolvePromise(stdout);
     });
     if (child.stdin) {
+      child.stdin.on("error", () => {});
       child.stdin.end(JSON.stringify({ command }));
     }
   });
@@ -37,7 +39,10 @@ export default function (pi: ExtensionAPI) {
     const workingDirectory = context.cwd || process.cwd();
     const hookScriptPath = resolveHookScript(workingDirectory);
     if (!existsSync(hookScriptPath)) {
-      return;
+      return {
+        block: true,
+        reason: "Blocked by gdpm safety guard (missing scripts/agent_guard_hook.py).",
+      };
     }
     try {
       const stdout = await runGuardHook(hookScriptPath, event.input.command);
