@@ -4,29 +4,99 @@
 #include "schema_validator.hpp"
 #include "semver.hpp"
 #include "zip_guard.hpp"
+#include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
+#include <iostream>
 #include <sstream>
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#include <fcntl.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#else
+extern char** environ;
+#endif
 #endif
 
 namespace gdpm {
 
 namespace {
 
+bool has_tsv_forbidden_char(const std::string& s) {
+    return s.find('\t') != std::string::npos || s.find('\n') != std::string::npos || s.find('\r') != std::string::npos;
+}
+
+bool is_path_within_dir(const fs::path& candidate, const fs::path& base_dir) {
+    std::error_code ec;
+    fs::path base_c = fs::weakly_canonical(base_dir, ec);
+    if (ec) base_c = base_dir.lexically_normal();
+    ec.clear();
+    fs::path cand_c = fs::weakly_canonical(candidate, ec);
+    if (ec) cand_c = candidate.lexically_normal();
+    std::vector<std::string> bp, cp;
+    for (const auto& p : base_c) {
+        std::string s = p.string();
+        if (!s.empty()) bp.push_back(s);
+    }
+    for (const auto& p : cand_c) {
+        std::string s = p.string();
+        if (!s.empty()) cp.push_back(s);
+    }
+    if (cp.size() < bp.size()) return false;
+    for (size_t i = 0; i < bp.size(); ++i) {
+        if (bp[i] != cp[i]) return false;
+    }
+    return true;
+}
+
+std::string sanitize_gdx_ver_file(const std::string& raw) {
+    std::string out;
+    for (unsigned char ch : raw) {
+        if (std::isalnum(ch) || ch == '.' || ch == '_' || ch == '-' || ch == '+') out.push_back(static_cast<char>(ch));
+        else out.push_back('_');
+    }
+    size_t pos = 0;
+    while ((pos = out.find("..", pos)) != std::string::npos) {
+        out.replace(pos, 2, "__");
+        pos += 2;
+    }
+    return out.empty() ? "0.0.0" : out;
+}
+
+bool prompt_interactive_confirm(const std::string& pkg_name, const std::string& ver) {
+    std::cerr << "[gdpm] Download and execute remote tool '" << pkg_name << "@" << ver << "'? [y/N]: " << std::flush;
+    std::string answer;
+    if (!std::getline(std::cin, answer)) return false;
+    std::string lower = to_lower_ascii(GdpmRcConfig::trim(answer));
+    return lower == "y" || lower == "yes";
+}
+
 void update_fast_index_dedup(
+    const fs::path& cache_root,
     const fs::path& fast_index_path,
     const std::string& tool_name,
+    const std::string& pkg_name,
     const std::string& version,
     const std::string& tool_root,
     const std::string& entry_script,
     bool requires_editor,
     int64_t now_epoch
 ) {
+    if (has_tsv_forbidden_char(tool_name) || has_tsv_forbidden_char(pkg_name) ||
+        has_tsv_forbidden_char(version) || has_tsv_forbidden_char(tool_root) ||
+        has_tsv_forbidden_char(entry_script)) {
+        return;
+    }
+    ScopedFileLock lock;
+    std::string lerr;
+    if (!lock.lock(cache_root / ".lock", lerr)) return;
     std::string old_index;
     read_file_text(fast_index_path, old_index);
     std::vector<std::string> kept_lines;
@@ -38,13 +108,14 @@ void update_fast_index_dedup(
         std::stringstream ls(line);
         std::string cell;
         while (std::getline(ls, cell, '\t')) cols.push_back(cell);
-        if (cols.size() >= 2 && cols[0] == tool_name && cols[1] == version) {
+        if (cols.size() >= 2 && cols[0] == tool_name && cols[1] == version &&
+            (cols.size() < 7 || cols[6] == pkg_name)) {
             continue;
         }
         kept_lines.push_back(line);
     }
     std::string new_row = tool_name + "\t" + version + "\t" + tool_root + "\t" + entry_script + "\t" +
-                          (requires_editor ? "1" : "0") + "\t" + std::to_string(now_epoch);
+                          (requires_editor ? "1" : "0") + "\t" + std::to_string(now_epoch) + "\t" + pkg_name;
     std::string out;
     for (const auto& l : kept_lines) {
         out += l;
@@ -57,26 +128,91 @@ void update_fast_index_dedup(
 }
 
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+std::string resolve_executable_path(const std::string& bin) {
+    if (bin.find('/') != std::string::npos) return bin;
+    const char* path_env = std::getenv("PATH");
+    if (!path_env || !*path_env) return "";
+    std::stringstream ss(path_env);
+    std::string dir;
+    while (std::getline(ss, dir, ':')) {
+        if (dir.empty()) dir = ".";
+        std::string candidate = dir + "/" + bin;
+        if (::access(candidate.c_str(), X_OK) == 0) {
+            struct stat st{};
+            if (::stat(candidate.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                return candidate;
+            }
+        }
+    }
+    return "";
+}
+
 bool spawn_and_capture(
+    const RequestContext& ctx,
     const std::vector<std::string>& argv_storage,
     const std::string& tool_root,
     int& out_exit_code,
     std::string& out_stdout,
     std::string& out_stderr,
+    bool& out_cancelled,
     std::string& err_out
 ) {
+    out_cancelled = false;
+    std::string exec_path = resolve_executable_path(argv_storage[0]);
+    if (exec_path.empty()) {
+        err_out = "Executable not found in PATH: " + argv_storage[0];
+        return false;
+    }
+    int devnull_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
     if (::pipe(out_pipe) != 0) {
+        if (devnull_fd >= 0) ::close(devnull_fd);
         err_out = "Failed to create stdout pipe";
         return false;
     }
     if (::pipe(err_pipe) != 0) {
+        if (devnull_fd >= 0) ::close(devnull_fd);
         ::close(out_pipe[0]);
         ::close(out_pipe[1]);
         err_out = "Failed to create stderr pipe";
         return false;
     }
+    auto bump_above_std = [](int& fd) {
+        if (fd >= 0 && fd <= STDERR_FILENO) {
+            int moved = ::fcntl(fd, F_DUPFD, 3);
+            if (moved >= 0) {
+                ::close(fd);
+                fd = moved;
+            }
+        }
+    };
+    bump_above_std(out_pipe[0]);
+    bump_above_std(out_pipe[1]);
+    bump_above_std(err_pipe[0]);
+    bump_above_std(err_pipe[1]);
+
+    std::vector<std::string> env_storage;
+#if defined(__APPLE__)
+    char** raw_env = *_NSGetEnviron();
+#else
+    char** raw_env = environ;
+#endif
+    if (raw_env) {
+        for (char** ep = raw_env; *ep; ++ep) {
+            std::string entry(*ep);
+            if (!tool_root.empty() && entry.rfind("GDPM_TOOL_ROOT=", 0) == 0) continue;
+            env_storage.push_back(std::move(entry));
+        }
+    }
+    if (!tool_root.empty()) {
+        env_storage.push_back("GDPM_TOOL_ROOT=" + tool_root);
+    }
+    std::vector<char*> env_ptrs;
+    env_ptrs.reserve(env_storage.size() + 1);
+    for (auto& s : env_storage) env_ptrs.push_back(s.data());
+    env_ptrs.push_back(nullptr);
+
     std::vector<char*> argv_ptrs;
     argv_ptrs.reserve(argv_storage.size() + 1);
     for (const auto& s : argv_storage) argv_ptrs.push_back(const_cast<char*>(s.data()));
@@ -84,6 +220,7 @@ bool spawn_and_capture(
 
     pid_t child_pid = ::fork();
     if (child_pid < 0) {
+        if (devnull_fd >= 0) ::close(devnull_fd);
         ::close(out_pipe[0]);
         ::close(out_pipe[1]);
         ::close(err_pipe[0]);
@@ -92,54 +229,77 @@ bool spawn_and_capture(
         return false;
     }
     if (child_pid == 0) {
+        if (devnull_fd >= 0) {
+            ::dup2(devnull_fd, STDIN_FILENO);
+            if (devnull_fd > STDERR_FILENO) ::close(devnull_fd);
+        }
         ::dup2(out_pipe[1], STDOUT_FILENO);
         ::dup2(err_pipe[1], STDERR_FILENO);
         ::close(out_pipe[0]);
         ::close(out_pipe[1]);
         ::close(err_pipe[0]);
         ::close(err_pipe[1]);
-        if (!tool_root.empty()) {
-            ::setenv("GDPM_TOOL_ROOT", tool_root.c_str(), 1);
-        }
-        ::execvp(argv_storage[0].c_str(), argv_ptrs.data());
+        ::execve(exec_path.c_str(), argv_ptrs.data(), env_ptrs.data());
         ::_exit(127);
     }
+    if (devnull_fd >= 0) ::close(devnull_fd);
     ::close(out_pipe[1]);
     ::close(err_pipe[1]);
 
+    constexpr size_t kMaxOutputBytes = 16u * 1024u * 1024u;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(300);
     struct pollfd pfds[2]{};
-    pfds[0].fd = out_pipe[0];
-    pfds[0].events = POLLIN;
-    pfds[1].fd = err_pipe[0];
-    pfds[1].events = POLLIN;
     bool open_out = true;
     bool open_err = true;
+    bool killed = false;
     char buf[4096];
 
     while (open_out || open_err) {
+        if (!killed && (ctx.is_cancelled() || std::chrono::steady_clock::now() >= deadline)) {
+            out_cancelled = ctx.is_cancelled();
+            ::kill(child_pid, SIGTERM);
+            killed = true;
+            if (!out_cancelled) err_out = "Tool execution timed out";
+            break;
+        }
         pfds[0].fd = open_out ? out_pipe[0] : -1;
+        pfds[0].events = POLLIN;
         pfds[1].fd = open_err ? err_pipe[0] : -1;
-        int prc = ::poll(pfds, 2, -1);
+        pfds[1].events = POLLIN;
+        int prc = ::poll(pfds, 2, 100);
         if (prc < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (open_out && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
-            ssize_t n = ::read(out_pipe[0], buf, sizeof(buf));
-            if (n > 0) {
-                out_stdout.append(buf, static_cast<size_t>(n));
-            } else if (n == 0 || errno != EINTR) {
+        if (prc == 0) continue;
+        if (open_out && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+            if (pfds[0].revents & POLLNVAL) {
                 ::close(out_pipe[0]);
                 open_out = false;
+            } else {
+                ssize_t n = ::read(out_pipe[0], buf, sizeof(buf));
+                if (n > 0) {
+                    size_t remain = kMaxOutputBytes > out_stdout.size() ? kMaxOutputBytes - out_stdout.size() : 0;
+                    if (remain > 0) out_stdout.append(buf, std::min(remain, static_cast<size_t>(n)));
+                } else if (n == 0 || errno != EINTR) {
+                    ::close(out_pipe[0]);
+                    open_out = false;
+                }
             }
         }
-        if (open_err && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
-            ssize_t n = ::read(err_pipe[0], buf, sizeof(buf));
-            if (n > 0) {
-                out_stderr.append(buf, static_cast<size_t>(n));
-            } else if (n == 0 || errno != EINTR) {
+        if (open_err && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+            if (pfds[1].revents & POLLNVAL) {
                 ::close(err_pipe[0]);
                 open_err = false;
+            } else {
+                ssize_t n = ::read(err_pipe[0], buf, sizeof(buf));
+                if (n > 0) {
+                    size_t remain = kMaxOutputBytes > out_stderr.size() ? kMaxOutputBytes - out_stderr.size() : 0;
+                    if (remain > 0) out_stderr.append(buf, std::min(remain, static_cast<size_t>(n)));
+                } else if (n == 0 || errno != EINTR) {
+                    ::close(err_pipe[0]);
+                    open_err = false;
+                }
             }
         }
     }
@@ -147,6 +307,19 @@ bool spawn_and_capture(
     if (open_err) ::close(err_pipe[0]);
 
     int status = 0;
+    if (killed) {
+        auto wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        pid_t wr = 0;
+        while ((wr = ::waitpid(child_pid, &status, WNOHANG)) == 0 && std::chrono::steady_clock::now() < wait_end) {
+            struct pollfd dummy{};
+            ::poll(&dummy, 0, 50);
+        }
+        if (wr == 0) {
+            ::kill(child_pid, SIGKILL);
+            while (::waitpid(child_pid, &status, 0) < 0 && errno == EINTR) {}
+        }
+        return false;
+    }
     while (::waitpid(child_pid, &status, 0) < 0) {
         if (errno != EINTR) {
             err_out = "waitpid() failed";
@@ -253,6 +426,9 @@ CommandResult cmd_exec_or_dlx(const RequestContext& ctx) {
             std::stringstream index_stream(index_raw);
             std::string index_line;
             auto now_epoch = static_cast<int64_t>(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
+            auto req_rng = tool_ver_req.empty() ? std::optional<SemVerRange>() : SemVerRange::parse(tool_ver_req);
+            SemVer best_cached_sv;
+            bool have_cached = false;
             while (std::getline(index_stream, index_line)) {
                 if (index_line.empty()) continue;
                 std::vector<std::string> cols;
@@ -261,18 +437,30 @@ CommandResult cmd_exec_or_dlx(const RequestContext& ctx) {
                 while (std::getline(line_stream, cell, '\t')) cols.push_back(cell);
                 if (cols.size() < 6) continue;
                 if (cols[0] != tool_name) continue;
-                if (!tool_ver_req.empty() && cols[1] != tool_ver_req) continue;
+                if (!explicit_pkg_name.empty() && cols.size() >= 7 && cols[6] != explicit_pkg_name) continue;
+                auto cand_sv = SemVer::parse(cols[1]);
+                if (!tool_ver_req.empty()) {
+                    if (req_rng && cand_sv) {
+                        if (!req_rng->matches(*cand_sv)) continue;
+                    } else if (cols[1] != tool_ver_req) {
+                        continue;
+                    }
+                }
                 int64_t ts = 0;
                 try { ts = std::stoll(cols[5]); } catch (...) { continue; }
                 if (now_epoch - ts > kDlxTtlSeconds) continue;
+                if (!is_path_within_dir(cols[2], cache_root) || !is_path_within_dir(cols[3], cache_root)) continue;
                 std::error_code ec;
                 if (fs::exists(cols[3], ec)) {
-                    tier = "tier2_cache";
-                    resolved_version = cols[1];
-                    tool_root = cols[2];
-                    entry_script = cols[3];
-                    requires_editor = (cols[4] == "1");
-                    break;
+                    if (!have_cached || (cand_sv && *cand_sv > best_cached_sv)) {
+                        have_cached = true;
+                        if (cand_sv) best_cached_sv = *cand_sv;
+                        tier = "tier2_cache";
+                        resolved_version = cols[1];
+                        tool_root = cols[2];
+                        entry_script = cols[3];
+                        requires_editor = (cols[4] == "1");
+                    }
                 }
             }
         }
@@ -281,28 +469,37 @@ CommandResult cmd_exec_or_dlx(const RequestContext& ctx) {
     if (tier == "remote" && has_manifest &&
         manifest.contains("registries") && manifest.at_or_null("registries").is_object() &&
         manifest.at_or_null("registries").contains("default")) {
-        GdpmRcConfig rc = GdpmRcConfig::load(ctx.project_root);
         std::string reg_url = manifest.at_or_null("registries").get_string("default");
-        std::string cache_dir_http = (ctx.project_root / ".godot_pm" / "http_cache").string();
+        if (ctx.offline && extract_scheme_lower(reg_url) != "file") {
+            if (should_execute) {
+                return CommandResult::fail(ctx.cmd, 4, "ERR_NETWORK_TIMEOUT",
+                    "Offline mode enabled; cannot fetch remote tool from " + reg_url);
+            }
+        } else {
+        GdpmRcConfig rc = GdpmRcConfig::load(ctx.project_root);
+        std::string cache_dir_http = ctx.offline ? "" : (ctx.project_root / ".godot_pm" / "http_cache").string();
         std::map<std::string, std::string> hdrs = {{"Accept", "application/json"}};
         if (auto it = rc.registry_tokens.find("default"); it != rc.registry_tokens.end() && !it->second.empty()) {
             hdrs["Authorization"] = "Bearer " + it->second;
         }
-        auto idx_resp = http_get(reg_url, hdrs, "", rc.mirrors, rc.request_timeout_sec, "", rc.max_retries, cache_dir_http);
+        std::string reg_ca = rc.registry_ca_bundles.count("default") ? rc.registry_ca_bundles["default"] : "";
+        auto idx_resp = http_get(reg_url, hdrs, "", rc.mirrors, rc.request_timeout_sec, reg_ca, rc.max_retries, cache_dir_http);
         if (idx_resp.error.empty() && idx_resp.status_code == 200) {
             JsonValue idx_doc;
             bool idx_ok = false;
-            try { idx_doc = parse_json(idx_resp.body); idx_ok = true; } catch (...) {}
+            try { idx_doc = parse_json(idx_resp.body); idx_ok = idx_doc.is_object(); } catch (...) {}
             if (idx_ok) {
                 JsonValue matched_pkg_meta = JsonValue::object();
                 std::string matched_pkg_name;
                 if (idx_doc.get_string("layout") == "inline" &&
                     idx_doc.contains("package_details") && idx_doc.at_or_null("package_details").is_object()) {
                     for (const auto& [pname, pmeta] : idx_doc.at_or_null("package_details").as_object()) {
+                        if (!is_valid_pkg_id(pname) || !pmeta.is_object()) continue;
                         bool matches = !explicit_pkg_name.empty() ? (pname == explicit_pkg_name) : (pname == tool_name);
                         if (!matches && explicit_pkg_name.empty() && pmeta.contains("versions") && pmeta.at_or_null("versions").is_object()) {
                             for (const auto& [_, vmeta] : pmeta.at_or_null("versions").as_object()) {
-                                if (vmeta.contains("bin") && vmeta.at_or_null("bin").contains(tool_name)) {
+                                if (vmeta.is_object() && vmeta.contains("bin") && vmeta.at_or_null("bin").is_object() &&
+                                    vmeta.at_or_null("bin").contains(tool_name)) {
                                     matches = true;
                                     break;
                                 }
@@ -316,25 +513,23 @@ CommandResult cmd_exec_or_dlx(const RequestContext& ctx) {
                     }
                 } else if (idx_doc.get_string("layout") == "sharded") {
                     std::string shard_pkg = !explicit_pkg_name.empty() ? explicit_pkg_name : tool_name;
-                    if (is_valid_pkg_id(shard_pkg)) {
-                        std::string base_url = reg_url.substr(0, reg_url.rfind('/') + 1);
-                        std::string tmpl = idx_doc.get_string("packages_path_template", "packages/{name}.json");
-                        auto placeholder = tmpl.find("{name}");
-                        if (placeholder != std::string::npos) tmpl.replace(placeholder, 6, shard_pkg);
-                        auto shard_resp = http_get(base_url + tmpl, hdrs, "", rc.mirrors, rc.request_timeout_sec, "", rc.max_retries, cache_dir_http);
+                    std::string shard_url, shard_err;
+                    std::string tmpl = idx_doc.get_string("packages_path_template", "packages/{name}.json");
+                    if (resolve_registry_shard_url(reg_url, tmpl, shard_pkg, shard_url, shard_err)) {
+                        auto shard_resp = http_get(shard_url, hdrs, "", rc.mirrors, rc.request_timeout_sec, reg_ca, rc.max_retries, cache_dir_http);
                         if (shard_resp.error.empty() && shard_resp.status_code == 200) {
                             try {
-                                matched_pkg_meta = parse_json(shard_resp.body);
-                                matched_pkg_name = shard_pkg;
+                                JsonValue parsed_shard = parse_json(shard_resp.body);
+                                if (parsed_shard.is_object()) {
+                                    matched_pkg_meta = std::move(parsed_shard);
+                                    matched_pkg_name = shard_pkg;
+                                }
                             } catch (...) {}
                         }
                     }
                 }
-                if (!matched_pkg_name.empty() && matched_pkg_meta.contains("versions")) {
-                    if (ctx.cmd == "dlx" && !yes && !is_tty) {
-                        return CommandResult::fail(ctx.cmd, 5, "ERR_USER_REJECTED",
-                            "Remote gdx execution requires interactive confirmation or --yes in non-TTY environment");
-                    }
+                if (!matched_pkg_name.empty() && is_valid_pkg_id(matched_pkg_name) &&
+                    matched_pkg_meta.contains("versions") && matched_pkg_meta.at_or_null("versions").is_object()) {
                     auto rng = tool_ver_req.empty()
                         ? SemVerRange::parse("*")
                         : SemVerRange::parse(tool_ver_req);
@@ -344,7 +539,7 @@ CommandResult cmd_exec_or_dlx(const RequestContext& ctx) {
                     bool found = false;
                     if (rng) {
                         for (const auto& [vstr, vmeta] : matched_pkg_meta.at_or_null("versions").as_object()) {
-                            if (vmeta.get_bool("yanked", false)) continue;
+                            if (!vmeta.is_object() || vmeta.get_bool("yanked", false)) continue;
                             auto sv = SemVer::parse(vstr);
                             if (!sv || !rng->matches(*sv)) continue;
                             if (!found || *sv > best_sv) {
@@ -353,17 +548,43 @@ CommandResult cmd_exec_or_dlx(const RequestContext& ctx) {
                         }
                     }
                     if (found) {
+                        if (!yes) {
+                            if (!is_tty) {
+                                return CommandResult::fail(ctx.cmd, 5, "ERR_USER_REJECTED",
+                                    "Remote gdx execution requires interactive confirmation or --yes in non-TTY environment");
+                            }
+                            if (!prompt_interactive_confirm(matched_pkg_name, best_ver)) {
+                                return CommandResult::fail(ctx.cmd, 5, "ERR_USER_REJECTED",
+                                    "User declined remote gdx execution for '" + matched_pkg_name + "@" + best_ver + "'");
+                            }
+                        }
                         std::string dl_url = best_vmeta.get_string("download_url");
                         if (is_remote_origin_url(reg_url, rc.mirrors) && is_file_url(dl_url)) {
                             return CommandResult::fail(ctx.cmd, 5, "ERR_ZIP_SECURITY_VIOLATION",
                                 "Remote registry attempted local file:// gdx download for '" + matched_pkg_name + "'");
                         }
+                        bool reg_m = false, dl_m = false;
+                        std::string eff_reg = rewrite_mirror_url(reg_url, rc.mirrors, reg_m);
+                        std::string eff_dl = rewrite_mirror_url(dl_url, rc.mirrors, dl_m);
+                        if (extract_scheme_lower(eff_reg) == "https" && extract_scheme_lower(eff_dl) == "http") {
+                            return CommandResult::fail(ctx.cmd, 5, "ERR_ZIP_SECURITY_VIOLATION",
+                                "Refused HTTPS to HTTP downgrade for gdx archive '" + matched_pkg_name + "'");
+                        }
+                        std::map<std::string, std::string> dl_hdrs;
+                        std::string dl_ca;
+                        if (extract_scheme_lower(eff_dl) == extract_scheme_lower(eff_reg) &&
+                            extract_host_port(eff_dl) == extract_host_port(eff_reg)) {
+                            if (auto it = rc.registry_tokens.find("default"); it != rc.registry_tokens.end() && !it->second.empty()) {
+                                dl_hdrs["Authorization"] = "Bearer " + it->second;
+                            }
+                            dl_ca = reg_ca;
+                        }
                         std::string expected_sha = best_vmeta.get_string("archive_sha256");
                         std::error_code ec;
                         fs::path tmp_base = ctx.project_root / ".godot_pm" / "tmp";
                         fs::create_directories(tmp_base, ec);
-                        fs::path zip_tmp = tmp_base / (matched_pkg_name + "-" + best_ver + ".gdx.zip");
-                        auto dl_resp = http_get(dl_url, {}, zip_tmp.string(), rc.mirrors, rc.request_timeout_sec, "", rc.max_retries);
+                        fs::path zip_tmp = tmp_base / (matched_pkg_name + "-" + sanitize_gdx_ver_file(best_ver) + ".gdx.zip");
+                        auto dl_resp = http_get(dl_url, dl_hdrs, zip_tmp.string(), rc.mirrors, rc.request_timeout_sec, dl_ca, rc.max_retries);
                         std::string http_ec, http_msg;
                         if (map_http_response_error(dl_resp, "gdx archive " + matched_pkg_name, http_ec, http_msg)) {
                             fs::remove(zip_tmp, ec);
@@ -390,6 +611,15 @@ CommandResult cmd_exec_or_dlx(const RequestContext& ctx) {
                         }
 
                         fs::path store_root = resolve_store_dir(ctx.project_root, manifest, ctx.store_override);
+                        std::string perm_err;
+                        if (!is_store_permission_safe(store_root, perm_err)) {
+                            return CommandResult::fail(ctx.cmd, 5, "ERR_STORE_PERMISSION_UNSAFE", perm_err);
+                        }
+                        ScopedFileLock store_lock;
+                        std::string slerr;
+                        if (!store_lock.lock(store_root / ".lock", slerr)) {
+                            return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", slerr);
+                        }
                         std::string short_sha = dl_resp.file_sha256.size() >= 12 ? dl_resp.file_sha256.substr(0, 12) : "local";
                         fs::path target_dir;
                         if (no_cache) {
@@ -397,11 +627,17 @@ CommandResult cmd_exec_or_dlx(const RequestContext& ctx) {
                             target_dir = temp_ephemeral_dir;
                         } else {
                             ensure_gdignore(cache_root);
-                            target_dir = cache_root / (matched_pkg_name + "@" + best_ver + "_" + short_sha);
+                            target_dir = cache_root / (matched_pkg_name + "@" + sanitize_gdx_ver_file(best_ver) + "_" + short_sha);
                         }
                         std::string rerr;
                         safe_remove_path(target_dir, rerr);
                         fs::create_directories(target_dir, ec);
+                        std::vector<std::string> exec_patterns;
+                        if (best_vmeta.contains("executable_paths") && best_vmeta.at_or_null("executable_paths").is_array()) {
+                            for (const auto& ep : best_vmeta.at_or_null("executable_paths").as_array()) {
+                                if (ep.is_string()) exec_patterns.push_back(ep.as_string());
+                            }
+                        }
                         for (const auto& entry : entries) {
                             std::string rel = entry.name;
                             if (!root_prefix.empty() && rel.rfind(root_prefix, 0) == 0) {
@@ -413,21 +649,27 @@ CommandResult cmd_exec_or_dlx(const RequestContext& ctx) {
                                 if (!temp_ephemeral_dir.empty()) safe_remove_path(temp_ephemeral_dir, rerr);
                                 return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", rerr);
                             }
+                            bool is_exec = false;
+                            for (const auto& pat : exec_patterns) {
+                                if (pat == rel || glob_match(pat, rel)) { is_exec = true; break; }
+                            }
                             std::string used_method;
-                            if (!materialize_blob(cas_blob_path(store_root, blob_sha), target_dir / rel, "auto", false, used_method, rerr)) {
+                            if (!materialize_blob(cas_blob_path(store_root, blob_sha), target_dir / rel, "auto", is_exec, used_method, rerr)) {
                                 if (!temp_ephemeral_dir.empty()) safe_remove_path(temp_ephemeral_dir, rerr);
                                 return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", rerr);
                             }
                         }
                         std::string bin_rel;
-                        if (best_vmeta.contains("bin") && best_vmeta.at_or_null("bin").contains(tool_name)) {
+                        if (best_vmeta.contains("bin") && best_vmeta.at_or_null("bin").is_object() &&
+                            best_vmeta.at_or_null("bin").contains(tool_name)) {
                             bin_rel = best_vmeta.at_or_null("bin").get_string(tool_name);
                         } else {
                             std::string tool_manifest_raw;
                             if (read_file_text(target_dir / "godot.json", tool_manifest_raw)) {
                                 try {
                                     JsonValue tm = parse_json(tool_manifest_raw);
-                                    if (tm.contains("bin") && tm.at_or_null("bin").contains(tool_name)) {
+                                    if (tm.contains("bin") && tm.at_or_null("bin").is_object() &&
+                                        tm.at_or_null("bin").contains(tool_name)) {
                                         bin_rel = tm.at_or_null("bin").get_string(tool_name);
                                     }
                                     if (tm.contains("requires_editor")) requires_editor = tm.get_bool("requires_editor", false);
@@ -442,7 +684,7 @@ CommandResult cmd_exec_or_dlx(const RequestContext& ctx) {
                             return CommandResult::fail(ctx.cmd, 2, "ERR_INVALID_ARGS", "Package '" + matched_pkg_name + "' does not declare bin '" + tool_name + "'");
                         }
                         std::string berr;
-                        if (!validate_safe_rel_path(bin_rel, berr)) {
+                        if (!validate_safe_rel_path(bin_rel, berr, false)) {
                             if (!temp_ephemeral_dir.empty()) safe_remove_path(temp_ephemeral_dir, rerr);
                             return CommandResult::fail(ctx.cmd, 5, "ERR_ZIP_SECURITY_VIOLATION", "Unsafe bin path: " + berr);
                         }
@@ -452,22 +694,22 @@ CommandResult cmd_exec_or_dlx(const RequestContext& ctx) {
                         entry_script = (target_dir / bin_rel).string();
                         if (!no_cache) {
                             auto now_epoch = static_cast<int64_t>(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
-                            update_fast_index_dedup(fast_index_path, tool_name, best_ver, tool_root, entry_script, requires_editor, now_epoch);
+                            update_fast_index_dedup(cache_root, fast_index_path, tool_name, matched_pkg_name, best_ver, tool_root, entry_script, requires_editor, now_epoch);
                         }
                     }
                 }
             }
         }
+        }
     }
 
-    if (tier == "remote" && ctx.cmd == "dlx" && !yes && !is_tty) {
+    if (tier == "remote" && (ctx.cmd == "dlx" || should_execute) && !yes && !is_tty) {
         return CommandResult::fail(ctx.cmd, 5, "ERR_USER_REJECTED",
             "Remote gdx execution requires interactive confirmation or --yes in non-TTY environment");
     }
     std::string godot_bin = ctx.req.get_string("godot_bin", "");
     if (godot_bin.empty()) {
         if (const char* gb = std::getenv("GDPM_GODOT_BIN"); gb && *gb) godot_bin = gb;
-        else if (const char* lg = std::getenv("GDPM_LIBGODOT_PATH"); lg && *lg) godot_bin = lg;
     }
 
     JsonValue d = JsonValue::object();
@@ -483,12 +725,35 @@ CommandResult cmd_exec_or_dlx(const RequestContext& ctx) {
     d.as_object_mut()["args"] = ctx.req.contains("args") ? ctx.req.at_or_null("args") : JsonValue::array();
     d.as_object_mut()["approved"] = true;
 
-    if (should_execute && !entry_script.empty() && !godot_bin.empty()) {
+    if (should_execute) {
+        if (entry_script.empty()) {
+            if (!temp_ephemeral_dir.empty()) {
+                std::string cleanup_err;
+                safe_remove_path(temp_ephemeral_dir, cleanup_err);
+            }
+            return CommandResult::fail(ctx.cmd, 2, "ERR_INVALID_ARGS",
+                "Tool '" + tool_spec + "' could not be resolved for execution");
+        }
+        if (godot_bin.empty()) {
+            if (!temp_ephemeral_dir.empty()) {
+                std::string cleanup_err;
+                safe_remove_path(temp_ephemeral_dir, cleanup_err);
+            }
+            return CommandResult::fail(ctx.cmd, 2, "ERR_INVALID_ARGS",
+                "Missing Godot executable; pass --godot-bin or set GDPM_GODOT_BIN");
+        }
+        if (requires_editor) {
+            if (!temp_ephemeral_dir.empty()) {
+                std::string cleanup_err;
+                safe_remove_path(temp_ephemeral_dir, cleanup_err);
+            }
+            return CommandResult::fail(ctx.cmd, 4, "ERR_UNSUPPORTED_OPERATION",
+                "Tool requires the Godot editor; refusing forbidden --headless --editor --script invocation");
+        }
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
         std::vector<std::string> argv_storage;
         argv_storage.push_back(godot_bin);
         argv_storage.push_back("--headless");
-        if (requires_editor) argv_storage.push_back("--editor");
         argv_storage.push_back("--path");
         argv_storage.push_back(ctx.project_root.string());
         argv_storage.push_back("--script");
@@ -496,17 +761,21 @@ CommandResult cmd_exec_or_dlx(const RequestContext& ctx) {
         argv_storage.push_back("--");
         if (ctx.req.contains("args") && ctx.req.at_or_null("args").is_array()) {
             for (const auto& arg_item : ctx.req.at_or_null("args").as_array()) {
-                argv_storage.push_back(arg_item.as_string());
+                if (arg_item.is_string()) argv_storage.push_back(arg_item.as_string());
             }
         }
         int tool_exit_code = 0;
         std::string tool_stdout;
         std::string tool_stderr;
+        bool was_cancelled = false;
         std::string spawn_err;
-        if (!spawn_and_capture(argv_storage, tool_root, tool_exit_code, tool_stdout, tool_stderr, spawn_err)) {
+        if (!spawn_and_capture(ctx, argv_storage, tool_root, tool_exit_code, tool_stdout, tool_stderr, was_cancelled, spawn_err)) {
             if (!temp_ephemeral_dir.empty()) {
                 std::string cleanup_err;
                 safe_remove_path(temp_ephemeral_dir, cleanup_err);
+            }
+            if (was_cancelled) {
+                return CommandResult::fail(ctx.cmd, 130, "ERR_CANCELLED", "Tool execution cancelled");
             }
             return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", spawn_err);
         }

@@ -76,6 +76,7 @@ export interface InspectData {
   host_engine_flavor: string;
   ejected_packages: string[];
   editor_running: boolean;
+  libgodot_available: boolean;
   packages: Record<string, unknown>;
   total_count?: number;
   truncated?: boolean;
@@ -185,6 +186,7 @@ class InspectData(TypedDict, total=False):
     host_engine_flavor: str
     ejected_packages: List[str]
     editor_running: bool
+    libgodot_available: bool
     packages: Dict[str, Any]
     total_count: int
     truncated: bool
@@ -239,31 +241,37 @@ class GdpmEnvelope(TypedDict):
 CommandResult cmd_schema(const RequestContext& ctx) {
     std::string fmt = ctx.req.get_string("format", "jsonschema");
     std::string target_name = ctx.req.get_string("target", "godot");
+    if (target_name == "godot-lock") target_name = "lock";
     std::string out_dir = ctx.req.get_string("out", "");
     std::string content;
     JsonValue written = JsonValue::array();
     if (fmt == "ts") {
         content = build_ts_types();
-        if (!out_dir.empty()) {
+        if (!out_dir.empty() && !ctx.dry_run) {
             std::string err;
             if (!write_file_atomic(fs::path(out_dir), content, err)) return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", err);
             written.as_array_mut().push_back(out_dir);
         }
     } else if (fmt == "pyi") {
         content = build_pyi_types();
-        if (!out_dir.empty()) {
+        if (!out_dir.empty() && !ctx.dry_run) {
             std::string err;
             if (!write_file_atomic(fs::path(out_dir), content, err)) return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", err);
             written.as_array_mut().push_back(out_dir);
         }
-    } else {
+    } else if (fmt == "jsonschema") {
         bool matched = false;
+        JsonValue bundle = JsonValue::object();
         for (const auto& sd : embedded_schemas()) {
             if (target_name == "all" || target_name == sd.key) {
                 matched = true;
                 std::string schema_text(sd.content);
-                if (content.empty()) content = schema_text;
-                if (!out_dir.empty()) {
+                if (target_name == "all") {
+                    bundle.as_object_mut()[sd.filename] = schema_text;
+                } else if (content.empty()) {
+                    content = schema_text;
+                }
+                if (!out_dir.empty() && !ctx.dry_run) {
                     std::string err;
                     fs::path p = fs::path(out_dir) / sd.filename;
                     if (!write_file_atomic(p, schema_text, err)) return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", err);
@@ -272,12 +280,16 @@ CommandResult cmd_schema(const RequestContext& ctx) {
             }
         }
         if (!matched) return CommandResult::fail(ctx.cmd, 2, "ERR_INVALID_ARGS", "Unknown schema target: " + target_name);
+        if (target_name == "all") content = dump_json(bundle);
+    } else {
+        return CommandResult::fail(ctx.cmd, 2, "ERR_INVALID_ARGS", "Unknown schema format: " + fmt);
     }
     JsonValue d = JsonValue::object();
     d.as_object_mut()["format"] = fmt;
     d.as_object_mut()["target"] = target_name;
     d.as_object_mut()["content"] = content;
     d.as_object_mut()["written"] = std::move(written);
+    if (ctx.dry_run) d.as_object_mut()["dry_run"] = true;
     return CommandResult::success(ctx.cmd, std::move(d));
 }
 

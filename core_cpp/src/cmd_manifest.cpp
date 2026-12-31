@@ -2,10 +2,12 @@
 #include "gdpmrc.hpp"
 #include "resolver.hpp"
 #include "schema_validator.hpp"
+#include "semver.hpp"
 #include "zip_guard.hpp"
 #include "libgodot_host.hpp"
 #include <algorithm>
 #include <cctype>
+#include <set>
 #include <sstream>
 
 namespace gdpm {
@@ -15,14 +17,29 @@ CommandResult cmd_init(const RequestContext& ctx) {
     if (!ctx.force && fs::exists(ctx.project_root / "godot.json", iec)) {
         return CommandResult::fail(ctx.cmd, 5, "ERR_USER_REJECTED", "godot.json already exists; pass --force to overwrite");
     }
-    ScopedFileLock lock;
-    std::string lerr;
-    ensure_gdignore(ctx.project_root / ".godot_pm");
-    if (!ctx.already_locked && !lock.lock(ctx.project_root / ".godot_pm" / "project.lock", lerr)) {
-        return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", lerr);
+    std::string template_kind = ctx.req.get_string("template", "game");
+    if (template_kind != "game" && template_kind != "tool" && template_kind != "addon") {
+        return CommandResult::fail(ctx.cmd, 2, "ERR_INVALID_ARGS", "Unknown --template value: " + template_kind);
     }
-    std::string name = ctx.req.get_string("name", "");
-    if (name.empty()) {
+    std::string explicit_name = ctx.req.get_string("name", "");
+    std::string name;
+    if (!explicit_name.empty()) {
+        if (!is_valid_pkg_id(explicit_name)) {
+            return CommandResult::fail(ctx.cmd, 2, "ERR_INVALID_ARGS", "Invalid --name value: " + explicit_name);
+        }
+        name = explicit_name;
+    } else {
+        auto make_project_slug = [](const std::string& raw_n) {
+            std::string slug;
+            for (unsigned char c : raw_n) {
+                if (std::isalnum(c)) slug.push_back(static_cast<char>(std::tolower(c)));
+                else if ((c == ' ' || c == '-' || c == '_') && !slug.empty() && slug.back() != '-') slug.push_back('-');
+            }
+            while (!slug.empty() && (slug.back() == '-' || slug.back() == '_')) slug.pop_back();
+            if (slug.size() > 64) slug.resize(64);
+            while (!slug.empty() && (slug.back() == '-' || slug.back() == '_')) slug.pop_back();
+            return slug;
+        };
         std::string pg_raw;
         if (read_file_text(ctx.project_root / "project.godot", pg_raw)) {
             std::stringstream pgss(pg_raw);
@@ -31,22 +48,34 @@ CommandResult cmd_init(const RequestContext& ctx) {
                 std::string t = GdpmRcConfig::trim(pl);
                 if (t.rfind("config/name=", 0) == 0) {
                     std::string raw_n = GdpmRcConfig::unquote(t.substr(12));
-                    std::string slug;
-                    for (unsigned char c : raw_n) {
-                        if (std::isalnum(c)) slug.push_back(static_cast<char>(std::tolower(c)));
-                        else if ((c == ' ' || c == '-' || c == '_') && !slug.empty() && slug.back() != '-') slug.push_back('-');
-                    }
-                    while (!slug.empty() && (slug.back() == '-' || slug.back() == '_')) slug.pop_back();
+                    std::string slug = make_project_slug(raw_n);
                     if (is_valid_pkg_id(slug)) name = slug;
                     break;
                 }
             }
         }
+        if (name.empty()) {
+            std::string dir_slug = make_project_slug(ctx.project_root.filename().string());
+            if (is_valid_pkg_id(dir_slug)) name = dir_slug;
+        }
+        if (name.empty()) name = "my-godot-game";
     }
-    if (name.empty()) name = ctx.project_root.filename().string();
-    if (name.empty() || !is_valid_pkg_id(name)) name = "my-godot-game";
-    std::string template_kind = ctx.req.get_string("template", "game");
     bool write_git_config = ctx.req.get_bool("write_git_config", false);
+    if (ctx.dry_run) {
+        JsonValue d = JsonValue::object();
+        d.as_object_mut()["dry_run"] = true;
+        d.as_object_mut()["name"] = name;
+        d.as_object_mut()["template"] = template_kind;
+        d.as_object_mut()["manifest"] = (ctx.project_root / "godot.json").string();
+        d.as_object_mut()["write_git_config"] = write_git_config;
+        return CommandResult::success(ctx.cmd, std::move(d));
+    }
+    ScopedFileLock lock;
+    std::string lerr;
+    ensure_gdignore(ctx.project_root / ".godot_pm");
+    if (!ctx.already_locked && !lock.lock(ctx.project_root / ".godot_pm" / "project.lock", lerr)) {
+        return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", lerr);
+    }
     JsonValue m = JsonValue::object();
     auto& mo = m.as_object_mut();
     mo["$schema"] = std::string("./.godot_pm/schemas/godot.schema.json");
@@ -86,14 +115,18 @@ CommandResult cmd_init(const RequestContext& ctx) {
         if (existing_ignore.find(".godot_pm/") == std::string::npos) {
             if (!existing_ignore.empty() && existing_ignore.back() != '\n') existing_ignore.push_back('\n');
             existing_ignore += ".godot_pm/\n.gdpmrc\naddons/*\n!addons/gdpm/\n";
-            write_file_atomic(ctx.project_root / ".gitignore", existing_ignore, err);
+            if (!write_file_atomic(ctx.project_root / ".gitignore", existing_ignore, err)) {
+                return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", err);
+            }
         }
         std::string existing_attrs;
         read_file_text(ctx.project_root / ".gitattributes", existing_attrs);
         if (existing_attrs.find("godot-lock.json") == std::string::npos) {
             if (!existing_attrs.empty() && existing_attrs.back() != '\n') existing_attrs.push_back('\n');
             existing_attrs += "godot-lock.json text eol=lf linguist-generated=true\n";
-            write_file_atomic(ctx.project_root / ".gitattributes", existing_attrs, err);
+            if (!write_file_atomic(ctx.project_root / ".gitattributes", existing_attrs, err)) {
+                return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", err);
+            }
         }
         d.as_object_mut()["git_config_written"] = true;
     }
@@ -197,16 +230,36 @@ CommandResult cmd_override(const RequestContext& ctx) {
     if (!is_valid_pkg_id(pkg) || (!remove_flag && ver.empty())) {
         return CommandResult::fail(ctx.cmd, 2, "ERR_INVALID_ARGS", "Usage: override <pkg> <version> [--remove]");
     }
+    if (!remove_flag && !SemVerRange::parse(ver)) {
+        return CommandResult::fail(ctx.cmd, 2, "ERR_INVALID_ARGS", "Invalid SemVer range for override: " + ver);
+    }
+    JsonValue m;
+    std::string err;
+    if (!load_and_parse_json_file(ctx.project_root / "godot.json", m, err)) {
+        return CommandResult::fail(ctx.cmd, 2, "ERR_MANIFEST_INVALID", err);
+    }
+    if (!m.is_object()) {
+        return CommandResult::fail(ctx.cmd, 2, "ERR_MANIFEST_INVALID", "godot.json root must be an object");
+    }
+    if (ctx.dry_run) {
+        JsonValue d = JsonValue::object();
+        d.as_object_mut()["dry_run"] = true;
+        d.as_object_mut()["package"] = pkg;
+        d.as_object_mut()["removed"] = remove_flag;
+        if (!remove_flag) d.as_object_mut()["version"] = ver;
+        return CommandResult::success(ctx.cmd, std::move(d));
+    }
     ScopedFileLock lock;
     std::string lerr;
     ensure_gdignore(ctx.project_root / ".godot_pm");
     if (!ctx.already_locked && !lock.lock(ctx.project_root / ".godot_pm" / "project.lock", lerr)) {
         return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", lerr);
     }
-    JsonValue m;
-    std::string err;
     if (!load_and_parse_json_file(ctx.project_root / "godot.json", m, err)) {
         return CommandResult::fail(ctx.cmd, 2, "ERR_MANIFEST_INVALID", err);
+    }
+    if (!m.is_object()) {
+        return CommandResult::fail(ctx.cmd, 2, "ERR_MANIFEST_INVALID", "godot.json root must be an object");
     }
     if (!m.contains("overrides") || !m.at_or_null("overrides").is_object()) {
         m.as_object_mut()["overrides"] = JsonValue::object();
@@ -233,8 +286,14 @@ CommandResult cmd_search(const RequestContext& ctx) {
     if (!load_and_parse_json_file(ctx.project_root / "godot.json", manifest, err)) {
         return CommandResult::fail(ctx.cmd, 2, "ERR_MANIFEST_INVALID", err);
     }
-    if (!manifest.at_or_null("registries").contains(alias)) {
+    if (!manifest.is_object() || !manifest.contains("registries") || !manifest.at_or_null("registries").is_object() ||
+        !manifest.at_or_null("registries").contains(alias)) {
         return CommandResult::fail(ctx.cmd, 2, "ERR_MANIFEST_INVALID", "Unknown registry alias: " + alias);
+    }
+    std::string reg_url = manifest.at_or_null("registries").get_string(alias);
+    if (ctx.offline && extract_scheme_lower(reg_url) != "file") {
+        return CommandResult::fail(ctx.cmd, 4, "ERR_NETWORK_TIMEOUT",
+            "Offline mode enabled; cannot query remote registry: " + reg_url);
     }
     GdpmRcConfig rc = GdpmRcConfig::load(ctx.project_root);
     std::map<std::string, std::string> shdrs = {{"Accept", "application/json"}};
@@ -242,10 +301,9 @@ CommandResult cmd_search(const RequestContext& ctx) {
         shdrs["Authorization"] = "Bearer " + it->second;
     }
     std::string ca_b = rc.registry_ca_bundles.count(alias) ? rc.registry_ca_bundles[alias] : "";
-    std::string reg_url = manifest.at_or_null("registries").get_string(alias);
+    std::string http_cache = ctx.offline ? "" : (ctx.project_root / ".godot_pm" / "http_cache").string();
     auto resp = http_get(
-        reg_url, shdrs, "", rc.mirrors, rc.request_timeout_sec, ca_b, rc.max_retries,
-        (ctx.project_root / ".godot_pm" / "http_cache").string()
+        reg_url, shdrs, "", rc.mirrors, rc.request_timeout_sec, ca_b, rc.max_retries, http_cache
     );
     std::string ec_str, emsg;
     if (map_http_response_error(resp, "registry " + reg_url, ec_str, emsg)) {
@@ -255,6 +313,9 @@ CommandResult cmd_search(const RequestContext& ctx) {
     try { idx = parse_json(resp.body); }
     catch (...) {
         return CommandResult::fail(ctx.cmd, 4, "ERR_SCHEMA_INVALID", "Invalid JSON from registry: " + reg_url);
+    }
+    if (!idx.is_object() || !idx.contains("packages") || !idx.at_or_null("packages").is_object()) {
+        return CommandResult::fail(ctx.cmd, 4, "ERR_SCHEMA_INVALID", "Invalid registry index schema: " + reg_url);
     }
     std::vector<JsonValue> matched;
     for (const auto& [pname, pinfo] : idx.at_or_null("packages").as_object()) {
@@ -325,7 +386,8 @@ CommandResult cmd_list_or_inspect(const RequestContext& ctx) {
         for (const auto& [k, _] : pkg_map) pkg_keys.push_back(k);
         int64_t total_count = static_cast<int64_t>(pkg_keys.size());
         int64_t start_index = std::min<int64_t>(cursor, total_count);
-        int64_t end_index = std::min<int64_t>(start_index + limit, total_count);
+        int64_t remaining = total_count - start_index;
+        int64_t end_index = start_index + std::min<int64_t>(limit, remaining);
         JsonValue paged_pkgs = JsonValue::object();
         for (int64_t idx_item = start_index; idx_item < end_index; ++idx_item) {
             const std::string& key = pkg_keys[static_cast<size_t>(idx_item)];
@@ -345,7 +407,7 @@ CommandResult cmd_list_or_inspect(const RequestContext& ctx) {
 CommandResult cmd_remove(const RequestContext& ctx) {
     std::string pkg = ctx.req.get_string("pkg", "");
     if (!is_valid_pkg_id(pkg)) return CommandResult::fail(ctx.cmd, 2, "ERR_INVALID_ARGS", "Invalid package id");
-    if (pkg == "gdpm" && ctx.req.get_bool("is_editor", false)) {
+    if (pkg == "gdpm" && (ctx.req.get_bool("is_editor", false) || read_live_editor_pid(ctx.project_root) > 0)) {
         return CommandResult::fail(ctx.cmd, 6, "ERR_SELF_UPDATE_IN_EDITOR", "Cannot remove gdpm while running inside Godot Editor");
     }
     ScopedFileLock lock;
@@ -384,59 +446,85 @@ CommandResult cmd_remove(const RequestContext& ctx) {
     }
     if (in_deps) manifest.as_object_mut()["dependencies"].as_object_mut().erase(pkg);
     if (in_dev_deps) manifest.as_object_mut()["dev_dependencies"].as_object_mut().erase(pkg);
-    std::string rerr;
-    if (!safe_remove_path(pkg_dir, rerr)) {
-        return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", rerr);
-    }
+    std::string updated_manifest_hash = compute_manifest_hash(manifest);
     std::string ir_rel = manifest.get_string("install_root", "res://addons");
     if (!ir_rel.empty() && ir_rel.back() == '/') ir_rel.pop_back();
-    sync_project_godot_plugin(ctx.project_root, ir_rel + "/" + pkg + "/plugin.cfg", false);
+    std::string rerr;
     if (!write_file_atomic(ctx.project_root / "godot.json", dump_json(manifest), rerr)) {
         return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", rerr);
     }
-    std::string updated_manifest_hash = compute_manifest_hash(manifest);
+    JsonValue ejected_doc = JsonValue::object();
+    std::string eject_raw;
+    if (read_file_text(ctx.project_root / ".godot_pm" / "ejected.json", eject_raw)) {
+        try {
+            JsonValue parsed_ej = parse_json(eject_raw);
+            if (parsed_ej.is_object()) ejected_doc = std::move(parsed_ej);
+        } catch (...) {}
+    }
+    std::set<std::string> keep_pkgs;
     std::string lock_raw;
     if (read_file_text(ctx.project_root / "godot-lock.json", lock_raw)) {
         try {
             JsonValue lock_doc = parse_json(lock_raw);
-            lock_doc.as_object_mut()["manifest_hash"] = updated_manifest_hash;
-            if (lock_doc.contains("root_dependencies") && lock_doc.at_or_null("root_dependencies").is_object()) {
-                lock_doc.as_object_mut()["root_dependencies"].as_object_mut().erase(pkg);
+            if (lock_doc.is_object()) {
+                lock_doc.as_object_mut()["manifest_hash"] = updated_manifest_hash;
+                if (lock_doc.contains("root_dependencies") && lock_doc.at_or_null("root_dependencies").is_object()) {
+                    lock_doc.as_object_mut()["root_dependencies"].as_object_mut().erase(pkg);
+                }
+                if (lock_doc.contains("packages") && lock_doc.at_or_null("packages").is_object()) {
+                    const auto& lpkgs = lock_doc.at_or_null("packages").as_object();
+                    std::vector<std::string> queue;
+                    for (const char* field : {"dependencies", "dev_dependencies"}) {
+                        if (manifest.contains(field) && manifest.at_or_null(field).is_object()) {
+                            for (const auto& [dk, _] : manifest.at_or_null(field).as_object()) {
+                                if (keep_pkgs.insert(dk).second) queue.push_back(dk);
+                            }
+                        }
+                    }
+                    for (size_t qi = 0; qi < queue.size(); ++qi) {
+                        auto it = lpkgs.find(queue[qi]);
+                        if (it == lpkgs.end() || !it->second.is_object()) continue;
+                        if (it->second.contains("dependencies") && it->second.at_or_null("dependencies").is_object()) {
+                            for (const auto& [ck, _] : it->second.at_or_null("dependencies").as_object()) {
+                                if (keep_pkgs.insert(ck).second) queue.push_back(ck);
+                            }
+                        }
+                    }
+                    std::vector<std::string> to_prune;
+                    for (const auto& [lk, _] : lpkgs) {
+                        if (!keep_pkgs.count(lk)) to_prune.push_back(lk);
+                    }
+                    for (const auto& old_pkg : to_prune) {
+                        lock_doc.as_object_mut()["packages"].as_object_mut().erase(old_pkg);
+                        if (is_valid_pkg_id(old_pkg) && old_pkg != "gdpm" && !ejected_doc.contains(old_pkg)) {
+                            safe_remove_path(install_root / old_pkg, rerr);
+                            sync_project_godot_plugin(ctx.project_root, ir_rel + "/" + old_pkg + "/plugin.cfg", false);
+                        }
+                    }
+                }
+                write_file_atomic(ctx.project_root / "godot-lock.json", dump_json(lock_doc, 2, true), rerr);
             }
-            if (lock_doc.contains("packages") && lock_doc.at_or_null("packages").is_object()) {
-                lock_doc.as_object_mut()["packages"].as_object_mut().erase(pkg);
-            }
-            write_file_atomic(ctx.project_root / "godot-lock.json", dump_json(lock_doc, 2, true), rerr);
         } catch (...) {}
+    }
+    if (!keep_pkgs.count(pkg)) {
+        if (!safe_remove_path(pkg_dir, rerr)) {
+            return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", rerr);
+        }
+        sync_project_godot_plugin(ctx.project_root, ir_rel + "/" + pkg + "/plugin.cfg", false);
     }
     std::string state_raw;
     if (read_file_text(ctx.project_root / ".godot_pm" / "install-state.json", state_raw)) {
-        try {
-            JsonValue state_doc = parse_json(state_raw);
-            state_doc.as_object_mut()["manifest_hash"] = updated_manifest_hash;
-            if (state_doc.contains("managed_packages") && state_doc.at_or_null("managed_packages").is_array()) {
-                JsonValue filtered = JsonValue::array();
-                for (const auto& mp : state_doc.at_or_null("managed_packages").as_array()) {
-                    if (mp.as_string() != pkg) filtered.as_array_mut().push_back(mp);
-                }
-                state_doc.as_object_mut()["managed_packages"] = std::move(filtered);
-            }
-            write_file_atomic(ctx.project_root / ".godot_pm" / "install-state.json", dump_json(state_doc), rerr);
-        } catch (...) {}
+        std::string rm_err;
+        safe_remove_path(ctx.project_root / ".godot_pm" / "install-state.json", rm_err);
     }
-    std::string eject_raw;
-    if (read_file_text(ctx.project_root / ".godot_pm" / "ejected.json", eject_raw)) {
-        try {
-            JsonValue eject_doc = parse_json(eject_raw);
-            if (eject_doc.is_object() && eject_doc.contains(pkg)) {
-                eject_doc.as_object_mut().erase(pkg);
-                write_file_atomic(ctx.project_root / ".godot_pm" / "ejected.json", dump_json(eject_doc), rerr);
-            }
-        } catch (...) {}
+    if (ejected_doc.contains(pkg) && !keep_pkgs.count(pkg)) {
+        ejected_doc.as_object_mut().erase(pkg);
+        write_file_atomic(ctx.project_root / ".godot_pm" / "ejected.json", dump_json(ejected_doc), rerr);
     }
     emit_editor_reload_signal(ctx.project_root, ctx.cmd, updated_manifest_hash);
     JsonValue d = JsonValue::object();
     d.as_object_mut()["removed"] = pkg;
+    d.as_object_mut()["kept_shared"] = (keep_pkgs.count(pkg) > 0);
     return CommandResult::success(ctx.cmd, std::move(d));
 }
 
@@ -458,10 +546,17 @@ CommandResult cmd_add(const RequestContext& ctx) {
     if (!local_p.empty()) {
         dep_source = "local";
         auto at_pos = spec_str.find('@');
-        pkg_id = (at_pos != std::string::npos) ? spec_str.substr(0, at_pos) : spec_str;
+        std::string head = (at_pos != std::string::npos) ? spec_str.substr(0, at_pos) : spec_str;
+        pkg_id = !explicit_name.empty() ? explicit_name : head;
+        while (!resolved_local_path.empty() && (resolved_local_path.back() == '/' || resolved_local_path.back() == '\\')) {
+            resolved_local_path.pop_back();
+        }
     } else if (spec_str.rfind("local:", 0) == 0) {
         dep_source = "local";
         resolved_local_path = spec_str.substr(6);
+        while (!resolved_local_path.empty() && (resolved_local_path.back() == '/' || resolved_local_path.back() == '\\')) {
+            resolved_local_path.pop_back();
+        }
         pkg_id = !explicit_name.empty() ? explicit_name : sanitize_pkg_slug(fs::path(resolved_local_path).filename().string());
     } else if (spec_str.rfind("assetlib:", 0) == 0) {
         dep_source = "assetlib";
@@ -480,10 +575,10 @@ CommandResult cmd_add(const RequestContext& ctx) {
         std::string body = spec_str.substr(9);
         auto at_pos = body.find('@');
         if (at_pos != std::string::npos) {
-            pkg_id = body.substr(0, at_pos);
+            pkg_id = !explicit_name.empty() ? explicit_name : body.substr(0, at_pos);
             ver_range = body.substr(at_pos + 1);
         } else {
-            pkg_id = body;
+            pkg_id = !explicit_name.empty() ? explicit_name : body;
         }
     } else {
         auto at_pos = spec_str.find('@');
@@ -503,11 +598,23 @@ CommandResult cmd_add(const RequestContext& ctx) {
         ver_range = ver_range.substr(1);
     }
     if (!is_valid_pkg_id(pkg_id)) return CommandResult::fail(ctx.cmd, 2, "ERR_INVALID_ARGS", "Invalid package id: " + pkg_id);
+    if (dep_source != "local" && !SemVerRange::parse(ver_range)) {
+        return CommandResult::fail(ctx.cmd, 2, "ERR_INVALID_ARGS", "Invalid SemVer range: " + ver_range);
+    }
     std::string target_field = is_dev ? "dev_dependencies" : "dependencies";
+    std::string opposite_field = is_dev ? "dependencies" : "dev_dependencies";
     if (ctx.dry_run) {
         std::string mraw;
         if (!read_file_text(ctx.project_root / "godot.json", mraw)) {
             return CommandResult::fail(ctx.cmd, 2, "ERR_MANIFEST_INVALID", "godot.json not found");
+        }
+        try {
+            JsonValue parsed = parse_json(mraw);
+            if (!parsed.is_object()) {
+                return CommandResult::fail(ctx.cmd, 2, "ERR_MANIFEST_INVALID", "godot.json root must be an object");
+            }
+        } catch (const std::exception& e) {
+            return CommandResult::fail(ctx.cmd, 2, "ERR_MANIFEST_INVALID", std::string("Invalid godot.json: ") + e.what());
         }
         JsonValue d = JsonValue::object();
         d.as_object_mut()["dry_run"] = true;
@@ -538,8 +645,14 @@ CommandResult cmd_add(const RequestContext& ctx) {
     catch (const std::exception& e) {
         return CommandResult::fail(ctx.cmd, 2, "ERR_MANIFEST_INVALID", std::string("Invalid godot.json: ") + e.what());
     }
+    if (!manifest.is_object()) {
+        return CommandResult::fail(ctx.cmd, 2, "ERR_MANIFEST_INVALID", "godot.json root must be an object");
+    }
     if (!manifest.contains(target_field) || !manifest.at_or_null(target_field).is_object()) {
         manifest.as_object_mut()[target_field] = JsonValue::object();
+    }
+    if (manifest.contains(opposite_field) && manifest.at_or_null(opposite_field).is_object()) {
+        manifest.as_object_mut()[opposite_field].as_object_mut().erase(pkg_id);
     }
     JsonValue dep = JsonValue::object();
     if (dep_source == "local") {
@@ -570,15 +683,13 @@ CommandResult cmd_add(const RequestContext& ctx) {
     }
     JsonValue inst_req = ctx.req;
     inst_req.as_object_mut()["command"] = std::string("install");
-    RequestContext inst_ctx = ctx;
-    inst_ctx.cmd = "install";
-    inst_ctx.already_locked = true;
     auto res = cmd_install_or_plan(RequestContext{
         inst_req, "install", ctx.project_root, ctx.store_override,
         ctx.host_godot_version, ctx.host_engine_flavor,
         ctx.offline, false, ctx.production, ctx.force, true,
         ctx.progress_cb, ctx.progress_ud, ctx.engine
     });
+    res.command = ctx.cmd;
     if (!res.ok) {
         std::string rb_err;
         write_file_atomic(ctx.project_root / "godot.json", mraw, rb_err);
@@ -597,16 +708,20 @@ CommandResult cmd_outdated(const RequestContext& ctx) {
     JsonValue lock = JsonValue::object();
     std::string lraw;
     if (read_file_text(ctx.project_root / "godot-lock.json", lraw)) {
-        try { lock = parse_json(lraw); } catch (...) {}
+        try {
+            JsonValue parsed_lock = parse_json(lraw);
+            if (parsed_lock.is_object()) lock = std::move(parsed_lock);
+        } catch (...) {}
     }
     GdpmRcConfig rc = GdpmRcConfig::load(ctx.project_root);
+    std::string http_cache = ctx.offline ? "" : (ctx.project_root / ".godot_pm" / "http_cache").string();
     FlatResolver resolver(
         ctx.host_godot_version, ctx.host_engine_flavor,
         rc.mirrors, rc.github_token, rc.registry_tokens,
         rc.request_timeout_sec, rc.registry_ca_bundles, rc.max_retries,
-        (ctx.project_root / ".godot_pm" / "http_cache").string()
+        http_cache
     );
-    auto latest_res = resolver.resolve(ctx.project_root, manifest, JsonValue::object(), false, ctx.offline);
+    auto latest_res = resolver.resolve(ctx.project_root, manifest, lock, false, ctx.offline);
     if (!latest_res.ok) {
         return CommandResult::fail(ctx.cmd, latest_res.exit_code, latest_res.error_code, latest_res.error_message);
     }

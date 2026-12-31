@@ -17,6 +17,7 @@
 #endif
 
 #if !defined(_WIN32)
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -59,17 +60,21 @@ public:
         (void)err_out;
         return true;
 #elif !defined(_WIN32)
-        fd_ = ::open(path_.c_str(), O_CREAT | O_RDWR, 0600);
+        fd_ = ::open(path_.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
         if (fd_ < 0) { err_out = "Cannot open lock file: " + path_; return false; }
-        if (::flock(fd_, LOCK_EX) != 0) {
+        int rc = 0;
+        do {
+            rc = ::flock(fd_, LOCK_EX);
+        } while (rc != 0 && errno == EINTR);
+        if (rc != 0) {
             ::close(fd_); fd_ = -1;
             err_out = "flock failed on: " + path_;
             return false;
         }
         return true;
 #else
-        handle_ = ::CreateFileA(
-            path_.c_str(),
+        handle_ = ::CreateFileW(
+            lock_path.c_str(),
             GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             nullptr,
@@ -122,7 +127,12 @@ inline unsigned long current_process_id() {
 inline bool safe_remove_path(const fs::path& target, std::string& err_out) {
     std::error_code ec;
     auto st = fs::symlink_status(target, ec);
-    if (ec || !fs::exists(st)) return true;
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory) return true;
+        err_out = "Failed inspecting path: " + target.string() + " (" + ec.message() + ")";
+        return false;
+    }
+    if (!fs::exists(st)) return true;
 
     if (fs::is_symlink(st)) {
         fs::remove(target, ec);
@@ -131,6 +141,9 @@ inline bool safe_remove_path(const fs::path& target, std::string& err_out) {
     }
 
     if (fs::is_directory(st)) {
+#if !defined(_WIN32)
+        ::chmod(target.c_str(), 0700);
+#endif
         fs::directory_iterator it(target, ec);
         if (ec) { err_out = "Directory open failed: " + target.string(); return false; }
         fs::directory_iterator end;
@@ -155,6 +168,69 @@ inline uint64_t next_tmp_seq() {
     return seq.fetch_add(1, std::memory_order_relaxed);
 }
 
+inline bool write_bytes_exclusive_sync(
+    const fs::path& tmp,
+    const uint8_t* data,
+    size_t size,
+    uint32_t posix_mode,
+    std::string& err_out
+) {
+#if !defined(_WIN32)
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, posix_mode);
+    if (fd < 0) {
+        err_out = "Cannot create exclusive temp file: " + tmp.string();
+        return false;
+    }
+    size_t written = 0;
+    while (written < size) {
+        ssize_t n = ::write(fd, data + written, size - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            std::error_code rm_ec;
+            fs::remove(tmp, rm_ec);
+            err_out = "Write failed: " + tmp.string();
+            return false;
+        }
+        written += static_cast<size_t>(n);
+    }
+    bool sync_ok = true;
+#if !defined(__EMSCRIPTEN__)
+    sync_ok = (::fsync(fd) == 0);
+#endif
+    int close_rc = ::close(fd);
+    if (!sync_ok || close_rc != 0) {
+        std::error_code rm_ec;
+        fs::remove(tmp, rm_ec);
+        err_out = "Sync/close failed: " + tmp.string();
+        return false;
+    }
+    return true;
+#else
+    (void)posix_mode;
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    if (!f) { err_out = "Cannot write temp file: " + tmp.string(); return false; }
+    if (size > 0) {
+        f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+    }
+    f.flush();
+    if (!f) {
+        std::error_code rm_ec;
+        fs::remove(tmp, rm_ec);
+        err_out = "Write failed: " + tmp.string();
+        return false;
+    }
+    f.close();
+    if (f.fail()) {
+        std::error_code rm_ec;
+        fs::remove(tmp, rm_ec);
+        err_out = "Close failed: " + tmp.string();
+        return false;
+    }
+    return true;
+#endif
+}
+
 inline bool write_file_atomic(const fs::path& target, const std::string& content, std::string& err_out) {
     std::error_code ec;
     if (!target.parent_path().empty()) {
@@ -162,24 +238,8 @@ inline bool write_file_atomic(const fs::path& target, const std::string& content
     }
     fs::path tmp = target;
     tmp += ".tmp." + std::to_string(current_process_id()) + "." + std::to_string(next_tmp_seq());
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) { err_out = "Cannot write temp file: " + tmp.string(); return false; }
-        f.write(content.data(), static_cast<std::streamsize>(content.size()));
-        f.flush();
-        if (!f) {
-            std::error_code rm_ec;
-            fs::remove(tmp, rm_ec);
-            err_out = "Write failed: " + tmp.string();
-            return false;
-        }
-        f.close();
-        if (f.fail()) {
-            std::error_code rm_ec;
-            fs::remove(tmp, rm_ec);
-            err_out = "Close failed: " + tmp.string();
-            return false;
-        }
+    if (!write_bytes_exclusive_sync(tmp, reinterpret_cast<const uint8_t*>(content.data()), content.size(), 0644, err_out)) {
+        return false;
     }
     fs::rename(tmp, target, ec);
     if (ec) {
@@ -209,6 +269,15 @@ inline void ensure_gdignore(const fs::path& dir) {
     }
 }
 
+inline bool is_safe_backup_pkg_name(const std::string& pkg) {
+    if (pkg.empty() || pkg.size() > 64) return false;
+    if (!((pkg[0] >= 'a' && pkg[0] <= 'z') || (pkg[0] >= '0' && pkg[0] <= '9'))) return false;
+    for (char ch : pkg) {
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-')) return false;
+    }
+    return true;
+}
+
 inline void run_startup_crash_recovery(const fs::path& project_root, const fs::path& install_root, std::vector<std::string>& warnings) {
     std::error_code ec;
     fs::path backup_dir = project_root / ".godot_pm" / "backup";
@@ -217,8 +286,19 @@ inline void run_startup_crash_recovery(const fs::path& project_root, const fs::p
     if (fs::exists(backup_dir, ec) && fs::is_directory(backup_dir, ec)) {
         for (const auto& entry : fs::directory_iterator(backup_dir, ec)) {
             std::string fname = entry.path().filename().string();
+            std::string pkg = fname;
             auto sep = fname.rfind("_nonce_");
-            std::string pkg = (sep != std::string::npos) ? fname.substr(0, sep) : fname;
+            if (sep != std::string::npos) {
+                pkg = fname.substr(0, sep);
+            } else if (fname.size() > 13 && fname.compare(fname.size() - 13, 13, "_eject_backup") == 0) {
+                pkg = fname.substr(0, fname.size() - 13);
+            } else if (fname.size() > 13 && fname.compare(fname.size() - 13, 13, "_deref_backup") == 0) {
+                pkg = fname.substr(0, fname.size() - 13);
+            }
+            if (!is_safe_backup_pkg_name(pkg)) {
+                warnings.push_back("Crash recovery: skipped unsafe backup entry '" + fname + "'.");
+                continue;
+            }
             fs::path dest = install_root / pkg;
             if (!fs::exists(fs::symlink_status(dest, ec))) {
                 fs::rename(entry.path(), dest, ec);
@@ -242,9 +322,17 @@ inline void run_startup_crash_recovery(const fs::path& project_root, const fs::p
 inline bool is_store_permission_safe(const fs::path& store_root, std::string& err_out) {
 #if !defined(_WIN32)
     struct stat st{};
-    if (::stat(store_root.c_str(), &st) == 0) {
-        if ((st.st_mode & 0002) != 0) {
-            err_out = "Store directory is world-writable (unsafe permissions): " + store_root.string();
+    if (::lstat(store_root.c_str(), &st) == 0) {
+        if (S_ISLNK(st.st_mode)) {
+            err_out = "Store directory must not be a symlink: " + store_root.string();
+            return false;
+        }
+        if (st.st_uid != ::geteuid()) {
+            err_out = "Store directory is not owned by the current user: " + store_root.string();
+            return false;
+        }
+        if ((st.st_mode & 0022) != 0) {
+            err_out = "Store directory is group- or world-writable (unsafe permissions): " + store_root.string();
             return false;
         }
     }
@@ -269,7 +357,10 @@ inline bool cas_ingest_bytes(
     fs::path dst = cas_blob_path(store_root, out_sha256);
     if (dst.empty()) { err_out = "Invalid CAS hash"; return false; }
     std::error_code ec;
-    if (fs::exists(dst, ec)) return true;
+    if (fs::exists(dst, ec)) {
+        fs::last_write_time(dst, fs::file_time_type::clock::now(), ec);
+        return true;
+    }
 
     fs::create_directories(store_root / "tmp", ec);
     fs::create_directories(dst.parent_path(), ec);
@@ -278,27 +369,12 @@ inline bool cas_ingest_bytes(
     ::chmod(store_root.c_str(), 0700);
 #endif
     fs::path tmp = store_root / "tmp" / (out_sha256 + ".tmp." + std::to_string(current_process_id()) + "." + std::to_string(next_tmp_seq()));
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) { err_out = "Cannot write CAS temp blob"; return false; }
-        f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-        f.flush();
-        if (!f) {
-            std::error_code rm_ec;
-            fs::remove(tmp, rm_ec);
-            err_out = "Failed writing CAS temp blob";
-            return false;
-        }
-        f.close();
-        if (f.fail()) {
-            std::error_code rm_ec;
-            fs::remove(tmp, rm_ec);
-            err_out = "Failed closing CAS temp blob";
-            return false;
-        }
+    if (!write_bytes_exclusive_sync(tmp, data.data(), data.size(), 0444, err_out)) {
+        return false;
     }
-#if !defined(_WIN32)
-    ::chmod(tmp.c_str(), 0444);
+#if defined(_WIN32)
+    std::error_code perm_ec;
+    fs::permissions(tmp, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove, perm_ec);
 #endif
     fs::rename(tmp, dst, ec);
     if (ec) {
@@ -320,8 +396,18 @@ inline bool materialize_blob(
     std::string& err_out
 ) {
     std::error_code ec;
-    fs::create_directories(dst_file.parent_path(), ec);
+    if (!dst_file.parent_path().empty()) {
+        fs::create_directories(dst_file.parent_path(), ec);
+        if (ec) {
+            err_out = "Failed creating destination directory: " + ec.message();
+            return false;
+        }
+    }
     if (fs::exists(fs::symlink_status(dst_file, ec))) {
+#if defined(_WIN32)
+        std::error_code perm_ec;
+        fs::permissions(dst_file, fs::perms::owner_write, fs::perm_options::add, perm_ec);
+#endif
         fs::remove(dst_file, ec);
     }
 
@@ -332,9 +418,9 @@ inline bool materialize_blob(
             return true;
         }
 #elif defined(__linux__) && defined(FICLONE)
-        int src_fd = ::open(src_blob.c_str(), O_RDONLY);
+        int src_fd = ::open(src_blob.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (src_fd >= 0) {
-            int dst_fd = ::open(dst_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            int dst_fd = ::open(dst_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0444);
             if (dst_fd >= 0) {
                 int rc = ::ioctl(dst_fd, FICLONE, src_fd);
                 ::close(dst_fd);
@@ -377,7 +463,7 @@ inline bool materialize_blob(
         ok = try_clone();
         if (!ok) { err_out = "Reflink clone unsupported on this volume"; return false; }
     } else if (method == "hardlink") {
-        ok = try_hardlink();
+        ok = executable ? (try_clone() || do_copy()) : try_hardlink();
         if (!ok) { err_out = "Hardlink unsupported on this volume"; return false; }
     } else if (method == "copy") {
         ok = do_copy();
@@ -414,7 +500,7 @@ inline bool materialize_tree_clone(
         for (const auto& [rel, bsha] : rel_to_blob_sha) {
             std::string used;
             bool is_exec = exec_rels.count(rel) > 0;
-            if (!materialize_blob(cas_blob_path(store_root, bsha), tmp_tree / rel, "auto", is_exec, used, err_out)) {
+            if (!materialize_blob(cas_blob_path(store_root, bsha), tmp_tree / rel, "clone", is_exec, used, err_out)) {
                 safe_remove_path(tmp_tree, rerr);
                 return false;
             }

@@ -27,11 +27,89 @@ std::string build_remove_plan_hash(
     return "sha256:" + sha256_string(dump_json_compact(hash_input));
 }
 
+std::string compute_local_dir_digest(const fs::path& dir) {
+    std::error_code ec;
+    if (!fs::exists(dir, ec)) return "missing";
+    std::vector<std::string> entries;
+    for (const auto& e : fs::recursive_directory_iterator(dir, ec)) {
+        std::error_code st_ec;
+        auto st = fs::symlink_status(e.path(), st_ec);
+        if (st_ec) continue;
+        std::string rel = fs::relative(e.path(), dir, st_ec).generic_string();
+        if (st_ec) continue;
+        if (fs::is_regular_file(st)) {
+            bool ok_sha = false;
+            std::string h = sha256_file(e.path().string(), &ok_sha);
+            entries.push_back("F:" + rel + ":" + std::to_string(fs::file_size(e.path(), st_ec)) + ":" + (ok_sha ? h : "err"));
+        } else if (fs::is_symlink(st)) {
+            entries.push_back("L:" + rel + ":" + fs::read_symlink(e.path(), st_ec).generic_string());
+        }
+    }
+    std::sort(entries.begin(), entries.end());
+    std::string combined;
+    for (const auto& line : entries) {
+        combined += line;
+        combined.push_back('\n');
+    }
+    return sha256_string(combined);
+}
+
+std::string sanitize_version_filename(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char ch : raw) {
+        if (std::isalnum(ch) || ch == '.' || ch == '_' || ch == '-' || ch == '+') {
+            out.push_back(static_cast<char>(ch));
+        } else {
+            out.push_back('_');
+        }
+    }
+    size_t pos = 0;
+    while ((pos = out.find("..", pos)) != std::string::npos) {
+        out.replace(pos, 2, "__");
+        pos += 2;
+    }
+    if (out.empty()) out = "0.0.0";
+    return out;
+}
+
+bool paths_overlap(const fs::path& a_in, const fs::path& b_in) {
+    std::error_code ec;
+    fs::path a = fs::weakly_canonical(a_in, ec);
+    if (ec) a = a_in.lexically_normal();
+    ec.clear();
+    fs::path b_parent = fs::weakly_canonical(b_in.parent_path(), ec);
+    if (ec) b_parent = b_in.parent_path().lexically_normal();
+    fs::path b = (b_parent / b_in.filename()).lexically_normal();
+    std::vector<std::string> ap, bp;
+    for (const auto& p : a) {
+        std::string s = p.string();
+        if (!s.empty()) ap.push_back(s);
+    }
+    for (const auto& p : b) {
+        std::string s = p.string();
+        if (!s.empty()) bp.push_back(s);
+    }
+    size_t n = std::min(ap.size(), bp.size());
+    if (n == 0) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (ap[i] != bp[i]) return false;
+    }
+    return true;
+}
+
+bool is_github_token_host(const std::string& url) {
+    if (extract_scheme_lower(url) != "https") return false;
+    std::string host = extract_host_only(url);
+    return host == "github.com" || host == "api.github.com" || host == "codeload.github.com";
+}
+
 std::string build_install_plan_hash(
     const JsonValue& plan,
     const RequestContext& ctx,
     const std::string& plan_mode,
-    const JsonValue& ejected
+    const JsonValue& ejected,
+    const std::map<std::string, ResolvedPackage>& packages
 ) {
     JsonValue hash_input = plan;
     hash_input.as_object_mut()["plan_mode"] = plan_mode;
@@ -39,6 +117,27 @@ std::string build_install_plan_hash(
     hash_input.as_object_mut()["ejected_sha256"] = sha256_string(dump_json_compact(ejected));
     hash_input.as_object_mut()["host_godot_version"] = ctx.host_godot_version;
     hash_input.as_object_mut()["host_engine_flavor"] = ctx.host_engine_flavor;
+    JsonValue fp = JsonValue::object();
+    for (const auto& [pid, rp] : packages) {
+        if (ctx.production && rp.is_dev) continue;
+        JsonValue item = JsonValue::object();
+        item.as_object_mut()["source"] = rp.source;
+        item.as_object_mut()["version"] = rp.version;
+        item.as_object_mut()["download_url"] = rp.download_url;
+        item.as_object_mut()["archive_sha256"] = rp.archive_sha256;
+        item.as_object_mut()["subfolder"] = rp.subfolder;
+        JsonValue ex = JsonValue::array();
+        for (const auto& pat : rp.exclude) ex.as_array_mut().push_back(pat);
+        item.as_object_mut()["exclude"] = std::move(ex);
+        item.as_object_mut()["strip_single_root"] = rp.strip_single_root;
+        if (rp.source == "local") {
+            item.as_object_mut()["local_path"] = rp.local_path;
+            item.as_object_mut()["link"] = rp.link;
+            item.as_object_mut()["local_digest"] = compute_local_dir_digest(rp.abs_local_path);
+        }
+        fp.as_object_mut()[pid] = std::move(item);
+    }
+    hash_input.as_object_mut()["package_fingerprints"] = std::move(fp);
     return "sha256:" + sha256_string(dump_json_compact(hash_input));
 }
 
@@ -114,7 +213,10 @@ CommandResult cmd_install_or_plan(const RequestContext& ctx) {
         JsonValue ejected = JsonValue::object();
         std::string eraw;
         if (read_file_text(ctx.project_root / ".godot_pm" / "ejected.json", eraw)) {
-            try { ejected = parse_json(eraw); } catch (...) {}
+            try {
+                JsonValue parsed_ej = parse_json(eraw);
+                if (parsed_ej.is_object()) ejected = std::move(parsed_ej);
+            } catch (...) {}
         }
         std::error_code rec;
         JsonValue plan_ops = JsonValue::array();
@@ -149,7 +251,9 @@ CommandResult cmd_install_or_plan(const RequestContext& ctx) {
 
     ScopedFileLock proj_lock;
     std::string lerr;
-    ensure_gdignore(ctx.project_root / ".godot_pm");
+    if (!is_plan) {
+        ensure_gdignore(ctx.project_root / ".godot_pm");
+    }
     if (!is_plan && !ctx.already_locked) {
         if (!proj_lock.lock(ctx.project_root / ".godot_pm" / "project.lock", lerr)) {
             return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", lerr);
@@ -170,12 +274,25 @@ CommandResult cmd_install_or_plan(const RequestContext& ctx) {
     bool has_lock = false;
     std::string lraw;
     if (read_file_text(ctx.project_root / "godot-lock.json", lraw)) {
-        try { existing_lock = parse_json(lraw); has_lock = true; } catch (...) {}
+        try {
+            JsonValue parsed_lock = parse_json(lraw);
+            if (!parsed_lock.is_object()) {
+                return CommandResult::fail(ctx.cmd, 2, "ERR_LOCKFILE_UNSUPPORTED", "Invalid lockfile: root must be a JSON object");
+            }
+            existing_lock = std::move(parsed_lock);
+            has_lock = true;
+        } catch (const std::exception& e) {
+            return CommandResult::fail(ctx.cmd, 2, "ERR_LOCKFILE_UNSUPPORTED", std::string("Invalid godot-lock.json: ") + e.what());
+        }
     }
-    if (has_lock && existing_lock.get_int("lockfile_version", 1) > 1) {
-        return CommandResult::fail(ctx.cmd, 2, "ERR_LOCKFILE_UNSUPPORTED",
-            "Unsupported lockfile_version=" + std::to_string(existing_lock.get_int("lockfile_version")) + "; upgrade gdpm");
+    if (has_lock && existing_lock.contains("lockfile_version")) {
+        const auto& lv = existing_lock.at_or_null("lockfile_version");
+        if (!lv.is_exact_integer() || lv.as_int() != 1) {
+            return CommandResult::fail(ctx.cmd, 2, "ERR_LOCKFILE_UNSUPPORTED",
+                "Unsupported lockfile_version=" + dump_json_compact(lv) + "; expected integer 1");
+        }
     }
+    std::string existing_lock_sha = has_lock ? sha256_string(lraw) : "";
 
     if (is_ci) {
         if (!has_lock) {
@@ -192,27 +309,41 @@ CommandResult cmd_install_or_plan(const RequestContext& ctx) {
     JsonValue ejected = JsonValue::object();
     std::string eraw;
     if (read_file_text(ctx.project_root / ".godot_pm" / "ejected.json", eraw)) {
-        try { ejected = parse_json(eraw); } catch (...) {}
+        try {
+            JsonValue parsed_ej = parse_json(eraw);
+            if (parsed_ej.is_object()) ejected = std::move(parsed_ej);
+        } catch (...) {}
     }
     JsonValue prev_state = JsonValue::object();
     std::string sraw;
     bool has_prev_state = false;
     if (read_file_text(ctx.project_root / ".godot_pm" / "install-state.json", sraw)) {
-        try { prev_state = parse_json(sraw); has_prev_state = true; } catch (...) {}
+        try {
+            JsonValue parsed_st = parse_json(sraw);
+            if (parsed_st.is_object()) {
+                prev_state = std::move(parsed_st);
+                has_prev_state = true;
+            }
+        } catch (...) {}
     }
 
     if (!is_plan && !is_update && !ctx.force && expected_plan_hash.empty() &&
         warnings.empty() && has_prev_state && has_lock &&
         prev_state.get_string("manifest_hash") == mhash &&
+        prev_state.get_string("lockfile_sha256") == existing_lock_sha &&
+        prev_state.get_string("host_godot_version") == ctx.host_godot_version &&
+        prev_state.get_string("host_engine_flavor") == ctx.host_engine_flavor &&
         prev_state.get_bool("production_mode") == ctx.production &&
-        prev_state.get_string("import_method") == import_method) {
+        prev_state.get_string("import_method") == import_method &&
+        prev_state.contains("managed_packages") && prev_state.at_or_null("managed_packages").is_array()) {
         bool all_intact = true;
         std::error_code ec;
         int64_t skipped = 0;
         const auto& managed = prev_state.at_or_null("managed_packages").as_array();
         for (const auto& mp : managed) {
+            if (!mp.is_string()) { all_intact = false; break; }
             std::string pid = mp.as_string();
-            if (!fs::exists(fs::symlink_status(install_root / pid, ec))) { all_intact = false; break; }
+            if (!is_valid_pkg_id(pid) || !fs::exists(fs::symlink_status(install_root / pid, ec))) { all_intact = false; break; }
             ++skipped;
         }
         if (all_intact && skipped > 0) {
@@ -227,11 +358,12 @@ CommandResult cmd_install_or_plan(const RequestContext& ctx) {
     }
 
     GdpmRcConfig rc = GdpmRcConfig::load(ctx.project_root);
+    std::string http_cache_dir = is_plan ? "" : (ctx.project_root / ".godot_pm" / "http_cache").string();
     FlatResolver resolver(
         ctx.host_godot_version, ctx.host_engine_flavor,
         rc.mirrors, rc.github_token, rc.registry_tokens,
         rc.request_timeout_sec, rc.registry_ca_bundles, rc.max_retries,
-        (ctx.project_root / ".godot_pm" / "http_cache").string()
+        http_cache_dir
     );
     std::set<std::string> update_targets;
     if (is_update && ctx.req.contains("packages") && ctx.req.at_or_null("packages").is_array()) {
@@ -271,10 +403,40 @@ CommandResult cmd_install_or_plan(const RequestContext& ctx) {
 
     auto is_cas_fast_ready = [&](const std::string& pkg_id, const ResolvedPackage& rp, JsonValue& out_locked, bool& out_tampered, std::string& out_err) -> bool {
         out_tampered = false;
-        if (!has_lock || !existing_lock.at_or_null("packages").contains(pkg_id)) return false;
+        if (ctx.force) return false;
+        if (!has_lock || !existing_lock.contains("packages") || !existing_lock.at_or_null("packages").is_object() ||
+            !existing_lock.at_or_null("packages").contains(pkg_id)) {
+            return false;
+        }
         out_locked = existing_lock.at_or_null("packages").at_or_null(pkg_id);
-        if (out_locked.get_string("version") != rp.version ||
+        if (!out_locked.is_object() ||
+            out_locked.get_string("version") != rp.version ||
+            out_locked.get_string("source", rp.source) != rp.source ||
             !out_locked.contains("files") || !out_locked.at_or_null("files").is_object()) {
+            return false;
+        }
+        if (out_locked.contains("download") && out_locked.at_or_null("download").is_object()) {
+            const auto& dl = out_locked.at_or_null("download");
+            if (!rp.download_url.empty() && dl.contains("url") && dl.get_string("url") != rp.download_url) {
+                return false;
+            }
+            if (!rp.archive_sha256.empty() && dl.contains("archive_sha256") &&
+                dl.get_string("archive_sha256") != rp.archive_sha256) {
+                return false;
+            }
+        }
+        if (out_locked.contains("extraction") && out_locked.at_or_null("extraction").is_object()) {
+            const auto& ext = out_locked.at_or_null("extraction");
+            if (ext.get_bool("strip_single_root", true) != rp.strip_single_root) return false;
+            if (ext.get_string("subfolder", "") != rp.subfolder) return false;
+            std::vector<std::string> locked_ex;
+            if (ext.contains("exclude") && ext.at_or_null("exclude").is_array()) {
+                for (const auto& item : ext.at_or_null("exclude").as_array()) {
+                    if (item.is_string()) locked_ex.push_back(item.as_string());
+                }
+            }
+            if (locked_ex != rp.exclude) return false;
+        } else if (!rp.subfolder.empty() || !rp.exclude.empty() || !rp.strip_single_root) {
             return false;
         }
         std::error_code ec;
@@ -325,7 +487,7 @@ CommandResult cmd_install_or_plan(const RequestContext& ctx) {
         plan.as_object_mut()["operations"] = std::move(plan_ops);
         plan.as_object_mut()["risk_summary"] = scan_plan_risk_summary(install_root, rres.packages);
         std::string computed_mode = is_update ? "update" : "install";
-        std::string live_ph = build_install_plan_hash(plan, ctx, computed_mode, ejected);
+        std::string live_ph = build_install_plan_hash(plan, ctx, computed_mode, ejected, rres.packages);
         if (!expected_plan_hash.empty() && live_ph != expected_plan_hash) {
             return CommandResult::fail(ctx.cmd, 7, "ERR_LOCKFILE_DRIFT", "State drifted since gdpm_plan; re-run gdpm_plan");
         }
@@ -344,6 +506,7 @@ CommandResult cmd_install_or_plan(const RequestContext& ctx) {
     std::vector<std::string> all_cas_hashes;
     std::vector<std::string> all_cas_trees;
     std::set<std::string> target_managed;
+    bool ejected_dirty = false;
     int64_t installed_count = 0, cas_hits = 0, downloaded_count = 0, skipped_ejected = 0;
     uint64_t total_pkgs = static_cast<uint64_t>(rres.packages.size());
     uint64_t processed_pkgs = 0;
@@ -352,13 +515,31 @@ CommandResult cmd_install_or_plan(const RequestContext& ctx) {
         ctx.emit_progress("install", processed_pkgs, total_pkgs);
         ++processed_pkgs;
         if (ctx.is_cancelled()) return CommandResult::fail(ctx.cmd, 130, "ERR_CANCELLED", "Cancelled");
-        if (ctx.production && rp.is_dev) continue;
+        if (ctx.production && rp.is_dev) {
+            if (has_lock && existing_lock.contains("packages") && existing_lock.at_or_null("packages").is_object() &&
+                existing_lock.at_or_null("packages").contains(pkg_id)) {
+                const auto& kept = existing_lock.at_or_null("packages").at_or_null(pkg_id);
+                lo["packages"].as_object_mut()[pkg_id] = kept;
+                if (kept.contains("files") && kept.at_or_null("files").is_object()) {
+                    for (const auto& [_, fmeta] : kept.at_or_null("files").as_object()) {
+                        std::string fsha = fmeta.get_string("sha256");
+                        if (is_hex64(fsha)) all_cas_hashes.push_back(fsha);
+                    }
+                    all_cas_trees.push_back(sha256_string(dump_json_compact(kept.at_or_null("files"))));
+                }
+            }
+            continue;
+        }
         target_managed.insert(pkg_id);
 
-        if (!ctx.force && ejected.contains(pkg_id)) {
+        if (ctx.force && ejected.contains(pkg_id)) {
+            ejected.as_object_mut().erase(pkg_id);
+            ejected_dirty = true;
+        } else if (!ctx.force && ejected.contains(pkg_id)) {
             warnings.push_back("SKIP (ejected): preserving local edits in '" + pkg_id + "'");
             ++skipped_ejected;
-            if (has_lock && existing_lock.at_or_null("packages").contains(pkg_id)) {
+            if (has_lock && existing_lock.contains("packages") && existing_lock.at_or_null("packages").is_object() &&
+                existing_lock.at_or_null("packages").contains(pkg_id)) {
                 lo["packages"].as_object_mut()[pkg_id] = existing_lock.at_or_null("packages").at_or_null(pkg_id);
             }
             continue;
@@ -376,13 +557,39 @@ CommandResult cmd_install_or_plan(const RequestContext& ctx) {
             lo["packages"].as_object_mut()[pkg_id] = std::move(lp);
 
             fs::path dst = install_root / pkg_id;
+            if (paths_overlap(rp.abs_local_path, dst)) {
+                return CommandResult::fail(ctx.cmd, 2, "ERR_MANIFEST_INVALID",
+                    "Local dependency '" + pkg_id + "' path overlaps install destination");
+            }
             std::string rerr;
-            if (!safe_remove_path(dst, rerr)) return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", rerr);
             std::error_code ec;
             fs::create_directories(install_root, ec);
-            if (rp.link) fs::create_directory_symlink(rp.abs_local_path, dst, ec);
-            else fs::copy(rp.abs_local_path, dst, fs::copy_options::recursive, ec);
-            if (ec) return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", ec.message());
+            if (rp.link) {
+                fs::path staging_link = ctx.project_root / ".godot_pm" / "staging" / (pkg_id + "_nonce_" + std::to_string(next_tmp_seq()));
+                fs::path backup = ctx.project_root / ".godot_pm" / "backup" / (pkg_id + "_nonce_" + std::to_string(next_tmp_seq()));
+                safe_remove_path(staging_link, rerr);
+                fs::create_directories(staging_link.parent_path(), ec);
+                fs::create_directory_symlink(rp.abs_local_path, staging_link, ec);
+                if (ec) return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", ec.message());
+                if (!atomic_swap_directory(staging_link, dst, backup, rerr)) {
+                    safe_remove_path(staging_link, rerr);
+                    return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", rerr);
+                }
+            } else {
+                fs::path staging = ctx.project_root / ".godot_pm" / "staging" / (pkg_id + "_nonce_" + std::to_string(next_tmp_seq()));
+                fs::path backup = ctx.project_root / ".godot_pm" / "backup" / (pkg_id + "_nonce_" + std::to_string(next_tmp_seq()));
+                safe_remove_path(staging, rerr);
+                fs::create_directories(staging.parent_path(), ec);
+                fs::copy(rp.abs_local_path, staging, fs::copy_options::recursive, ec);
+                if (ec) {
+                    safe_remove_path(staging, rerr);
+                    return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", ec.message());
+                }
+                if (!atomic_swap_directory(staging, dst, backup, rerr)) {
+                    safe_remove_path(staging, rerr);
+                    return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", rerr);
+                }
+            }
             if (rp.auto_enable && fs::exists(dst / "plugin.cfg", ec)) {
                 sync_project_godot_plugin(ctx.project_root, ir_rel + "/" + pkg_id + "/plugin.cfg", true);
             }
@@ -453,6 +660,10 @@ CommandResult cmd_install_or_plan(const RequestContext& ctx) {
                 "Offline mode enabled and package '" + pkg_id + "' not fully cached in CAS");
         }
 
+        bool reg_mirrored = false;
+        bool dl_mirrored = false;
+        std::string eff_reg_url = rp.registry_url.empty() ? "" : rewrite_mirror_url(rp.registry_url, rc.mirrors, reg_mirrored);
+        std::string eff_dl_url = rewrite_mirror_url(rp.download_url, rc.mirrors, dl_mirrored);
         bool remote_origin = rp.registry_url.empty()
             ? (rp.source != "local")
             : is_remote_origin_url(rp.registry_url, rc.mirrors);
@@ -460,21 +671,30 @@ CommandResult cmd_install_or_plan(const RequestContext& ctx) {
             return CommandResult::fail(ctx.cmd, 5, "ERR_ZIP_SECURITY_VIOLATION",
                 "Remote source attempted local file:// archive download for '" + pkg_id + "'");
         }
+        if (!eff_reg_url.empty() && extract_scheme_lower(eff_reg_url) == "https" &&
+            extract_scheme_lower(eff_dl_url) == "http") {
+            return CommandResult::fail(ctx.cmd, 5, "ERR_ZIP_SECURITY_VIOLATION",
+                "Refused HTTPS to HTTP downgrade for archive '" + pkg_id + "'");
+        }
 
-        std::string safe_ver_file = rp.version;
-        std::replace(safe_ver_file.begin(), safe_ver_file.end(), '/', '_');
+        std::string safe_ver_file = sanitize_version_filename(rp.version);
         fs::path dl_tmp = ctx.project_root / ".godot_pm" / "tmp" / (pkg_id + "-" + safe_ver_file + ".zip");
         std::error_code ec;
         fs::create_directories(dl_tmp.parent_path(), ec);
         std::map<std::string, std::string> dl_hdrs;
-        if (rp.source == "github" && !rc.github_token.empty()) {
+        std::string dl_ca;
+        if (rp.source == "github" && !rc.github_token.empty() && is_github_token_host(eff_dl_url)) {
             dl_hdrs["Authorization"] = "Bearer " + rc.github_token;
-        } else if (rp.source == "registry") {
+        } else if (rp.source == "registry" && !eff_reg_url.empty() &&
+                   extract_scheme_lower(eff_dl_url) == extract_scheme_lower(eff_reg_url) &&
+                   extract_host_port(eff_dl_url) == extract_host_port(eff_reg_url)) {
             if (auto it = rc.registry_tokens.find(rp.registry_alias); it != rc.registry_tokens.end() && !it->second.empty()) {
                 dl_hdrs["Authorization"] = "Bearer " + it->second;
             }
+            if (auto cit = rc.registry_ca_bundles.find(rp.registry_alias); cit != rc.registry_ca_bundles.end()) {
+                dl_ca = cit->second;
+            }
         }
-        std::string dl_ca = (rp.source == "registry" && rc.registry_ca_bundles.count(rp.registry_alias)) ? rc.registry_ca_bundles[rp.registry_alias] : "";
         auto dl_resp = http_get(rp.download_url, dl_hdrs, dl_tmp.string(), rc.mirrors, rc.request_timeout_sec, dl_ca, rc.max_retries);
         std::string http_ec, http_msg;
         if (map_http_response_error(dl_resp, "archive " + pkg_id, http_ec, http_msg)) {
@@ -552,6 +772,36 @@ CommandResult cmd_install_or_plan(const RequestContext& ctx) {
 
         synthesize_missing_uids(staging, pkg_id, files_map);
 
+        if (is_ci) {
+            if (!existing_lock.contains("packages") || !existing_lock.at_or_null("packages").is_object() ||
+                !existing_lock.at_or_null("packages").contains(pkg_id)) {
+                safe_remove_path(staging, rerr);
+                return CommandResult::fail(ctx.cmd, 7, "ERR_LOCKFILE_DRIFT",
+                    "ci-install package '" + pkg_id + "' missing from godot-lock.json");
+            }
+            const auto& lpkg = existing_lock.at_or_null("packages").at_or_null(pkg_id);
+            if (!lpkg.contains("files") || !lpkg.at_or_null("files").is_object()) {
+                safe_remove_path(staging, rerr);
+                return CommandResult::fail(ctx.cmd, 7, "ERR_LOCKFILE_DRIFT",
+                    "ci-install package '" + pkg_id + "' has no locked file hashes");
+            }
+            const auto& lfiles = lpkg.at_or_null("files").as_object();
+            const auto& afiles = files_map.as_object();
+            if (lfiles.size() != afiles.size()) {
+                safe_remove_path(staging, rerr);
+                return CommandResult::fail(ctx.cmd, 5, "ERR_HASH_MISMATCH",
+                    "ci-install extracted file count mismatch for '" + pkg_id + "'");
+            }
+            for (const auto& [rel, lfmeta] : lfiles) {
+                auto ait = afiles.find(rel);
+                if (ait == afiles.end() || ait->second.get_string("sha256") != lfmeta.get_string("sha256")) {
+                    safe_remove_path(staging, rerr);
+                    return CommandResult::fail(ctx.cmd, 5, "ERR_HASH_MISMATCH",
+                        "ci-install file SHA-256 mismatch for '" + pkg_id + "/" + rel + "'");
+                }
+            }
+        }
+
         fs::path dest = install_root / pkg_id;
         if (!atomic_swap_directory(staging, dest, backup, rerr)) {
             safe_remove_path(staging, rerr);
@@ -609,7 +859,9 @@ CommandResult cmd_install_or_plan(const RequestContext& ctx) {
     int64_t pruned_orphans = 0;
     if (has_prev_state && prev_state.contains("managed_packages") && prev_state.at_or_null("managed_packages").is_array()) {
         for (const auto& prev_mp : prev_state.at_or_null("managed_packages").as_array()) {
+            if (!prev_mp.is_string()) continue;
             std::string old_pkg = prev_mp.as_string();
+            if (!is_valid_pkg_id(old_pkg)) continue;
             if (!target_managed.count(old_pkg) && !ejected.contains(old_pkg) && old_pkg != "gdpm") {
                 std::string rerr;
                 if (safe_remove_path(install_root / old_pkg, rerr)) {
@@ -617,6 +869,13 @@ CommandResult cmd_install_or_plan(const RequestContext& ctx) {
                     ++pruned_orphans;
                 }
             }
+        }
+    }
+
+    if (ejected_dirty) {
+        std::string ej_err;
+        if (!write_file_atomic(ctx.project_root / ".godot_pm" / "ejected.json", dump_json(ejected), ej_err)) {
+            return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", ej_err);
         }
     }
 
@@ -631,6 +890,9 @@ CommandResult cmd_install_or_plan(const RequestContext& ctx) {
     {
         JsonValue st = JsonValue::object();
         st.as_object_mut()["manifest_hash"] = mhash;
+        st.as_object_mut()["lockfile_sha256"] = is_ci ? existing_lock_sha : sha256_string(lock_text);
+        st.as_object_mut()["host_godot_version"] = ctx.host_godot_version;
+        st.as_object_mut()["host_engine_flavor"] = ctx.host_engine_flavor;
         st.as_object_mut()["production_mode"] = ctx.production;
         st.as_object_mut()["import_method"] = import_method;
         JsonValue marr = JsonValue::array();

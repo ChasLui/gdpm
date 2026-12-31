@@ -1,8 +1,10 @@
 #pragma once
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -27,7 +29,10 @@ struct JsonValue {
     JsonValue(bool b) : data(b) {}
     JsonValue(int v) : data(static_cast<int64_t>(v)) {}
     JsonValue(int64_t v) : data(v) {}
-    JsonValue(uint64_t v) : data(static_cast<int64_t>(v)) {}
+    JsonValue(uint64_t v)
+        : data(v <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
+                   ? Variant(static_cast<int64_t>(v))
+                   : Variant(static_cast<double>(v))) {}
     JsonValue(double d) : data(d) {}
     JsonValue(const char* s) : data(std::string(s)) {}
     JsonValue(std::string s) : data(std::move(s)) {}
@@ -39,6 +44,13 @@ struct JsonValue {
     bool is_int() const { return std::holds_alternative<int64_t>(data); }
     bool is_double() const { return std::holds_alternative<double>(data); }
     bool is_number() const { return is_int() || is_double(); }
+    bool is_exact_integer() const {
+        if (is_int()) return true;
+        if (!is_double()) return false;
+        double d = std::get<double>(data);
+        return std::isfinite(d) && std::trunc(d) == d &&
+               d >= -9007199254740992.0 && d <= 9007199254740992.0;
+    }
     bool is_string() const { return std::holds_alternative<std::string>(data); }
     bool is_array() const { return std::holds_alternative<Array>(data); }
     bool is_object() const { return std::holds_alternative<Object>(data); }
@@ -184,7 +196,43 @@ class JsonParser {
                     default: throw std::runtime_error("Unknown escape");
                 }
             } else {
-                out.push_back(static_cast<char>(uc));
+                if (uc < 0x80) {
+                    out.push_back(static_cast<char>(uc));
+                } else if (uc >= 0xC2 && uc <= 0xDF) {
+                    if (pos_ >= s_.size()) throw std::runtime_error("Invalid UTF-8 sequence in JSON string");
+                    unsigned char c1 = static_cast<unsigned char>(s_[pos_++]);
+                    if ((c1 & 0xC0) != 0x80) throw std::runtime_error("Invalid UTF-8 sequence in JSON string");
+                    out.push_back(static_cast<char>(uc));
+                    out.push_back(static_cast<char>(c1));
+                } else if (uc >= 0xE0 && uc <= 0xEF) {
+                    if (pos_ + 2 > s_.size()) throw std::runtime_error("Invalid UTF-8 sequence in JSON string");
+                    unsigned char c1 = static_cast<unsigned char>(s_[pos_++]);
+                    unsigned char c2 = static_cast<unsigned char>(s_[pos_++]);
+                    if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80) {
+                        throw std::runtime_error("Invalid UTF-8 sequence in JSON string");
+                    }
+                    if (uc == 0xE0 && c1 < 0xA0) throw std::runtime_error("Overlong UTF-8 sequence in JSON string");
+                    if (uc == 0xED && c1 >= 0xA0) throw std::runtime_error("UTF-8 surrogate code point forbidden in JSON string");
+                    out.push_back(static_cast<char>(uc));
+                    out.push_back(static_cast<char>(c1));
+                    out.push_back(static_cast<char>(c2));
+                } else if (uc >= 0xF0 && uc <= 0xF4) {
+                    if (pos_ + 3 > s_.size()) throw std::runtime_error("Invalid UTF-8 sequence in JSON string");
+                    unsigned char c1 = static_cast<unsigned char>(s_[pos_++]);
+                    unsigned char c2 = static_cast<unsigned char>(s_[pos_++]);
+                    unsigned char c3 = static_cast<unsigned char>(s_[pos_++]);
+                    if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80) {
+                        throw std::runtime_error("Invalid UTF-8 sequence in JSON string");
+                    }
+                    if (uc == 0xF0 && c1 < 0x90) throw std::runtime_error("Overlong UTF-8 sequence in JSON string");
+                    if (uc == 0xF4 && c1 > 0x8F) throw std::runtime_error("UTF-8 code point out of range in JSON string");
+                    out.push_back(static_cast<char>(uc));
+                    out.push_back(static_cast<char>(c1));
+                    out.push_back(static_cast<char>(c2));
+                    out.push_back(static_cast<char>(c3));
+                } else {
+                    throw std::runtime_error("Invalid UTF-8 byte in JSON string");
+                }
             }
         }
         throw std::runtime_error("Unterminated string");
@@ -232,17 +280,18 @@ class JsonParser {
             } catch (const std::out_of_range&) {
             }
         }
-        std::istringstream iss(tok);
-        iss.imbue(std::locale::classic());
-        double dv = 0.0;
-        if (!(iss >> dv) || !std::isfinite(dv)) {
+        errno = 0;
+        char* endptr = nullptr;
+        double dv = std::strtod(tok.c_str(), &endptr);
+        if (endptr != tok.c_str() + tok.size() || !std::isfinite(dv) || (errno == ERANGE && dv != 0.0)) {
             throw std::runtime_error("JSON number out of range");
         }
+        if (dv == 0.0) dv = std::signbit(dv) ? -0.0 : 0.0;
         return JsonValue(dv);
     }
     static constexpr int kMaxDepth = 128;
     JsonValue parse_value(int depth = 0) {
-        if (depth > kMaxDepth) throw std::runtime_error("JSON nesting depth limit exceeded");
+        if (depth >= kMaxDepth) throw std::runtime_error("JSON nesting depth limit exceeded");
         char c = peek();
         if (c == '"') return JsonValue(parse_string());
         if (c == '{') {
@@ -320,6 +369,7 @@ inline void escape_json_string(const std::string& s, std::string& out) {
 }
 
 inline void dump_json_impl(const JsonValue& v, std::string& out, int indent, int depth) {
+    if (depth >= 128) throw std::runtime_error("JSON nesting depth limit exceeded");
     if (v.is_null()) { out += "null"; return; }
     if (v.is_bool()) { out += (v.as_bool() ? "true" : "false"); return; }
     if (v.is_int()) { out += std::to_string(v.as_int()); return; }
@@ -328,7 +378,7 @@ inline void dump_json_impl(const JsonValue& v, std::string& out, int indent, int
         if (!std::isfinite(d)) { out += "null"; return; }
         std::ostringstream oss;
         oss.imbue(std::locale::classic());
-        oss << std::setprecision(15) << d;
+        oss << std::setprecision(std::numeric_limits<double>::max_digits10) << d;
         out += oss.str();
         return;
     }

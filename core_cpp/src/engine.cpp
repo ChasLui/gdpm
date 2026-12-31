@@ -1,4 +1,6 @@
 #include "engine_internal.hpp"
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <iostream>
 
@@ -43,6 +45,24 @@ struct CancelResetGuard {
     ~CancelResetGuard() { engine.reset_cancel(); }
 };
 
+bool read_bounded_line(std::istream& in, size_t max_bytes, std::string& out_line, bool& out_overflow) {
+    out_line.clear();
+    out_overflow = false;
+    char ch = 0;
+    bool got_any = false;
+    while (in.get(ch)) {
+        got_any = true;
+        if (ch == '\n') break;
+        if (out_line.size() < max_bytes) {
+            out_line.push_back(ch);
+        } else {
+            out_overflow = true;
+        }
+    }
+    if (!out_line.empty() && out_line.back() == '\r') out_line.pop_back();
+    return got_any || !out_line.empty() || out_overflow;
+}
+
 }
 
 Engine::Engine(const JsonValue& config) {
@@ -53,10 +73,24 @@ Engine::Engine(const JsonValue& config) {
 }
 
 CommandResult Engine::execute(const JsonValue& req, gdpm_progress_cb cb, void* ud) {
+    std::lock_guard<std::mutex> lock(exec_mutex_);
     CancelResetGuard reset_guard{*this};
+    bool has_fields_filter = false;
+    std::string fields_expr;
+    if (req.is_object() && req.contains("fields") && !req.at_or_null("fields").is_null()) {
+        if (!req.at_or_null("fields").is_string()) {
+            return CommandResult::fail(req.get_string("command", "unknown"), 2, "ERR_INVALID_ARGS", "fields must be a string");
+        }
+        fields_expr = req.get_string("fields");
+        if (parse_fields_csv(fields_expr).empty()) {
+            return CommandResult::fail(req.get_string("command", "unknown"), 2, "ERR_INVALID_ARGS",
+                "Invalid --fields selector: no valid field paths");
+        }
+        has_fields_filter = true;
+    }
     CommandResult result = execute_internal(req, cb, ud);
-    if (result.ok && req.contains("fields") && !req.get_string("fields").empty() && result.data.is_object()) {
-        result.data = project_json_fields(result.data, req.get_string("fields"));
+    if (result.ok && has_fields_filter && result.data.is_object()) {
+        result.data = project_json_fields(result.data, fields_expr);
     }
     return result;
 }
@@ -159,17 +193,22 @@ int Engine::run_mcp_stdio(const std::string& project_dir, bool read_only) {
         resp.as_object_mut()["id"] = id;
         JsonValue err = JsonValue::object();
         err.as_object_mut()["code"] = code;
-        err.as_object_mut()["message"] = message;
+        err.as_object_mut()["message"] = redact_secrets(message);
         resp.as_object_mut()["error"] = std::move(err);
         std::cout << dump_json_compact(resp) << "\n" << std::flush;
     };
 
-    while (std::getline(std::cin, line)) {
-        if (line.empty()) continue;
-        if (line.size() > 1048576) {
+    constexpr size_t kMaxRpcFrameBytes = 1048576;
+    bool frame_overflow = false;
+    while (read_bounded_line(std::cin, kMaxRpcFrameBytes, line, frame_overflow)) {
+        if (frame_overflow) {
             emit_rpc_error(nullptr, -32600, "JSON-RPC frame exceeds 1 MiB limit");
             continue;
         }
+        bool only_ws = std::all_of(line.begin(), line.end(), [](unsigned char ch) {
+            return std::isspace(ch) != 0;
+        });
+        if (only_ws) continue;
         JsonValue req;
         try {
             req = parse_json(line);
@@ -290,6 +329,12 @@ int Engine::run_mcp_stdio(const std::string& project_dir, bool read_only) {
             gdx_props.as_object_mut()["tool"] = make_prop("string", "Tool name or tool@version identifier.");
             gdx_props.as_object_mut()["yes"] = make_prop("boolean", "Explicitly approve remote execution.");
             gdx_props.as_object_mut()["no_cache"] = make_prop("boolean", "Use an isolated temporary directory.");
+            gdx_props.as_object_mut()["execute"] = make_prop("boolean", "Execute the resolved tool binary immediately.");
+            JsonValue gdx_args_prop = make_prop("array", "Arguments forwarded to the tool.");
+            JsonValue gdx_args_items = JsonValue::object();
+            gdx_args_items.as_object_mut()["type"] = std::string("string");
+            gdx_args_prop.as_object_mut()["items"] = std::move(gdx_args_items);
+            gdx_props.as_object_mut()["args"] = std::move(gdx_args_prop);
             gdx_props.as_object_mut()["godot_bin"] = make_prop("string", "Optional Godot executable override.");
             add_tool("gdpm_gdx_run", "Run an approved gdx ephemeral tool", false,
                      make_schema_obj(std::move(gdx_props), {"tool"}), make_annotations(false, true, false, true));
@@ -387,12 +432,14 @@ int Engine::run_mcp_stdio(const std::string& project_dir, bool read_only) {
                         sum.as_object_mut()["lockfile_version"] = lk.get_int("lockfile_version", 1);
                         sum.as_object_mut()["manifest_hash"] = lk.get_string("manifest_hash");
                         JsonValue pkgs = JsonValue::object();
-                        for (const auto& [k, v] : lk.at_or_null("packages").as_object()) {
-                            JsonValue p = JsonValue::object();
-                            p.as_object_mut()["version"] = v.get_string("version");
-                            p.as_object_mut()["source"] = v.get_string("source");
-                            p.as_object_mut()["dependencies"] = v.at_or_null("dependencies");
-                            pkgs.as_object_mut()[k] = std::move(p);
+                        if (lk.contains("packages") && lk.at_or_null("packages").is_object()) {
+                            for (const auto& [k, v] : lk.at_or_null("packages").as_object()) {
+                                JsonValue p = JsonValue::object();
+                                p.as_object_mut()["version"] = v.get_string("version");
+                                p.as_object_mut()["source"] = v.get_string("source");
+                                p.as_object_mut()["dependencies"] = v.at_or_null("dependencies");
+                                pkgs.as_object_mut()[k] = std::move(p);
+                            }
                         }
                         sum.as_object_mut()["packages"] = std::move(pkgs);
                         text = dump_json_compact(sum);
@@ -526,10 +573,13 @@ int Engine::run_mcp_stdio(const std::string& project_dir, bool read_only) {
                 cmd_req.as_object_mut()["tool"] = args.get_string("tool");
                 cmd_req.as_object_mut()["yes"] = args.get_bool("yes", false);
                 cmd_req.as_object_mut()["no_cache"] = args.get_bool("no_cache", false);
+                if (args.contains("execute")) cmd_req.as_object_mut()["execute"] = args.get_bool("execute", false);
+                if (args.contains("args") && args.at_or_null("args").is_array()) cmd_req.as_object_mut()["args"] = args.at_or_null("args");
                 if (args.contains("godot_bin")) cmd_req.as_object_mut()["godot_bin"] = args.get_string("godot_bin");
                 cr = safe_exec(cmd_req, ms);
             } else {
-                cr = CommandResult::fail(tname, read_only ? 5 : 2, read_only ? "ERR_USER_REJECTED" : "ERR_INVALID_ARGS", "Unsupported or read-only blocked tool: " + tname);
+                std::string err_cmd = tname.empty() ? "mcp" : tname;
+                cr = CommandResult::fail(err_cmd, read_only ? 5 : 2, read_only ? "ERR_USER_REJECTED" : "ERR_INVALID_ARGS", "Unsupported or read-only blocked tool: " + err_cmd);
             }
             JsonValue content = JsonValue::array();
             JsonValue item = JsonValue::object();

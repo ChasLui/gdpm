@@ -31,7 +31,7 @@ inline const std::array<EmbeddedSchema, 7>& embedded_schemas() {
     "runtime": { "type": "string", "enum": ["gdscript", "csharp", "cpp", "wasm", "hybrid"], "default": "gdscript" },
     "install_root": {
       "type": "string",
-      "pattern": "^res://(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*(?:^|/)\\.(?:/|$))(?!.*//).+$",
+      "pattern": "^res://(?!/)(?!.*\\\\)(?!\\.\\.(?:/|$))(?!\\.(?:/|$))(?!.*/\\.\\.(?:/|$))(?!.*/\\.(?:/|$))(?!.*//).+$",
       "default": "res://addons"
     },
     "cache_dir": { "type": "string", "default": ".godot_pm/cache" },
@@ -398,6 +398,7 @@ inline const std::array<EmbeddedSchema, 7>& embedded_schemas() {
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["action", "pkg_id"],
         "properties": {
           "action": { "type": "string", "enum": ["add", "keep", "remove", "update"] },

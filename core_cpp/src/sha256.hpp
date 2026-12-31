@@ -1,8 +1,9 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
-#include <fstream>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -73,30 +74,31 @@ public:
     void update(const std::string& s) {
         update(reinterpret_cast<const uint8_t*>(s.data()), s.size());
     }
-    std::array<uint8_t, 32> digest() {
-        size_t i = datalen_;
-        if (datalen_ < 56) {
-            data_[i++] = 0x80;
-            while (i < 56) data_[i++] = 0x00;
+    std::array<uint8_t, 32> digest() const {
+        Sha256 copy = *this;
+        size_t i = copy.datalen_;
+        if (copy.datalen_ < 56) {
+            copy.data_[i++] = 0x80;
+            while (i < 56) copy.data_[i++] = 0x00;
         } else {
-            data_[i++] = 0x80;
-            while (i < 64) data_[i++] = 0x00;
-            transform();
-            std::memset(data_, 0, 56);
+            copy.data_[i++] = 0x80;
+            while (i < 64) copy.data_[i++] = 0x00;
+            copy.transform();
+            std::memset(copy.data_, 0, 56);
         }
-        bitlen_ += datalen_ * 8;
-        for (int j = 0; j < 8; ++j) data_[63 - j] = static_cast<uint8_t>((bitlen_ >> (j * 8)) & 0xFF);
-        transform();
+        copy.bitlen_ += copy.datalen_ * 8;
+        for (int j = 0; j < 8; ++j) copy.data_[63 - j] = static_cast<uint8_t>((copy.bitlen_ >> (j * 8)) & 0xFF);
+        copy.transform();
         std::array<uint8_t, 32> hash{};
         for (int j = 0; j < 8; ++j) {
-            hash[j*4+0] = static_cast<uint8_t>((state_[j] >> 24) & 0xFF);
-            hash[j*4+1] = static_cast<uint8_t>((state_[j] >> 16) & 0xFF);
-            hash[j*4+2] = static_cast<uint8_t>((state_[j] >> 8) & 0xFF);
-            hash[j*4+3] = static_cast<uint8_t>(state_[j] & 0xFF);
+            hash[j*4+0] = static_cast<uint8_t>((copy.state_[j] >> 24) & 0xFF);
+            hash[j*4+1] = static_cast<uint8_t>((copy.state_[j] >> 16) & 0xFF);
+            hash[j*4+2] = static_cast<uint8_t>((copy.state_[j] >> 8) & 0xFF);
+            hash[j*4+3] = static_cast<uint8_t>(copy.state_[j] & 0xFF);
         }
         return hash;
     }
-    std::string hex() {
+    std::string hex() const {
         static constexpr char digits[] = "0123456789abcdef";
         auto d = digest();
         std::string out;
@@ -120,14 +122,38 @@ inline std::string sha256_string(const std::string& s) {
 }
 
 inline std::string sha256_file(const std::string& path, bool* ok = nullptr) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) { if (ok) *ok = false; return ""; }
+    std::error_code ec;
+    auto st = std::filesystem::status(path, ec);
+    if (ec || !std::filesystem::is_regular_file(st)) {
+        if (ok) *ok = false;
+        return "";
+    }
+#if defined(_WIN32)
+    std::filesystem::path fpath(path);
+    FILE* fp = ::_wfopen(fpath.c_str(), L"rb");
+#else
+    FILE* fp = std::fopen(path.c_str(), "rb");
+#endif
+    if (!fp) {
+        if (ok) *ok = false;
+        return "";
+    }
     Sha256 h;
     std::vector<uint8_t> buf(65536);
-    while (f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size())) || f.gcount() > 0) {
-        h.update(buf.data(), static_cast<size_t>(f.gcount()));
+    bool read_err = false;
+    while (true) {
+        size_t n = std::fread(buf.data(), 1, buf.size(), fp);
+        if (n > 0) h.update(buf.data(), n);
+        if (n < buf.size()) {
+            if (std::ferror(fp)) read_err = true;
+            break;
+        }
     }
-    if (f.bad()) { if (ok) *ok = false; return ""; }
+    std::fclose(fp);
+    if (read_err) {
+        if (ok) *ok = false;
+        return "";
+    }
     if (ok) *ok = true;
     return h.hex();
 }

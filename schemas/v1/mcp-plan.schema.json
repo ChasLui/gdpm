@@ -12,6 +12,7 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["action", "pkg_id"],
         "properties": {
           "action": { "type": "string", "enum": ["add", "keep", "remove", "update"] },

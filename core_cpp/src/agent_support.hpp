@@ -181,55 +181,153 @@ inline std::string redact_header_values(const std::string& input) {
                         size_t first_start = pos;
                         skip_value_token();
                         size_t first_end = pos;
-                        size_t ws_end = pos;
-                        while (ws_end < input.size() && (input[ws_end] == ' ' || input[ws_end] == '\t')) {
-                            ++ws_end;
-                        }
-                        if (ws_end > pos && ws_end < input.size() &&
-                            input[ws_end] != '\r' && input[ws_end] != '\n' &&
-                            input[ws_end] != '"' && input[ws_end] != '\'' && input[ws_end] != ',') {
-                            size_t next_end = ws_end;
-                            while (next_end < input.size() &&
-                                   input[next_end] != ' ' && input[next_end] != '\t' &&
-                                   input[next_end] != '\r' && input[next_end] != '\n' &&
-                                   input[next_end] != ';' && input[next_end] != '"' && input[next_end] != '\'') {
-                                ++next_end;
+                        if (pos < input.size() && (input[pos] == '"' || input[pos] == '\'')) {
+                            char q = input[pos++];
+                            while (pos < input.size() && input[pos] != q && input[pos] != '\r' && input[pos] != '\n') {
+                                if (input[pos] == '\\' && pos + 1 < input.size()) pos += 2;
+                                else ++pos;
                             }
+                            if (pos < input.size() && input[pos] == q) ++pos;
+                        } else {
+                            auto is_known_header_at = [&](size_t offset) -> bool {
+                                for (const char* hn : kHeaders) {
+                                    if (match_ci_prefix(input, offset, hn)) return true;
+                                }
+                                return false;
+                            };
+                            auto matches_full_known_token = [&](size_t start, size_t end) -> bool {
+                                static constexpr std::array<const char*, 8> kTokPrefixes = {{
+                                    "github_pat_", "glpat-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-"
+                                }};
+                                for (const char* pfx : kTokPrefixes) {
+                                    std::string_view pv(pfx);
+                                    if (end - start >= pv.size() + 8 && input.compare(start, pv.size(), pv) == 0) {
+                                        bool all_body = true;
+                                        for (size_t i = start + pv.size(); i < end; ++i) {
+                                            if (!is_token_body_char(static_cast<unsigned char>(input[i]))) {
+                                                all_body = false;
+                                                break;
+                                            }
+                                        }
+                                        if (all_body) return true;
+                                    }
+                                }
+                                return false;
+                            };
                             bool first_looks_like_scheme = (first_end > first_start) && (input[first_end - 1] != ':');
-                            bool next_is_header = (next_end > ws_end && input[next_end - 1] == ':');
-                            bool next_is_url = (input.compare(ws_end, 8, "https://") == 0 || input.compare(ws_end, 7, "http://") == 0);
-                            bool next_is_known_token = (
-                                input.compare(ws_end, 4, "ghp_") == 0 ||
-                                input.compare(ws_end, 4, "gho_") == 0 ||
-                                input.compare(ws_end, 4, "ghu_") == 0 ||
-                                input.compare(ws_end, 4, "ghs_") == 0 ||
-                                input.compare(ws_end, 4, "ghr_") == 0 ||
-                                input.compare(ws_end, 11, "github_pat_") == 0 ||
-                                input.compare(ws_end, 6, "glpat-") == 0 ||
-                                input.compare(ws_end, 3, "sk-") == 0
-                            );
-                            if (first_looks_like_scheme && !next_is_header && !next_is_url && !next_is_known_token) {
+                            bool kept_scheme_only = false;
+                            while (first_looks_like_scheme) {
+                                size_t ws_end = pos;
+                                while (ws_end < input.size() && (input[ws_end] == ' ' || input[ws_end] == '\t')) {
+                                    ++ws_end;
+                                }
+                                if (ws_end == pos || ws_end >= input.size() ||
+                                    input[ws_end] == '\r' || input[ws_end] == '\n' ||
+                                    input[ws_end] == '{' || is_known_header_at(ws_end) ||
+                                    input.compare(ws_end, 8, "https://") == 0 ||
+                                    input.compare(ws_end, 7, "http://") == 0) {
+                                    break;
+                                }
+                                if (input[ws_end] == '"' || input[ws_end] == '\'') {
+                                    char q = input[ws_end++];
+                                    size_t qend = ws_end;
+                                    while (qend < input.size() && input[qend] != q && input[qend] != '\r' && input[qend] != '\n') {
+                                        if (input[qend] == '\\' && qend + 1 < input.size()) qend += 2;
+                                        else ++qend;
+                                    }
+                                    if (qend < input.size() && input[qend] == q) ++qend;
+                                    pos = qend;
+                                    continue;
+                                }
+                                size_t next_end = ws_end;
+                                while (next_end < input.size() &&
+                                       input[next_end] != ' ' && input[next_end] != '\t' &&
+                                       input[next_end] != '\r' && input[next_end] != '\n' &&
+                                       input[next_end] != ';') {
+                                    ++next_end;
+                                }
+                                if (next_end > ws_end && input[next_end - 1] == ':') {
+                                    break;
+                                }
+                                if (next_end == ws_end) {
+                                    break;
+                                }
+                                if (!kept_scheme_only && matches_full_known_token(ws_end, next_end)) {
+                                    kept_scheme_only = true;
+                                    break;
+                                }
                                 pos = next_end;
+                                if (next_end < input.size() && input[next_end] == ';') break;
+                                if (pos > first_end && next_end < input.size() &&
+                                    input[next_end - 1] != ',') {
+                                    size_t peek_ws = next_end;
+                                    while (peek_ws < input.size() && (input[peek_ws] == ' ' || input[peek_ws] == '\t')) ++peek_ws;
+                                    size_t peek_end = peek_ws;
+                                    while (peek_end < input.size() && input[peek_end] != ' ' && input[peek_end] != '\t' &&
+                                           input[peek_end] != '\r' && input[peek_end] != '\n' && input[peek_end] != ';') ++peek_end;
+                                    bool looks_kv = false;
+                                    for (size_t k = peek_ws; k < peek_end; ++k) {
+                                        if (input[k] == '=') { looks_kv = true; break; }
+                                    }
+                                    if (!looks_kv) break;
+                                }
                             }
                         }
                     } else if (header_view == "x-api-key:" || header_view == "private-token:") {
-                        skip_value_token();
+                        if (pos < input.size() && (input[pos] == '"' || input[pos] == '\'')) {
+                            char q = input[pos++];
+                            while (pos < input.size() && input[pos] != q && input[pos] != '\r' && input[pos] != '\n') {
+                                if (input[pos] == '\\' && pos + 1 < input.size()) pos += 2;
+                                else ++pos;
+                            }
+                            if (pos < input.size() && input[pos] == q) ++pos;
+                        } else {
+                            skip_value_token();
+                        }
                     } else {
-                        skip_value_token();
+                        auto skip_cookie_val = [&]() {
+                            if (pos < input.size() && input[pos] == '"') {
+                                ++pos;
+                                while (pos < input.size() && input[pos] != '"' && input[pos] != '\r' && input[pos] != '\n') {
+                                    if (input[pos] == '\\' && pos + 1 < input.size()) pos += 2;
+                                    else ++pos;
+                                }
+                                if (pos < input.size() && input[pos] == '"') ++pos;
+                            } else {
+                                while (pos < input.size() &&
+                                       input[pos] != ' ' && input[pos] != '\t' &&
+                                       input[pos] != '\r' && input[pos] != '\n' &&
+                                       input[pos] != ';') {
+                                    ++pos;
+                                }
+                            }
+                        };
+                        skip_cookie_val();
                         while (pos < input.size() && input[pos] == ';') {
                             size_t lookahead = pos + 1;
                             while (lookahead < input.size() && (input[lookahead] == ' ' || input[lookahead] == '\t')) {
                                 ++lookahead;
                             }
-                            size_t eq_pos = lookahead;
-                            while (eq_pos < input.size() && is_token_body_char(static_cast<unsigned char>(input[eq_pos]))) {
-                                ++eq_pos;
+                            size_t seg_end = lookahead;
+                            while (seg_end < input.size() && input[seg_end] != ';' &&
+                                   input[seg_end] != '\r' && input[seg_end] != '\n' &&
+                                   input[seg_end] != ' ' && input[seg_end] != '\t') {
+                                ++seg_end;
                             }
-                            if (eq_pos > lookahead && eq_pos < input.size() && input[eq_pos] == '=') {
+                            size_t eq_pos = input.find('=', lookahead);
+                            if (eq_pos != std::string::npos && eq_pos < seg_end && eq_pos > lookahead) {
                                 pos = eq_pos + 1;
-                                skip_value_token();
+                                skip_cookie_val();
                             } else {
-                                break;
+                                std::string_view attr(input.data() + lookahead, seg_end - lookahead);
+                                std::string lower_attr;
+                                lower_attr.reserve(attr.size());
+                                for (char ch : attr) lower_attr.push_back(lower_ascii_char(ch));
+                                if (lower_attr == "httponly" || lower_attr == "secure" || lower_attr == "partitioned") {
+                                    pos = seg_end;
+                                } else {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -263,12 +361,12 @@ inline std::string redact_url_userinfo(const std::string& input) {
         while (authority_end < input.size()) {
             char ch = input[authority_end];
             if (ch == '/' || ch == '?' || ch == '#' || std::isspace(static_cast<unsigned char>(ch)) != 0 ||
-                ch == '"' || ch == '\'' || ch == '<' || ch == '>' || ch == ')') {
+                ch == '"' || ch == '<' || ch == '>') {
                 break;
             }
             ++authority_end;
         }
-        size_t at_pos = input.rfind('@', authority_end - 1);
+        size_t at_pos = (authority_end > authority_start) ? input.rfind('@', authority_end - 1) : std::string::npos;
         if (at_pos != std::string::npos && at_pos >= authority_start && at_pos < authority_end) {
             output += "[REDACTED]@";
             output.append(input, at_pos + 1, authority_end - (at_pos + 1));
@@ -286,7 +384,7 @@ inline std::string redact_query_parameters(const std::string& input) {
     size_t pos = 0;
     while (pos < input.size()) {
         char ch = input[pos];
-        if (ch == '?' || ch == '&') {
+        if (ch == '?' || ch == '&' || ch == '#') {
             output.push_back(ch);
             ++pos;
             size_t key_start = pos;
@@ -303,8 +401,7 @@ inline std::string redact_query_parameters(const std::string& input) {
                 size_t val_start = pos;
                 while (pos < input.size() && input[pos] != '&' && input[pos] != '#' &&
                        std::isspace(static_cast<unsigned char>(input[pos])) == 0 &&
-                       input[pos] != '"' && input[pos] != '\'' && input[pos] != ')' &&
-                       input[pos] != ',' && input[pos] != ';') {
+                       input[pos] != '"' && input[pos] != '\'' && input[pos] != ')') {
                     ++pos;
                 }
                 if (is_sensitive_query_key(key)) {
@@ -360,7 +457,7 @@ inline std::string redact_known_tokens(const std::string& input) {
 
 inline std::string redact_pem_blocks(const std::string& input) {
     static constexpr std::string_view kBegin = "-----BEGIN ";
-    static constexpr std::string_view kEndSuffix = "PRIVATE KEY-----";
+    static constexpr std::string_view kEndPrefix = "-----END ";
     std::string output;
     output.reserve(input.size());
     size_t pos = 0;
@@ -370,10 +467,14 @@ inline std::string redact_pem_blocks(const std::string& input) {
             output.append(input, pos, input.size() - pos);
             break;
         }
+        size_t line_end = input.find_first_of("\r\n", start + kBegin.size());
+        size_t hdr_limit = (line_end == std::string::npos) ? input.size() : line_end;
         size_t hdr_end = input.find("-----", start + kBegin.size());
-        if (hdr_end == std::string::npos) {
-            output.append(input, pos, input.size() - pos);
-            break;
+        if (hdr_end == std::string::npos || hdr_end >= hdr_limit) {
+            size_t advance_to = (line_end == std::string::npos) ? input.size() : (line_end + 1);
+            output.append(input, pos, advance_to - pos);
+            pos = advance_to;
+            continue;
         }
         std::string_view label(input.data() + start + kBegin.size(), hdr_end - (start + kBegin.size()));
         if (label.find("PRIVATE KEY") == std::string_view::npos) {
@@ -383,27 +484,81 @@ inline std::string redact_pem_blocks(const std::string& input) {
         }
         output.append(input, pos, start - pos);
         output += "[REDACTED_PRIVATE_KEY]";
-        size_t end_marker = input.find(kEndSuffix, hdr_end + 5);
-        if (end_marker == std::string::npos) {
-            break;
+        size_t scan = hdr_end + 5;
+        size_t resume = input.size();
+        while (scan < input.size()) {
+            size_t end_start = input.find(kEndPrefix, scan);
+            if (end_start == std::string::npos) break;
+            size_t end_line_limit = input.find_first_of("\r\n", end_start + kEndPrefix.size());
+            if (end_line_limit == std::string::npos) end_line_limit = input.size();
+            size_t end_close = input.find("-----", end_start + kEndPrefix.size());
+            if (end_close == std::string::npos || end_close >= end_line_limit) {
+                scan = end_line_limit + 1;
+                continue;
+            }
+            std::string_view end_label(input.data() + end_start + kEndPrefix.size(), end_close - (end_start + kEndPrefix.size()));
+            if (end_label.find("PRIVATE KEY") != std::string_view::npos) {
+                resume = end_close + 5;
+                break;
+            }
+            scan = end_close + 5;
         }
-        pos = end_marker + kEndSuffix.size();
+        pos = resume;
     }
     return output;
 }
 
+inline std::string decode_simple_json_key(const std::string& raw_key) {
+    std::string out;
+    out.reserve(raw_key.size());
+    for (size_t i = 0; i < raw_key.size(); ++i) {
+        if (raw_key[i] == '\\' && i + 5 < raw_key.size() && raw_key[i + 1] == 'u') {
+            unsigned int cp = 0;
+            bool ok = true;
+            for (size_t j = 0; j < 4; ++j) {
+                char c = raw_key[i + 2 + j];
+                cp <<= 4;
+                if (c >= '0' && c <= '9') cp |= static_cast<unsigned int>(c - '0');
+                else if (c >= 'a' && c <= 'f') cp |= static_cast<unsigned int>(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') cp |= static_cast<unsigned int>(c - 'A' + 10);
+                else { ok = false; break; }
+            }
+            if (ok && cp > 0 && cp < 0x80) {
+                out.push_back(static_cast<char>(cp));
+                i += 5;
+                continue;
+            }
+        }
+        out.push_back(raw_key[i]);
+    }
+    return out;
+}
+
 inline bool is_sensitive_json_key(const std::string& raw_key) {
+    std::string decoded = decode_simple_json_key(raw_key);
     std::string lower_key;
-    lower_key.reserve(raw_key.size());
-    for (char ch : raw_key) {
+    lower_key.reserve(decoded.size());
+    for (char ch : decoded) {
         lower_key.push_back(lower_ascii_char(ch));
     }
-    static constexpr std::array<const char*, 9> kSensitive = {{
+    static constexpr std::array<const char*, 18> kSensitive = {{
         "token", "secret", "password", "passwd", "authorization",
-        "api_key", "apikey", "cookie", "private_key"
+        "proxy-authorization", "api_key", "apikey", "x-api-key",
+        "private-token", "cookie", "set-cookie", "private_key",
+        "github_token", "access_token", "refresh_token", "client_secret", "auth_token"
     }};
     for (const char* name : kSensitive) {
         if (lower_key == name) return true;
+    }
+    static constexpr std::array<const char*, 4> kSuffixes = {{
+        "_token", "_secret", "_password", "_api_key"
+    }};
+    for (const char* sfx : kSuffixes) {
+        std::string_view sv(sfx);
+        if (lower_key.size() > sv.size() &&
+            lower_key.compare(lower_key.size() - sv.size(), sv.size(), sv) == 0) {
+            return true;
+        }
     }
     return false;
 }
@@ -412,7 +567,57 @@ inline std::string redact_embedded_json_kv(const std::string& input) {
     std::string output;
     output.reserve(input.size());
     size_t pos = 0;
+    auto is_ws = [](char ch) {
+        return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+    };
     while (pos < input.size()) {
+        if (input[pos] == '\\' && pos + 1 < input.size() && input[pos + 1] == '"') {
+            size_t key_start = pos + 2;
+            size_t key_end = key_start;
+            while (key_end < input.size()) {
+                if (input[key_end] == '\\' && key_end + 1 < input.size() && input[key_end + 1] == '"') {
+                    break;
+                }
+                ++key_end;
+            }
+            if (key_end + 1 < input.size()) {
+                std::string key = input.substr(key_start, key_end - key_start);
+                size_t cursor = key_end + 2;
+                while (cursor < input.size() && is_ws(input[cursor])) ++cursor;
+                if (cursor < input.size() && input[cursor] == ':' && is_sensitive_json_key(key)) {
+                    ++cursor;
+                    while (cursor < input.size() && is_ws(input[cursor])) ++cursor;
+                    if (cursor + 1 < input.size() && input[cursor] == '\\' && input[cursor + 1] == '"') {
+                        size_t val_start = cursor + 2;
+                        size_t val_end = val_start;
+                        while (val_end < input.size()) {
+                            if (input[val_end] == '\\' && val_end + 1 < input.size() && input[val_end + 1] == '"') {
+                                break;
+                            }
+                            ++val_end;
+                        }
+                        if (val_end + 1 < input.size()) {
+                            std::string_view val_view(input.data() + val_start, val_end - val_start);
+                            output.append(input, pos, val_start - pos);
+                            if (!val_view.empty() && val_view != "[REDACTED]" &&
+                                val_view != "[REDACTED_TOKEN]" && val_view != "[REDACTED_PRIVATE_KEY]") {
+                                output += "[REDACTED]";
+                            } else {
+                                output.append(val_view);
+                            }
+                            output += "\\\"";
+                            pos = val_end + 2;
+                            continue;
+                        }
+                    }
+                }
+                output.append(input, pos, (key_end + 2) - pos);
+                pos = key_end + 2;
+                continue;
+            }
+            output.append(input, pos, input.size() - pos);
+            break;
+        }
         if (input[pos] == '"') {
             size_t key_start = pos + 1;
             size_t key_end = key_start;
@@ -423,43 +628,48 @@ inline std::string redact_embedded_json_kv(const std::string& input) {
                 }
                 ++key_end;
             }
-            if (key_end < input.size() && input[key_end] == '"') {
-                std::string key = input.substr(key_start, key_end - key_start);
-                size_t cursor = key_end + 1;
-                while (cursor < input.size() && (input[cursor] == ' ' || input[cursor] == '\t')) {
+            if (key_end >= input.size()) {
+                output.append(input, pos, input.size() - pos);
+                break;
+            }
+            std::string key = input.substr(key_start, key_end - key_start);
+            size_t cursor = key_end + 1;
+            while (cursor < input.size() && is_ws(input[cursor])) {
+                ++cursor;
+            }
+            if (cursor < input.size() && input[cursor] == ':' && is_sensitive_json_key(key)) {
+                ++cursor;
+                while (cursor < input.size() && is_ws(input[cursor])) {
                     ++cursor;
                 }
-                if (cursor < input.size() && input[cursor] == ':' && is_sensitive_json_key(key)) {
-                    ++cursor;
-                    while (cursor < input.size() && (input[cursor] == ' ' || input[cursor] == '\t')) {
-                        ++cursor;
-                    }
-                    if (cursor < input.size() && input[cursor] == '"') {
-                        size_t val_start = cursor + 1;
-                        size_t val_end = val_start;
-                        while (val_end < input.size() && input[val_end] != '"') {
-                            if (input[val_end] == '\\' && val_end + 1 < input.size()) {
-                                val_end += 2;
-                                continue;
-                            }
-                            ++val_end;
-                        }
-                        if (val_end < input.size() && input[val_end] == '"') {
-                            std::string_view val_view(input.data() + val_start, val_end - val_start);
-                            output.append(input, pos, val_start - pos);
-                            if (!val_view.empty() && val_view != "[REDACTED]" &&
-                                val_view != "[REDACTED_TOKEN]" && val_view != "[REDACTED_PRIVATE_KEY]") {
-                                output += "[REDACTED]";
-                            } else {
-                                output.append(val_view);
-                            }
-                            output.push_back('"');
-                            pos = val_end + 1;
+                if (cursor < input.size() && input[cursor] == '"') {
+                    size_t val_start = cursor + 1;
+                    size_t val_end = val_start;
+                    while (val_end < input.size() && input[val_end] != '"') {
+                        if (input[val_end] == '\\' && val_end + 1 < input.size()) {
+                            val_end += 2;
                             continue;
                         }
+                        ++val_end;
+                    }
+                    if (val_end < input.size()) {
+                        std::string_view val_view(input.data() + val_start, val_end - val_start);
+                        output.append(input, pos, val_start - pos);
+                        if (!val_view.empty() && val_view != "[REDACTED]" &&
+                            val_view != "[REDACTED_TOKEN]" && val_view != "[REDACTED_PRIVATE_KEY]") {
+                            output += "[REDACTED]";
+                        } else {
+                            output.append(val_view);
+                        }
+                        output.push_back('"');
+                        pos = val_end + 1;
+                        continue;
                     }
                 }
             }
+            output.append(input, pos, (key_end + 1) - pos);
+            pos = key_end + 1;
+            continue;
         }
         output.push_back(input[pos]);
         ++pos;
@@ -491,53 +701,97 @@ inline void redact_json_value(JsonValue& value) {
         return;
     }
     if (value.is_object()) {
+        JsonValue::Object updated;
         for (auto& [key, element] : value.as_object_mut()) {
-            if (element.is_string() && is_sensitive_json_key(key)) {
-                const std::string& val_str = element.as_string();
-                if (!val_str.empty() && val_str != "[REDACTED]" && val_str != "[REDACTED_TOKEN]" &&
-                    val_str != "[REDACTED_PRIVATE_KEY]") {
-                    element = JsonValue(std::string("[REDACTED]"));
+            std::string safe_key = redact_secrets(key);
+            if (is_sensitive_json_key(key) && !element.is_null()) {
+                if (element.is_string()) {
+                    const std::string& val_str = element.as_string();
+                    if (!val_str.empty() && val_str != "[REDACTED]" && val_str != "[REDACTED_TOKEN]" &&
+                        val_str != "[REDACTED_PRIVATE_KEY]") {
+                        updated[std::move(safe_key)] = JsonValue(std::string("[REDACTED]"));
+                        continue;
+                    }
+                } else {
+                    updated[std::move(safe_key)] = JsonValue(std::string("[REDACTED]"));
                     continue;
                 }
             }
             redact_json_value(element);
+            updated[std::move(safe_key)] = std::move(element);
         }
+        value = JsonValue(std::move(updated));
     }
+}
+
+inline std::vector<std::string> split_field_segments(const std::string& dotted_path) {
+    std::vector<std::string> segs;
+    std::string cur;
+    for (size_t i = 0; i < dotted_path.size(); ++i) {
+        if (dotted_path[i] == '\\' && i + 1 < dotted_path.size() &&
+            (dotted_path[i + 1] == '.' || dotted_path[i + 1] == '\\')) {
+            cur.push_back(dotted_path[++i]);
+            continue;
+        }
+        if (dotted_path[i] == '.') {
+            segs.push_back(std::move(cur));
+            cur.clear();
+            continue;
+        }
+        cur.push_back(dotted_path[i]);
+    }
+    segs.push_back(std::move(cur));
+    return segs;
 }
 
 inline bool lookup_dotted_path(const JsonValue& source, const std::string& dotted_path, JsonValue& out_value) {
     const JsonValue* current = &source;
-    size_t start = 0;
-    while (start <= dotted_path.size()) {
-        size_t dot = dotted_path.find('.', start);
-        std::string segment = (dot == std::string::npos)
-            ? dotted_path.substr(start)
-            : dotted_path.substr(start, dot - start);
-        if (segment.empty() || !current->is_object() || !current->contains(segment)) {
+    auto segs = split_field_segments(dotted_path);
+    for (size_t i = 0; i < segs.size(); ++i) {
+        const std::string& segment = segs[i];
+        if (segment.empty()) return false;
+        if (current->is_object()) {
+            if (current->contains(segment)) {
+                current = &current->at_or_null(segment);
+                continue;
+            }
+            std::string rest;
+            for (size_t j = i; j < segs.size(); ++j) {
+                if (j > i) rest.push_back('.');
+                rest += segs[j];
+            }
+            if (current->contains(rest)) {
+                out_value = current->at_or_null(rest);
+                return true;
+            }
             return false;
         }
-        current = &current->at_or_null(segment);
-        if (dot == std::string::npos) {
-            out_value = *current;
-            return true;
+        if (current->is_array()) {
+            size_t idx = 0;
+            bool all_digits = !segment.empty();
+            for (unsigned char ch : segment) {
+                if (!std::isdigit(ch)) { all_digits = false; break; }
+            }
+            if (!all_digits) return false;
+            try { idx = static_cast<size_t>(std::stoull(segment)); } catch (...) { return false; }
+            const auto& arr = current->as_array();
+            if (idx >= arr.size()) return false;
+            current = &arr[idx];
+            continue;
         }
-        start = dot + 1;
+        return false;
     }
-    return false;
+    out_value = *current;
+    return true;
 }
 
 inline void insert_dotted_path(JsonValue& target, const std::string& dotted_path, JsonValue value) {
     JsonValue* current = &target;
-    size_t start = 0;
-    while (start <= dotted_path.size()) {
-        size_t dot = dotted_path.find('.', start);
-        std::string segment = (dot == std::string::npos)
-            ? dotted_path.substr(start)
-            : dotted_path.substr(start, dot - start);
-        if (segment.empty()) {
-            return;
-        }
-        if (dot == std::string::npos) {
+    auto segs = split_field_segments(dotted_path);
+    for (size_t i = 0; i < segs.size(); ++i) {
+        const std::string& segment = segs[i];
+        if (segment.empty()) return;
+        if (i + 1 == segs.size()) {
             current->as_object_mut()[segment] = std::move(value);
             return;
         }
@@ -545,8 +799,27 @@ inline void insert_dotted_path(JsonValue& target, const std::string& dotted_path
             current->as_object_mut()[segment] = JsonValue::object();
         }
         current = &current->as_object_mut()[segment];
-        start = dot + 1;
     }
+}
+
+inline std::vector<std::string> parse_fields_csv(const std::string& fields_csv) {
+    std::vector<std::string> fields;
+    std::stringstream stream(fields_csv);
+    std::string field_path;
+    while (std::getline(stream, field_path, ',')) {
+        while (!field_path.empty() && (field_path.front() == ' ' || field_path.front() == '\t' ||
+                                       field_path.front() == '\r' || field_path.front() == '\n')) {
+            field_path.erase(field_path.begin());
+        }
+        while (!field_path.empty() && (field_path.back() == ' ' || field_path.back() == '\t' ||
+                                       field_path.back() == '\r' || field_path.back() == '\n')) {
+            field_path.pop_back();
+        }
+        if (!field_path.empty()) {
+            fields.push_back(std::move(field_path));
+        }
+    }
+    return fields;
 }
 
 inline JsonValue project_json_fields(const JsonValue& source_object, const std::string& fields_csv) {
@@ -554,18 +827,7 @@ inline JsonValue project_json_fields(const JsonValue& source_object, const std::
         return source_object;
     }
     JsonValue projected = JsonValue::object();
-    std::stringstream stream(fields_csv);
-    std::string field_path;
-    while (std::getline(stream, field_path, ',')) {
-        while (!field_path.empty() && (field_path.front() == ' ' || field_path.front() == '\t')) {
-            field_path.erase(field_path.begin());
-        }
-        while (!field_path.empty() && (field_path.back() == ' ' || field_path.back() == '\t')) {
-            field_path.pop_back();
-        }
-        if (field_path.empty()) {
-            continue;
-        }
+    for (const auto& field_path : parse_fields_csv(fields_csv)) {
         JsonValue found_value;
         if (lookup_dotted_path(source_object, field_path, found_value)) {
             insert_dotted_path(projected, field_path, std::move(found_value));
@@ -585,14 +847,14 @@ inline bool is_interactive_stdin() {
     if (const char* non_interactive_env = std::getenv("GDPM_NON_INTERACTIVE"); non_interactive_env && *non_interactive_env) {
         std::string value(non_interactive_env);
         std::transform(value.begin(), value.end(), value.begin(), lower_ascii_char);
-        if (value == "1" || value == "true") {
+        if (value == "1" || value == "true" || value == "yes" || value == "on") {
             return false;
         }
     }
 #if !defined(_WIN32)
-    return ::isatty(STDIN_FILENO) != 0;
+    return ::isatty(STDIN_FILENO) != 0 && ::isatty(STDOUT_FILENO) != 0;
 #else
-    return ::_isatty(::_fileno(stdin)) != 0;
+    return ::_isatty(::_fileno(stdin)) != 0 && ::_isatty(::_fileno(stdout)) != 0;
 #endif
 }
 

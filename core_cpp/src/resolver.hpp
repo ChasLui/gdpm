@@ -51,6 +51,83 @@ struct ResolveOutput {
     std::map<std::string, ResolvedPackage> packages;
 };
 
+inline bool resolve_registry_shard_url(
+    const std::string& reg_url,
+    const std::string& tmpl_raw,
+    const std::string& pkg_id,
+    std::string& out_url,
+    std::string& err_out
+) {
+    if (!is_valid_pkg_id(pkg_id)) {
+        err_out = "Invalid dependency package ID '" + pkg_id + "'";
+        return false;
+    }
+    if (tmpl_raw.empty() || tmpl_raw.find('\0') != std::string::npos) {
+        err_out = "Invalid empty or NUL packages_path_template";
+        return false;
+    }
+    if (tmpl_raw.find("://") != std::string::npos || tmpl_raw.front() == '/' || tmpl_raw.front() == '\\' ||
+        tmpl_raw.find('\\') != std::string::npos) {
+        err_out = "Unsafe packages_path_template: must be a relative path";
+        return false;
+    }
+    for (unsigned char ch : tmpl_raw) {
+        if (ch <= 0x20 || ch == 0x7F) {
+            err_out = "Unsafe control or whitespace character in packages_path_template";
+            return false;
+        }
+    }
+    std::string tmpl = tmpl_raw;
+    size_t ph = 0;
+    while ((ph = tmpl.find("{name}", ph)) != std::string::npos) {
+        tmpl.replace(ph, 6, pkg_id);
+        ph += pkg_id.size();
+    }
+    size_t tq = tmpl.find_first_of("?#");
+    std::string tmpl_path = (tq == std::string::npos) ? tmpl : tmpl.substr(0, tq);
+    size_t seg_pos = 0;
+    while (seg_pos <= tmpl_path.size()) {
+        size_t sl = tmpl_path.find('/', seg_pos);
+        std::string seg = (sl == std::string::npos) ? tmpl_path.substr(seg_pos) : tmpl_path.substr(seg_pos, sl - seg_pos);
+        if (seg == ".." || seg == "." || (seg.empty() && sl != std::string::npos)) {
+            err_out = "Unsafe path segment in packages_path_template: " + tmpl_raw;
+            return false;
+        }
+        if (sl == std::string::npos) break;
+        seg_pos = sl + 1;
+    }
+    auto sc = reg_url.find("://");
+    if (sc == std::string::npos) {
+        err_out = "Invalid registry URL: " + reg_url;
+        return false;
+    }
+    size_t qpos = reg_url.find_first_of("?#", sc + 3);
+    std::string clean_reg = (qpos == std::string::npos) ? reg_url : reg_url.substr(0, qpos);
+    size_t first_path_slash = clean_reg.find('/', sc + 3);
+    std::string base;
+    if (first_path_slash == std::string::npos) {
+        base = clean_reg + "/";
+    } else {
+        size_t last_slash = clean_reg.rfind('/');
+        base = clean_reg.substr(0, last_slash + 1);
+    }
+    std::string candidate = base + tmpl;
+    if (extract_scheme_lower(reg_url) == "file") {
+        if (candidate.find("..") != std::string::npos && tmpl_path.find("..") != std::string::npos) {
+            err_out = "Unsafe file:// shard template traversal";
+            return false;
+        }
+    } else {
+        if (extract_scheme_lower(candidate) != extract_scheme_lower(reg_url) ||
+            extract_host_port(candidate) != extract_host_port(reg_url)) {
+            err_out = "packages_path_template must remain on the registry origin";
+            return false;
+        }
+    }
+    out_url = std::move(candidate);
+    return true;
+}
+
 inline bool map_http_response_error(
     const HttpResponse& resp,
     const std::string& label,
@@ -77,7 +154,7 @@ inline bool map_http_response_error(
         err_msg = "Upstream 5xx from " + label;
         return true;
     }
-    if (!resp.error.empty() || resp.status_code == 0 || resp.status_code >= 400) {
+    if (!resp.error.empty() || resp.status_code < 200 || resp.status_code >= 300) {
         err_code = "ERR_NETWORK_TIMEOUT";
         err_msg = "Fetch failed for " + label + (resp.error.empty() ? "" : ": " + resp.error);
         return true;
@@ -154,11 +231,15 @@ class FlatResolver {
             return true;
         }
 
-        std::string base = reg_url.substr(0, reg_url.rfind('/') + 1);
         std::string tmpl = idx_json.get_string("packages_path_template", "packages/{name}.json");
-        auto ph = tmpl.find("{name}");
-        if (ph != std::string::npos) tmpl.replace(ph, 6, pkg_id);
-        auto presp = http_get(base + tmpl, hdrs, "", mirrors_, timeout_sec_, ca, max_retries_, http_cache_dir_);
+        std::string shard_url;
+        std::string shard_err;
+        if (!resolve_registry_shard_url(reg_url, tmpl, pkg_id, shard_url, shard_err)) {
+            err_code = "ERR_SCHEMA_INVALID";
+            err_msg = shard_err;
+            return false;
+        }
+        auto presp = http_get(shard_url, hdrs, "", mirrors_, timeout_sec_, ca, max_retries_, http_cache_dir_);
         if (map_http_response_error(presp, "package " + pkg_id, err_code, err_msg)) {
             return false;
         }
@@ -208,8 +289,15 @@ class FlatResolver {
         }
         SemVer best_sv;
         bool found = false;
+        bool range_opts_prerelease = false;
+        for (const auto& cl : rng.clauses) {
+            for (const auto& c : cl) {
+                if (!c.synthetic_upper && !c.ver.prerelease.empty()) range_opts_prerelease = true;
+            }
+        }
         for (const auto& rel : rels.as_array()) {
             if (rel.get_bool("draft", false)) continue;
+            if (rel.get_bool("prerelease", false) && !range_opts_prerelease) continue;
             std::string tag = rel.get_string("tag_name");
             auto sv = SemVer::parse(tag);
             if (!sv || !rng.matches(*sv)) continue;
@@ -222,8 +310,9 @@ class FlatResolver {
                 if (rel.contains("assets") && rel.at_or_null("assets").is_array()) {
                     for (const auto& a : rel.at_or_null("assets").as_array()) {
                         std::string aname = a.get_string("name");
-                        if (aname.size() > 4 && aname.substr(aname.size() - 4) == ".zip") {
-                            best_dl = a.get_string("browser_download_url");
+                        std::string asset_url = a.get_string("browser_download_url");
+                        if (aname.size() > 4 && aname.substr(aname.size() - 4) == ".zip" && !asset_url.empty()) {
+                            best_dl = asset_url;
                             break;
                         }
                     }
@@ -279,7 +368,7 @@ public:
         const std::set<std::string>& update_targets = {}
     ) {
         ResolveOutput out;
-        auto host_sv = SemVer::parse(host_godot_version_).value_or(SemVer{4, 7, 2, ""});
+        auto host_sv = SemVer::parse_godot_version(host_godot_version_).value_or(SemVer{4, 7, 2, ""});
         const auto& registries = manifest.at_or_null("registries");
         const auto& overrides = manifest.at_or_null("overrides");
 
@@ -291,19 +380,56 @@ public:
         std::map<std::string, std::vector<Constraint>> constraints;
         std::map<std::string, std::string> source_origin;
         std::map<std::string, std::string> preferred_alias;
-        std::map<std::string, bool> is_prod_reachable;
         std::map<std::string, JsonValue> root_specs;
-        std::set<std::string> visited_local_paths;
+        std::set<std::string> expanded_local_paths;
+        std::set<std::string> resolved_non_reg_overrides;
+        std::map<std::string, std::set<std::string>> excluded_versions;
         std::deque<std::string> queue;
 
-        auto enqueue_override_if_object = [&](const std::string& pkg_id, bool is_dev) -> bool {
+        auto load_extraction_from_lock = [&](ResolvedPackage& rp, const JsonValue& lp, const std::string& pkg_id) {
+            if (lp.contains("extraction") && lp.at_or_null("extraction").is_object()) {
+                const auto& ext = lp.at_or_null("extraction");
+                rp.strip_single_root = ext.get_bool("strip_single_root", rp.strip_single_root);
+                if (ext.contains("subfolder") && ext.at_or_null("subfolder").is_string()) {
+                    rp.subfolder = ext.get_string("subfolder");
+                }
+                if (ext.contains("exclude") && ext.at_or_null("exclude").is_array()) {
+                    rp.exclude.clear();
+                    for (const auto& ex : ext.at_or_null("exclude").as_array()) {
+                        if (ex.is_string()) rp.exclude.push_back(ex.as_string());
+                    }
+                }
+                if (ext.contains("executable_paths") && ext.at_or_null("executable_paths").is_array()) {
+                    rp.executable_paths.clear();
+                    for (const auto& ep : ext.at_or_null("executable_paths").as_array()) {
+                        if (ep.is_string()) rp.executable_paths.push_back(ep.as_string());
+                    }
+                }
+            }
+            if (root_specs.count(pkg_id)) {
+                const auto& rs = root_specs[pkg_id];
+                if (rs.contains("subfolder") && rs.at_or_null("subfolder").is_string()) {
+                    rp.subfolder = rs.get_string("subfolder");
+                }
+                if (rs.contains("exclude") && rs.at_or_null("exclude").is_array() && rp.exclude.empty()) {
+                    for (const auto& ex : rs.at_or_null("exclude").as_array()) {
+                        if (ex.is_string()) rp.exclude.push_back(ex.as_string());
+                    }
+                }
+            }
+            if (lp.contains("requires_editor")) rp.requires_editor = lp.get_bool("requires_editor", false);
+            if (lp.contains("bin") && lp.at_or_null("bin").is_object()) rp.bin = lp.at_or_null("bin");
+            if (lp.contains("godot_version") && lp.at_or_null("godot_version").is_string()) {
+                rp.godot_version = lp.get_string("godot_version");
+            }
+        };
+
+        auto enqueue_override_if_object = [&](const std::string& pkg_id) -> bool {
             if (!overrides.is_object() || !overrides.contains(pkg_id)) return false;
             const auto& ov = overrides.at_or_null(pkg_id);
             if (!ov.is_object()) return false;
             std::string ov_src = ov.get_string("source", "registry");
-            if (ov_src == "local" || ov_src == "github") {
-                if (!is_dev) is_prod_reachable[pkg_id] = true;
-                else if (!is_prod_reachable.count(pkg_id)) is_prod_reachable[pkg_id] = false;
+            if (ov_src == "local" || ov_src == "github" || ov_src == "assetlib" || ov_src == "asset_store") {
                 queue.push_back(pkg_id);
                 return true;
             }
@@ -319,15 +445,120 @@ public:
             return false;
         };
 
-        auto seed_map = [&](const std::string& field, bool is_dev) {
+        auto check_or_record_origin = [&](const std::string& pkg_id, const std::string& orig_key) -> bool {
+            if (overrides.is_object() && overrides.contains(pkg_id)) return true;
+            if (source_origin.count(pkg_id) && source_origin[pkg_id] != orig_key) {
+                out.ok = false;
+                out.exit_code = 3;
+                out.error_code = "ERR_SOURCE_CONFLICT";
+                out.error_message = "Conflicting sources for '" + pkg_id + "': " + source_origin[pkg_id] + " vs " + orig_key;
+                return false;
+            }
+            source_origin[pkg_id] = orig_key;
+            return true;
+        };
+
+        auto seed_local_tree = [&](const std::string& root_id, const fs::path& root_abs, const JsonValue& root_spec, bool is_override) {
+            std::vector<std::string> active_stack;
+            auto dfs = [&](auto&& self, const std::string& cur_pkg, const fs::path& cur_dir, const std::string& cur_rel, const JsonValue& cur_spec, bool cur_ov) -> bool {
+                std::string canon_str = cur_dir.string();
+                if (std::find(active_stack.begin(), active_stack.end(), canon_str) != active_stack.end()) {
+                    out.warnings.push_back("Circular local dependency detected: " + cur_pkg);
+                    return true;
+                }
+                if (!out.packages.count(cur_pkg)) {
+                    ResolvedPackage rp;
+                    rp.pkg_id = cur_pkg;
+                    rp.source = "local";
+                    rp.version = "0.0.0-local";
+                    rp.local_path = cur_rel;
+                    rp.abs_local_path = cur_dir;
+                    rp.link = cur_spec.get_bool("link", false);
+                    rp.auto_enable = cur_spec.get_bool("auto_enable", false);
+                    rp.overridden = cur_ov;
+                    out.packages[cur_pkg] = rp;
+                }
+                if (!expanded_local_paths.insert(canon_str).second) {
+                    return true;
+                }
+                active_stack.push_back(canon_str);
+                std::string lmraw;
+                if (read_file_text(cur_dir / "godot.json", lmraw)) {
+                    JsonValue lm;
+                    bool parsed = false;
+                    try { lm = parse_json(lmraw); parsed = true; } catch (...) {}
+                    if (parsed && lm.contains("dependencies") && lm.at_or_null("dependencies").is_object()) {
+                        for (const auto& [sub_id, sub_spec] : lm.at_or_null("dependencies").as_object()) {
+                            if (!validate_transitive_id(sub_id, cur_pkg)) {
+                                active_stack.pop_back();
+                                return false;
+                            }
+                            if (overrides.is_object() && overrides.contains(sub_id) && overrides.at_or_null(sub_id).is_object()) {
+                                std::string ov_src = overrides.at_or_null(sub_id).get_string("source", "registry");
+                                if (ov_src != "registry") {
+                                    out.packages[cur_pkg].dependencies.as_object_mut()[sub_id] = ov_src;
+                                    queue.push_back(sub_id);
+                                    continue;
+                                }
+                            }
+                            std::string sub_src = sub_spec.get_string("source", "registry");
+                            if (sub_src == "local") {
+                                std::string sub_rel = sub_spec.get_string("path");
+                                fs::path sub_abs = safe_weakly_canonical(cur_dir / sub_rel);
+                                std::error_code sub_ec;
+                                if (!fs::exists(sub_abs, sub_ec)) {
+                                    out.ok = false; out.exit_code = 6;
+                                    out.error_code = "ERR_LOCAL_DEP_MISSING";
+                                    out.error_message = "Nested local dependency not found: " + sub_abs.string();
+                                    active_stack.pop_back();
+                                    return false;
+                                }
+                                if (!check_or_record_origin(sub_id, "local:" + sub_abs.string())) {
+                                    active_stack.pop_back();
+                                    return false;
+                                }
+                                out.packages[cur_pkg].dependencies.as_object_mut()[sub_id] = "local:" + sub_rel;
+                                if (!self(self, sub_id, sub_abs, safe_relative_generic(sub_abs, project_root), sub_spec, false)) {
+                                    active_stack.pop_back();
+                                    return false;
+                                }
+                            } else if (sub_src == "registry") {
+                                std::string rstr = sub_spec.get_string("version");
+                                auto rng = SemVerRange::parse(rstr);
+                                if (!rng) {
+                                    out.ok = false; out.exit_code = 2; out.error_code = "ERR_MANIFEST_INVALID";
+                                    out.error_message = "Invalid SemVer range: " + rstr;
+                                    active_stack.pop_back();
+                                    return false;
+                                }
+                                std::string sub_alias = sub_spec.get_string("registry", "default");
+                                if (registries.contains(sub_alias)) {
+                                    if (!check_or_record_origin(sub_id, "registry:" + registries.get_string(sub_alias))) {
+                                        active_stack.pop_back();
+                                        return false;
+                                    }
+                                    if (!preferred_alias.count(sub_id)) preferred_alias[sub_id] = sub_alias;
+                                }
+                                constraints[sub_id].push_back({cur_pkg, rstr, *rng});
+                                out.packages[cur_pkg].dependencies.as_object_mut()[sub_id] = rstr;
+                                queue.push_back(sub_id);
+                            }
+                        }
+                    }
+                }
+                active_stack.pop_back();
+                return true;
+            };
+            return dfs(dfs, root_id, root_abs, root_spec.get_string("path"), root_spec, is_override);
+        };
+
+        auto seed_map = [&](const std::string& field) {
             if (!manifest.contains(field) || !manifest.at_or_null(field).is_object()) return;
             for (const auto& [pkg_id, spec] : manifest.at_or_null(field).as_object()) {
                 if (!validate_transitive_id(pkg_id, "root")) return;
                 root_specs[pkg_id] = spec;
-                if (!is_dev) is_prod_reachable[pkg_id] = true;
-                else if (!is_prod_reachable.count(pkg_id)) is_prod_reachable[pkg_id] = false;
 
-                if (enqueue_override_if_object(pkg_id, is_dev)) {
+                if (enqueue_override_if_object(pkg_id)) {
                     continue;
                 }
 
@@ -342,85 +573,21 @@ public:
                         out.error_message = "Local dependency path not found: " + abs_p.string();
                         return;
                     }
-                    visited_local_paths.insert(abs_p.string());
-                    ResolvedPackage rp;
-                    rp.pkg_id = pkg_id; rp.source = "local"; rp.version = "0.0.0-local";
-                    rp.local_path = rel; rp.abs_local_path = abs_p;
-                    rp.link = spec.get_bool("link", false);
-                    rp.auto_enable = spec.get_bool("auto_enable", false);
-                    rp.is_dev = !is_prod_reachable[pkg_id];
-                    std::string orig_key = "local:" + abs_p.string();
-                    if (source_origin.count(pkg_id) && source_origin[pkg_id] != orig_key) {
-                        out.ok = false; out.exit_code = 3; out.error_code = "ERR_SOURCE_CONFLICT";
-                        out.error_message = "Conflicting sources for '" + pkg_id + "': " + source_origin[pkg_id] + " vs " + orig_key;
-                        return;
-                    }
-                    out.packages[pkg_id] = rp;
-                    source_origin[pkg_id] = orig_key;
-
-                    std::deque<std::pair<std::string, fs::path>> local_q;
-                    local_q.push_back({pkg_id, abs_p});
-                    while (!local_q.empty()) {
-                        auto [cur_pkg, cur_dir] = local_q.front();
-                        local_q.pop_front();
-                        std::string lmraw;
-                        if (!read_file_text(cur_dir / "godot.json", lmraw)) continue;
-                        JsonValue lm;
-                        try { lm = parse_json(lmraw); } catch (...) { continue; }
-                        if (!lm.contains("dependencies") || !lm.at_or_null("dependencies").is_object()) continue;
-                        for (const auto& [sub_id, sub_spec] : lm.at_or_null("dependencies").as_object()) {
-                            if (!validate_transitive_id(sub_id, cur_pkg)) return;
-                            if (is_prod_reachable[cur_pkg]) is_prod_reachable[sub_id] = true;
-                            else if (!is_prod_reachable.count(sub_id)) is_prod_reachable[sub_id] = false;
-
-                            std::string sub_src = sub_spec.get_string("source", "registry");
-                            if (sub_src == "local") {
-                                std::string sub_rel = sub_spec.get_string("path");
-                                fs::path sub_abs = safe_weakly_canonical(cur_dir / sub_rel);
-                                std::error_code sub_ec;
-                                if (!fs::exists(sub_abs, sub_ec)) {
-                                    out.ok = false; out.exit_code = 6;
-                                    out.error_code = "ERR_LOCAL_DEP_MISSING";
-                                    out.error_message = "Nested local dependency not found: " + sub_abs.string();
-                                    return;
-                                }
-                                if (visited_local_paths.count(sub_abs.string())) {
-                                    out.warnings.push_back("Circular local dependency detected: " + cur_pkg + " -> " + sub_id);
-                                    continue;
-                                }
-                                visited_local_paths.insert(sub_abs.string());
-                                ResolvedPackage srp;
-                                srp.pkg_id = sub_id; srp.source = "local"; srp.version = "0.0.0-local";
-                                srp.local_path = safe_relative_generic(sub_abs, project_root);
-                                srp.abs_local_path = sub_abs;
-                                srp.link = sub_spec.get_bool("link", false);
-                                srp.is_dev = !is_prod_reachable[sub_id];
-                                out.packages[sub_id] = srp;
-                                out.packages[cur_pkg].dependencies.as_object_mut()[sub_id] = "local:" + sub_rel;
-                                local_q.push_back({sub_id, sub_abs});
-                            } else if (sub_src == "registry") {
-                                std::string rstr = sub_spec.get_string("version");
-                                auto rng = SemVerRange::parse(rstr);
-                                if (!rng) {
-                                    out.ok = false; out.exit_code = 2; out.error_code = "ERR_MANIFEST_INVALID";
-                                    out.error_message = "Invalid SemVer range: " + rstr; return;
-                                }
-                                if (sub_spec.contains("registry") && sub_spec.at_or_null("registry").is_string()) {
-                                    preferred_alias[sub_id] = sub_spec.get_string("registry");
-                                }
-                                constraints[sub_id].push_back({cur_pkg, rstr, *rng});
-                                out.packages[cur_pkg].dependencies.as_object_mut()[sub_id] = rstr;
-                                queue.push_back(sub_id);
-                            }
-                        }
-                    }
+                    if (!check_or_record_origin(pkg_id, "local:" + abs_p.string())) return;
+                    if (!seed_local_tree(pkg_id, abs_p, spec, false)) return;
                     continue;
                 }
 
                 if (src == "asset_store") {
                     std::string store_url = spec.get_string("store_url");
                     std::string bridge_alias = spec.get_string("registry", "default");
-                    if (offline && existing_lock.is_object() && existing_lock.at_or_null("packages").contains(pkg_id)) {
+                    if (!check_or_record_origin(pkg_id, "asset_store:" + store_url)) return;
+                    if (offline) {
+                        if (!existing_lock.is_object() || !existing_lock.at_or_null("packages").contains(pkg_id)) {
+                            out.ok = false; out.exit_code = 4; out.error_code = "ERR_NETWORK_TIMEOUT";
+                            out.error_message = "Offline mode: asset_store package '" + pkg_id + "' not in godot-lock.json";
+                            return;
+                        }
                         const auto& lp = existing_lock.at_or_null("packages").at_or_null(pkg_id);
                         ResolvedPackage rp;
                         rp.pkg_id = pkg_id;
@@ -432,12 +599,58 @@ public:
                         rp.download_url = lp.at_or_null("download").get_string("url");
                         rp.archive_sha256 = lp.at_or_null("download").get_string("archive_sha256");
                         rp.strip_single_root = true;
-                        rp.subfolder = spec.get_string("subfolder", "");
                         rp.auto_enable = spec.get_bool("auto_enable", lp.get_bool("auto_enable", false));
-                        rp.is_dev = !is_prod_reachable[pkg_id];
-                        out.packages[pkg_id] = std::move(rp);
-                        source_origin[pkg_id] = "asset_store:" + store_url;
+                        rp.dependencies = lp.at_or_null("dependencies");
+                        load_extraction_from_lock(rp, lp, pkg_id);
+                        out.packages[pkg_id] = rp;
+                        if (rp.dependencies.is_object()) {
+                            for (const auto& [tdep, _] : rp.dependencies.as_object()) {
+                                if (!validate_transitive_id(tdep, pkg_id)) return;
+                                if (!preferred_alias.count(tdep)) preferred_alias[tdep] = rp.registry_alias;
+                                queue.push_back(tdep);
+                            }
+                        }
                         continue;
+                    }
+                    std::string rstr = spec.get_string("version");
+                    auto rng = SemVerRange::parse(rstr);
+                    if (!rng) {
+                        out.ok = false; out.exit_code = 2;
+                        out.error_code = "ERR_MANIFEST_INVALID";
+                        out.error_message = "Invalid SemVer range for '" + pkg_id + "': " + rstr;
+                        return;
+                    }
+                    bool keep_lock = (prefer_lock || (!update_targets.empty() && !update_targets.count(pkg_id))) &&
+                                     existing_lock.is_object() && existing_lock.at_or_null("packages").contains(pkg_id);
+                    if (keep_lock) {
+                        const auto& lp = existing_lock.at_or_null("packages").at_or_null(pkg_id);
+                        auto lsv = SemVer::parse(lp.get_string("version"));
+                        if (lp.get_string("source") == "asset_store" && lsv && rng->matches(*lsv) &&
+                            lp.at_or_null("resolved_from").get_string("store_url", store_url) == store_url) {
+                            ResolvedPackage rp;
+                            rp.pkg_id = pkg_id; rp.source = "asset_store"; rp.store_url = store_url;
+                            rp.version = lp.get_string("version");
+                            rp.registry_alias = lp.at_or_null("resolved_from").get_string("bridge_registry", bridge_alias);
+                            rp.registry_url = lp.at_or_null("resolved_from").get_string("bridge_registry_url");
+                            rp.download_url = lp.at_or_null("download").get_string("url");
+                            rp.archive_sha256 = lp.at_or_null("download").get_string("archive_sha256");
+                            rp.strip_single_root = true;
+                            rp.auto_enable = spec.get_bool("auto_enable", lp.get_bool("auto_enable", false));
+                            rp.dependencies = lp.at_or_null("dependencies");
+                            load_extraction_from_lock(rp, lp, pkg_id);
+                            out.packages[pkg_id] = rp;
+                            if (rp.dependencies.is_object()) {
+                                for (const auto& [tdep, trv] : rp.dependencies.as_object()) {
+                                    if (!validate_transitive_id(tdep, pkg_id)) return;
+                                    auto trng = SemVerRange::parse(trv.as_string());
+                                    if (!trng) continue;
+                                    if (!preferred_alias.count(tdep)) preferred_alias[tdep] = rp.registry_alias;
+                                    constraints[tdep].push_back({pkg_id + "@" + rp.version, trv.as_string(), *trng});
+                                    queue.push_back(tdep);
+                                }
+                            }
+                            continue;
+                        }
                     }
                     if (!registries.contains(bridge_alias)) {
                         out.ok = false; out.exit_code = 4;
@@ -464,14 +677,6 @@ public:
                         out.error_message = "Asset Store bridge store_url mismatch for '" + pkg_id + "'";
                         return;
                     }
-                    std::string rstr = spec.get_string("version");
-                    auto rng = SemVerRange::parse(rstr);
-                    if (!rng) {
-                        out.ok = false; out.exit_code = 2;
-                        out.error_code = "ERR_MANIFEST_INVALID";
-                        out.error_message = "Invalid SemVer range for '" + pkg_id + "': " + rstr;
-                        return;
-                    }
                     std::string best_ver;
                     SemVer best_sv;
                     JsonValue best_vmeta;
@@ -482,7 +687,12 @@ public:
                         if (!sv || !rng->matches(*sv)) continue;
                         std::string gv_str = vmeta.get_string("godot_version", ">=4.7.0 <5.0.0");
                         auto gvr = SemVerRange::parse(gv_str);
-                        if (gvr && !gvr->matches(host_sv)) continue;
+                        if (!gvr) {
+                            out.ok = false; out.exit_code = 4; out.error_code = "ERR_SCHEMA_INVALID";
+                            out.error_message = "Invalid godot_version constraint '" + gv_str + "' for '" + pkg_id + "@" + vstr + "'";
+                            return;
+                        }
+                        if (!gvr->matches(host_sv)) continue;
                         std::string vf = vmeta.get_string("engine_flavor", "any");
                         if (vf != "any" && vf != host_engine_flavor_) continue;
                         if (!found || *sv > best_sv) {
@@ -509,18 +719,19 @@ public:
                     rp.auto_enable = spec.get_bool("auto_enable", false);
                     rp.godot_version = best_vmeta.get_string("godot_version", ">=4.7.0 <5.0.0");
                     rp.dependencies = best_vmeta.contains("dependencies") ? best_vmeta.at_or_null("dependencies") : JsonValue::object();
-                    rp.is_dev = !is_prod_reachable[pkg_id];
                     out.packages[pkg_id] = rp;
-                    source_origin[pkg_id] = "asset_store:" + store_url;
                     if (rp.dependencies.is_object()) {
                         for (const auto& [tdep, trange_val] : rp.dependencies.as_object()) {
                             if (!validate_transitive_id(tdep, pkg_id + "@" + best_ver)) return;
                             auto trng = SemVerRange::parse(trange_val.as_string());
-                            if (!trng) continue;
+                            if (!trng) {
+                                out.ok = false; out.exit_code = 4; out.error_code = "ERR_SCHEMA_INVALID";
+                                out.error_message = "Invalid transitive SemVer range '" + trange_val.as_string() + "' for '" + tdep + "'";
+                                return;
+                            }
+                            if (!check_or_record_origin(tdep, "registry:" + bridge_url)) return;
                             if (!preferred_alias.count(tdep)) preferred_alias[tdep] = bridge_alias;
                             constraints[tdep].push_back({pkg_id + "@" + best_ver, trange_val.as_string(), *trng});
-                            if (is_prod_reachable[pkg_id]) is_prod_reachable[tdep] = true;
-                            else if (!is_prod_reachable.count(tdep)) is_prod_reachable[tdep] = false;
                             queue.push_back(tdep);
                         }
                     }
@@ -533,6 +744,7 @@ public:
                         out.ok = false; out.exit_code = 2; out.error_code = "ERR_MANIFEST_INVALID";
                         out.error_message = "Missing asset_id for assetlib package '" + pkg_id + "'"; return;
                     }
+                    if (!check_or_record_origin(pkg_id, "assetlib:" + aid)) return;
                     if (offline) {
                         if (!existing_lock.is_object() || !existing_lock.at_or_null("packages").contains(pkg_id)) {
                             out.ok = false; out.exit_code = 4; out.error_code = "ERR_NETWORK_TIMEOUT";
@@ -545,12 +757,28 @@ public:
                         rp.download_url = lp.at_or_null("download").get_string("url");
                         rp.archive_sha256 = lp.at_or_null("download").get_string("archive_sha256");
                         rp.strip_single_root = true;
-                        rp.subfolder = spec.get_string("subfolder", "");
                         rp.auto_enable = spec.get_bool("auto_enable", lp.get_bool("auto_enable", false));
-                        rp.is_dev = !is_prod_reachable[pkg_id];
+                        load_extraction_from_lock(rp, lp, pkg_id);
                         out.packages[pkg_id] = std::move(rp);
-                        source_origin[pkg_id] = "assetlib:" + aid;
                         continue;
+                    }
+                    bool keep_lock = (prefer_lock || (!update_targets.empty() && !update_targets.count(pkg_id))) &&
+                                     existing_lock.is_object() && existing_lock.at_or_null("packages").contains(pkg_id);
+                    if (keep_lock) {
+                        const auto& lp = existing_lock.at_or_null("packages").at_or_null(pkg_id);
+                        if (lp.get_string("source") == "assetlib" &&
+                            lp.at_or_null("resolved_from").get_string("asset_id") == aid) {
+                            ResolvedPackage rp;
+                            rp.pkg_id = pkg_id; rp.source = "assetlib"; rp.asset_id = aid;
+                            rp.version = lp.get_string("version");
+                            rp.download_url = lp.at_or_null("download").get_string("url");
+                            rp.archive_sha256 = lp.at_or_null("download").get_string("archive_sha256");
+                            rp.strip_single_root = true;
+                            rp.auto_enable = spec.get_bool("auto_enable", lp.get_bool("auto_enable", false));
+                            load_extraction_from_lock(rp, lp, pkg_id);
+                            out.packages[pkg_id] = std::move(rp);
+                            continue;
+                        }
                     }
                     std::string api_base = registries.contains("assetlib") ? registries.get_string("assetlib") : "https://godotengine.org/asset-library/api";
                     if (!api_base.empty() && api_base.back() == '/') api_base.pop_back();
@@ -575,9 +803,7 @@ public:
                     rp.strip_single_root = true;
                     rp.subfolder = spec.get_string("subfolder", "");
                     rp.auto_enable = spec.get_bool("auto_enable", false);
-                    rp.is_dev = !is_prod_reachable[pkg_id];
                     out.packages[pkg_id] = std::move(rp);
-                    source_origin[pkg_id] = "assetlib:" + aid;
                     continue;
                 }
 
@@ -589,6 +815,7 @@ public:
                         out.ok = false; out.exit_code = 2; out.error_code = "ERR_MANIFEST_INVALID";
                         out.error_message = "Invalid github repo or SemVer range for '" + pkg_id + "'"; return;
                     }
+                    if (!check_or_record_origin(pkg_id, "github:" + repo)) return;
                     if (offline) {
                         if (!existing_lock.is_object() || !existing_lock.at_or_null("packages").contains(pkg_id)) {
                             out.ok = false; out.exit_code = 4; out.error_code = "ERR_NETWORK_TIMEOUT";
@@ -602,15 +829,31 @@ public:
                         rp.download_url = lp.at_or_null("download").get_string("url");
                         rp.archive_sha256 = lp.at_or_null("download").get_string("archive_sha256");
                         rp.strip_single_root = true;
-                        rp.subfolder = spec.get_string("subfolder", "");
-                        if (spec.contains("exclude") && spec.at_or_null("exclude").is_array()) {
-                            for (const auto& ex : spec.at_or_null("exclude").as_array()) rp.exclude.push_back(ex.as_string());
-                        }
                         rp.auto_enable = spec.get_bool("auto_enable", lp.get_bool("auto_enable", false));
-                        rp.is_dev = !is_prod_reachable[pkg_id];
+                        load_extraction_from_lock(rp, lp, pkg_id);
                         out.packages[pkg_id] = std::move(rp);
-                        source_origin[pkg_id] = "github:" + repo;
                         continue;
+                    }
+                    bool keep_lock = (prefer_lock || (!update_targets.empty() && !update_targets.count(pkg_id))) &&
+                                     existing_lock.is_object() && existing_lock.at_or_null("packages").contains(pkg_id);
+                    if (keep_lock) {
+                        const auto& lp = existing_lock.at_or_null("packages").at_or_null(pkg_id);
+                        auto lsv = SemVer::parse(lp.get_string("version"));
+                        if (lp.get_string("source") == "github" &&
+                            lp.at_or_null("resolved_from").get_string("repo") == repo &&
+                            lsv && rng->matches(*lsv)) {
+                            ResolvedPackage rp;
+                            rp.pkg_id = pkg_id; rp.source = "github"; rp.version = lp.get_string("version");
+                            rp.github_repo = repo;
+                            rp.github_tag = lp.at_or_null("resolved_from").get_string("tag");
+                            rp.download_url = lp.at_or_null("download").get_string("url");
+                            rp.archive_sha256 = lp.at_or_null("download").get_string("archive_sha256");
+                            rp.strip_single_root = true;
+                            rp.auto_enable = spec.get_bool("auto_enable", lp.get_bool("auto_enable", false));
+                            load_extraction_from_lock(rp, lp, pkg_id);
+                            out.packages[pkg_id] = std::move(rp);
+                            continue;
+                        }
                     }
                     std::string best_ver, best_tag, best_dl;
                     if (!resolve_github_release(repo, *rng, pkg_id, best_ver, best_tag, best_dl, out.exit_code, out.error_code, out.error_message)) {
@@ -626,9 +869,7 @@ public:
                         for (const auto& ex : spec.at_or_null("exclude").as_array()) rp.exclude.push_back(ex.as_string());
                     }
                     rp.auto_enable = spec.get_bool("auto_enable", false);
-                    rp.is_dev = !is_prod_reachable[pkg_id];
                     out.packages[pkg_id] = std::move(rp);
-                    source_origin[pkg_id] = "github:" + repo;
                     continue;
                 }
 
@@ -648,13 +889,7 @@ public:
                         out.error_message = "Unknown registry alias '" + alias + "' for '" + pkg_id + "'";
                         return;
                     }
-                    std::string orig_key = "registry:" + registries.get_string(alias);
-                    if (source_origin.count(pkg_id) && source_origin[pkg_id] != orig_key) {
-                        out.ok = false; out.exit_code = 3; out.error_code = "ERR_SOURCE_CONFLICT";
-                        out.error_message = "Conflicting sources for '" + pkg_id + "': " + source_origin[pkg_id] + " vs " + orig_key;
-                        return;
-                    }
-                    source_origin[pkg_id] = orig_key;
+                    if (!check_or_record_origin(pkg_id, "registry:" + registries.get_string(alias))) return;
                     preferred_alias[pkg_id] = alias;
                     constraints[pkg_id].push_back({"root", rstr, *rng});
                     queue.push_back(pkg_id);
@@ -662,9 +897,9 @@ public:
             }
         };
 
-        seed_map("dependencies", false);
+        seed_map("dependencies");
         if (!out.ok) return out;
-        seed_map("dev_dependencies", true);
+        seed_map("dev_dependencies");
         if (!out.ok) return out;
 
         std::set<std::string> expanded_version_key;
@@ -698,6 +933,8 @@ public:
                 } else if (ov.is_object()) {
                     std::string ov_source = ov.get_string("source", "registry");
                     if (ov_source == "local") {
+                        if (resolved_non_reg_overrides.count(pkg_id)) continue;
+                        resolved_non_reg_overrides.insert(pkg_id);
                         std::string ov_rel = ov.get_string("path");
                         fs::path ov_abs = safe_weakly_canonical(project_root / ov_rel);
                         std::error_code ov_ec;
@@ -707,46 +944,15 @@ public:
                             out.error_message = "Local override path not found for '" + pkg_id + "': " + ov_abs.string();
                             return out;
                         }
-                        ResolvedPackage rp;
-                        rp.pkg_id = pkg_id;
-                        rp.source = "local";
-                        rp.version = "0.0.0-local";
-                        rp.local_path = ov_rel;
-                        rp.abs_local_path = ov_abs;
-                        rp.link = ov.get_bool("link", false);
-                        rp.auto_enable = ov.get_bool("auto_enable", root_specs.count(pkg_id) ? root_specs[pkg_id].get_bool("auto_enable", false) : false);
-                        rp.overridden = true;
-                        rp.is_dev = !is_prod_reachable[pkg_id];
-                        out.packages[pkg_id] = rp;
+                        if (!seed_local_tree(pkg_id, ov_abs, ov, true)) return out;
+                        out.packages[pkg_id].auto_enable = ov.get_bool("auto_enable", root_specs.count(pkg_id) ? root_specs[pkg_id].get_bool("auto_enable", false) : false);
+                        out.packages[pkg_id].overridden = true;
                         out.warnings.push_back("Override for '" + pkg_id + "' redirects to local path '" + ov_rel + "'");
-                        std::string local_raw;
-                        if (read_file_text(ov_abs / "godot.json", local_raw)) {
-                            try {
-                                JsonValue local_manifest = parse_json(local_raw);
-                                if (local_manifest.contains("dependencies") && local_manifest.at_or_null("dependencies").is_object()) {
-                                    for (const auto& [sub_id, sub_spec] : local_manifest.at_or_null("dependencies").as_object()) {
-                                        if (!validate_transitive_id(sub_id, pkg_id)) return out;
-                                        if (is_prod_reachable[pkg_id]) is_prod_reachable[sub_id] = true;
-                                        else if (!is_prod_reachable.count(sub_id)) is_prod_reachable[sub_id] = false;
-                                        if (sub_spec.get_string("source", "registry") == "registry") {
-                                            std::string sub_range_str = sub_spec.get_string("version");
-                                            auto sub_range = SemVerRange::parse(sub_range_str);
-                                            if (sub_range) {
-                                                if (sub_spec.contains("registry") && sub_spec.at_or_null("registry").is_string()) {
-                                                    preferred_alias[sub_id] = sub_spec.get_string("registry");
-                                                }
-                                                constraints[sub_id].push_back({pkg_id, sub_range_str, *sub_range});
-                                                out.packages[pkg_id].dependencies.as_object_mut()[sub_id] = sub_range_str;
-                                                queue.push_back(sub_id);
-                                            }
-                                        }
-                                    }
-                                }
-                            } catch (...) {}
-                        }
                         continue;
                     }
                     if (ov_source == "github") {
+                        if (resolved_non_reg_overrides.count(pkg_id)) continue;
+                        resolved_non_reg_overrides.insert(pkg_id);
                         std::string ov_repo = ov.get_string("repo");
                         std::string ov_ver_str = ov.get_string("version");
                         auto ov_range = SemVerRange::parse(ov_ver_str);
@@ -756,7 +962,12 @@ public:
                             out.error_message = "Invalid github override for '" + pkg_id + "'";
                             return out;
                         }
-                        if (offline && existing_lock.is_object() && existing_lock.at_or_null("packages").contains(pkg_id)) {
+                        if (offline) {
+                            if (!existing_lock.is_object() || !existing_lock.at_or_null("packages").contains(pkg_id)) {
+                                out.ok = false; out.exit_code = 4; out.error_code = "ERR_NETWORK_TIMEOUT";
+                                out.error_message = "Offline mode: github override '" + pkg_id + "' not in godot-lock.json";
+                                return out;
+                            }
                             const auto& lp = existing_lock.at_or_null("packages").at_or_null(pkg_id);
                             ResolvedPackage rp;
                             rp.pkg_id = pkg_id; rp.source = "github"; rp.version = lp.get_string("version");
@@ -765,9 +976,13 @@ public:
                             rp.download_url = lp.at_or_null("download").get_string("url");
                             rp.archive_sha256 = lp.at_or_null("download").get_string("archive_sha256");
                             rp.strip_single_root = true;
-                            rp.subfolder = ov.get_string("subfolder", "");
+                            rp.auto_enable = ov.get_bool("auto_enable", false);
                             rp.overridden = true;
-                            rp.is_dev = !is_prod_reachable[pkg_id];
+                            load_extraction_from_lock(rp, lp, pkg_id);
+                            if (ov.contains("exclude") && ov.at_or_null("exclude").is_array()) {
+                                rp.exclude.clear();
+                                for (const auto& ex : ov.at_or_null("exclude").as_array()) rp.exclude.push_back(ex.as_string());
+                            }
                             out.packages[pkg_id] = std::move(rp);
                             continue;
                         }
@@ -781,10 +996,122 @@ public:
                         rp.registry_url = "https://api.github.com/repos/" + ov_repo + "/releases?per_page=100";
                         rp.download_url = best_dl; rp.strip_single_root = true;
                         rp.subfolder = ov.get_string("subfolder", "");
+                        if (ov.contains("exclude") && ov.at_or_null("exclude").is_array()) {
+                            for (const auto& ex : ov.at_or_null("exclude").as_array()) rp.exclude.push_back(ex.as_string());
+                        }
+                        rp.auto_enable = ov.get_bool("auto_enable", false);
                         rp.overridden = true;
-                        rp.is_dev = !is_prod_reachable[pkg_id];
                         out.packages[pkg_id] = std::move(rp);
                         out.warnings.push_back("Override for '" + pkg_id + "' redirects to github:" + ov_repo + "@" + best_ver);
+                        continue;
+                    }
+                    if (ov_source == "assetlib") {
+                        if (resolved_non_reg_overrides.count(pkg_id)) continue;
+                        resolved_non_reg_overrides.insert(pkg_id);
+                        std::string aid = ov.get_string("asset_id");
+                        if (offline) {
+                            if (!existing_lock.is_object() || !existing_lock.at_or_null("packages").contains(pkg_id)) {
+                                out.ok = false; out.exit_code = 4; out.error_code = "ERR_NETWORK_TIMEOUT";
+                                out.error_message = "Offline mode: assetlib override '" + pkg_id + "' not in godot-lock.json";
+                                return out;
+                            }
+                            const auto& lp = existing_lock.at_or_null("packages").at_or_null(pkg_id);
+                            ResolvedPackage rp;
+                            rp.pkg_id = pkg_id; rp.source = "assetlib"; rp.asset_id = aid;
+                            rp.version = lp.get_string("version");
+                            rp.download_url = lp.at_or_null("download").get_string("url");
+                            rp.archive_sha256 = lp.at_or_null("download").get_string("archive_sha256");
+                            rp.overridden = true;
+                            load_extraction_from_lock(rp, lp, pkg_id);
+                            out.packages[pkg_id] = std::move(rp);
+                            continue;
+                        }
+                        std::string api_base = registries.contains("assetlib") ? registries.get_string("assetlib") : "https://godotengine.org/asset-library/api";
+                        if (!api_base.empty() && api_base.back() == '/') api_base.pop_back();
+                        auto resp = http_get(api_base + "/asset/" + aid, {{"Accept", "application/json"}}, "", mirrors_, timeout_sec_, "", max_retries_, http_cache_dir_);
+                        if (map_http_response_error(resp, "AssetLib API asset_id=" + aid, out.error_code, out.error_message)) {
+                            out.ok = false; out.exit_code = 4; return out;
+                        }
+                        JsonValue aj;
+                        try { aj = parse_json(resp.body); } catch (...) {
+                            out.ok = false; out.exit_code = 4; out.error_code = "ERR_SCHEMA_INVALID";
+                            out.error_message = "Invalid JSON from AssetLib API for asset_id=" + aid;
+                            return out;
+                        }
+                        ResolvedPackage rp;
+                        rp.pkg_id = pkg_id; rp.source = "assetlib"; rp.asset_id = aid;
+                        rp.registry_url = api_base + "/asset/" + aid;
+                        rp.version = aj.get_string("version_string", ov.get_string("version", "1.0.0"));
+                        rp.download_url = aj.get_string("download_url");
+                        rp.strip_single_root = true;
+                        rp.subfolder = ov.get_string("subfolder", "");
+                        rp.auto_enable = ov.get_bool("auto_enable", false);
+                        rp.overridden = true;
+                        out.packages[pkg_id] = std::move(rp);
+                        continue;
+                    }
+                    if (ov_source == "asset_store") {
+                        if (resolved_non_reg_overrides.count(pkg_id)) continue;
+                        resolved_non_reg_overrides.insert(pkg_id);
+                        std::string store_url = ov.get_string("store_url");
+                        std::string b_alias = ov.get_string("registry", "default");
+                        if (offline) {
+                            if (!existing_lock.is_object() || !existing_lock.at_or_null("packages").contains(pkg_id)) {
+                                out.ok = false; out.exit_code = 4; out.error_code = "ERR_NETWORK_TIMEOUT";
+                                out.error_message = "Offline mode: asset_store override '" + pkg_id + "' not in godot-lock.json";
+                                return out;
+                            }
+                            const auto& lp = existing_lock.at_or_null("packages").at_or_null(pkg_id);
+                            ResolvedPackage rp;
+                            rp.pkg_id = pkg_id; rp.source = "asset_store"; rp.store_url = store_url;
+                            rp.version = lp.get_string("version");
+                            rp.registry_alias = lp.at_or_null("resolved_from").get_string("bridge_registry", b_alias);
+                            rp.registry_url = lp.at_or_null("resolved_from").get_string("bridge_registry_url");
+                            rp.download_url = lp.at_or_null("download").get_string("url");
+                            rp.archive_sha256 = lp.at_or_null("download").get_string("archive_sha256");
+                            rp.overridden = true;
+                            load_extraction_from_lock(rp, lp, pkg_id);
+                            out.packages[pkg_id] = std::move(rp);
+                            continue;
+                        }
+                        if (!registries.contains(b_alias)) {
+                            out.ok = false; out.exit_code = 4; out.error_code = "ERR_UNSUPPORTED_OPERATION";
+                            out.error_message = "Asset Store override requires a configured static bridge registry";
+                            return out;
+                        }
+                        std::string b_url = registries.get_string(b_alias);
+                        JsonValue pm; std::string ec, em;
+                        if (!fetch_pkg_meta(b_alias, b_url, pkg_id, pm, ec, em)) {
+                            out.ok = false; out.exit_code = 4; out.error_code = ec; out.error_message = em;
+                            return out;
+                        }
+                        auto ov_rng = SemVerRange::parse(ov.get_string("version"));
+                        if (!ov_rng) {
+                            out.ok = false; out.exit_code = 2; out.error_code = "ERR_MANIFEST_INVALID";
+                            out.error_message = "Invalid SemVer range in asset_store override for '" + pkg_id + "'";
+                            return out;
+                        }
+                        std::string bver; SemVer bsv; JsonValue bvm; bool found = false;
+                        for (const auto& [vs, vm] : pm.at_or_null("versions").as_object()) {
+                            if (vm.get_bool("yanked", false)) continue;
+                            auto sv = SemVer::parse(vs);
+                            if (!sv || !ov_rng->matches(*sv)) continue;
+                            if (!found || *sv > bsv) { found = true; bsv = *sv; bver = vs; bvm = vm; }
+                        }
+                        if (!found) {
+                            out.ok = false; out.exit_code = 3; out.error_code = "ERR_SEMVER_CONFLICT";
+                            out.error_message = "No matching asset_store override version for '" + pkg_id + "'";
+                            return out;
+                        }
+                        ResolvedPackage rp;
+                        rp.pkg_id = pkg_id; rp.source = "asset_store"; rp.store_url = store_url;
+                        rp.version = bver; rp.registry_alias = b_alias; rp.registry_url = b_url;
+                        rp.download_url = bvm.get_string("download_url");
+                        rp.archive_sha256 = bvm.get_string("archive_sha256");
+                        rp.overridden = true;
+                        rp.subfolder = ov.get_string("subfolder", bvm.get_string("subfolder", ""));
+                        rp.auto_enable = ov.get_bool("auto_enable", false);
+                        out.packages[pkg_id] = std::move(rp);
                         continue;
                     }
                     if (ov_source == "registry") {
@@ -812,7 +1139,6 @@ public:
                 ResolvedPackage rp;
                 rp.pkg_id = pkg_id; rp.source = lp.get_string("source", "registry");
                 rp.version = lp.get_string("version");
-                rp.is_dev = !is_prod_reachable[pkg_id];
                 rp.overridden = lp.get_bool("overridden", false);
                 rp.auto_enable = root_specs.count(pkg_id)
                     ? root_specs[pkg_id].get_bool("auto_enable", lp.get_bool("auto_enable", false))
@@ -821,18 +1147,13 @@ public:
                 rp.archive_sha256 = lp.at_or_null("download").get_string("archive_sha256");
                 rp.registry_alias = alias; rp.registry_url = reg_url;
                 rp.dependencies = lp.at_or_null("dependencies");
+                load_extraction_from_lock(rp, lp, pkg_id);
                 out.packages[pkg_id] = rp;
                 std::string exp_key = pkg_id + "@" + rp.version;
                 if (expanded_version_key.insert(exp_key).second && rp.dependencies.is_object()) {
                     for (const auto& [tdep, _] : rp.dependencies.as_object()) {
                         if (!validate_transitive_id(tdep, pkg_id)) return out;
                         if (!preferred_alias.count(tdep)) preferred_alias[tdep] = alias;
-                        if (is_prod_reachable[pkg_id]) {
-                            is_prod_reachable[tdep] = true;
-                            if (out.packages.count(tdep)) out.packages[tdep].is_dev = false;
-                        } else if (!is_prod_reachable.count(tdep)) {
-                            is_prod_reachable[tdep] = false;
-                        }
                         queue.push_back(tdep);
                     }
                 }
@@ -869,13 +1190,23 @@ public:
                 return true;
             };
 
+            auto is_excluded = [&](const std::string& vstr) -> bool {
+                auto eit = excluded_versions.find(pkg_id);
+                return eit != excluded_versions.end() && eit->second.count(vstr) > 0;
+            };
+
             for (const auto& [vstr, vmeta] : pkg_meta.at_or_null("versions").as_object()) {
-                if (vmeta.get_bool("yanked", false)) continue;
+                if (vmeta.get_bool("yanked", false) || is_excluded(vstr)) continue;
                 auto sv = SemVer::parse(vstr);
                 if (!sv || !check_constraints(*sv)) continue;
                 std::string gv_str = vmeta.get_string("godot_version", ">=4.7.0 <5.0.0");
                 auto gvr = SemVerRange::parse(gv_str);
-                if (gvr && !gvr->matches(host_sv)) {
+                if (!gvr) {
+                    out.ok = false; out.exit_code = 4; out.error_code = "ERR_SCHEMA_INVALID";
+                    out.error_message = "Invalid godot_version constraint '" + gv_str + "' for '" + pkg_id + "@" + vstr + "'";
+                    return out;
+                }
+                if (!gvr->matches(host_sv)) {
                     godot_ver_rejected = true;
                     godot_ver_msg = "Package '" + pkg_id + "@" + vstr + "' requires godot_version '" + gv_str + "' (host is " + host_godot_version_ + ")";
                     continue;
@@ -896,6 +1227,37 @@ public:
             }
 
             if (!found) {
+                bool backtracked = false;
+                if (!is_overridden) {
+                    for (const auto& c : constraints[pkg_id]) {
+                        auto at_pos = c.requester.rfind('@');
+                        if (at_pos != std::string::npos) {
+                            std::string parent_id = c.requester.substr(0, at_pos);
+                            std::string parent_ver = c.requester.substr(at_pos + 1);
+                            if (parent_id != pkg_id && out.packages.count(parent_id) &&
+                                out.packages[parent_id].source == "registry" &&
+                                out.packages[parent_id].version == parent_ver &&
+                                !(overrides.is_object() && overrides.contains(parent_id))) {
+                                excluded_versions[parent_id].insert(parent_ver);
+                                for (auto& [cid, clist] : constraints) {
+                                    clist.erase(
+                                        std::remove_if(clist.begin(), clist.end(), [&](const Constraint& x) {
+                                            return x.requester == c.requester;
+                                        }),
+                                        clist.end()
+                                    );
+                                }
+                                expanded_version_key.erase(c.requester);
+                                out.packages.erase(parent_id);
+                                queue.push_front(pkg_id);
+                                queue.push_front(parent_id);
+                                backtracked = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (backtracked) continue;
                 if (flavor_rejected) {
                     out.ok = false; out.exit_code = 3;
                     out.error_code = "ERR_ENGINE_FLAVOR_MISMATCH";
@@ -946,22 +1308,27 @@ public:
             auto prev_it = out.packages.find(pkg_id);
             if (prev_it != out.packages.end() && prev_it->second.version != best_ver) {
                 std::string old_requester = pkg_id + "@" + prev_it->second.version;
+                std::vector<std::string> relaxed_targets;
                 for (auto& [cid, clist] : constraints) {
+                    size_t before = clist.size();
                     clist.erase(
                         std::remove_if(clist.begin(), clist.end(), [&](const Constraint& c) {
                             return c.requester == old_requester;
                         }),
                         clist.end()
                     );
+                    if (clist.size() < before) relaxed_targets.push_back(cid);
                 }
                 expanded_version_key.erase(old_requester);
+                for (const auto& rt : relaxed_targets) {
+                    if (!constraints[rt].empty()) queue.push_back(rt);
+                }
             }
 
             ResolvedPackage rp;
             rp.pkg_id = pkg_id;
             rp.source = "registry";
             rp.version = best_ver;
-            rp.is_dev = !is_prod_reachable[pkg_id];
             rp.overridden = is_overridden;
             rp.registry_alias = alias;
             rp.registry_url = reg_url;
@@ -995,26 +1362,17 @@ public:
                     if (!validate_transitive_id(tdep, pkg_id + "@" + best_ver)) return out;
                     std::string trstr = trange_val.as_string();
                     auto trng = SemVerRange::parse(trstr);
-                    if (!trng) continue;
+                    if (!trng) {
+                        out.ok = false; out.exit_code = 4; out.error_code = "ERR_SCHEMA_INVALID";
+                        out.error_message = "Invalid transitive SemVer range '" + trstr + "' for '" + tdep + "' declared by '" + pkg_id + "@" + best_ver + "'";
+                        return out;
+                    }
 
                     std::string t_orig = "registry:" + reg_url;
                     bool target_has_override = overrides.is_object() && overrides.contains(tdep);
-                    if (!target_has_override && source_origin.count(tdep) && source_origin[tdep] != t_orig) {
-                        out.ok = false; out.exit_code = 3;
-                        out.error_code = "ERR_SOURCE_CONFLICT";
-                        out.error_message = "Transitive source conflict for '" + tdep + "': " + source_origin[tdep] + " vs " + t_orig;
-                        return out;
-                    }
-                    if (!target_has_override) {
-                        source_origin[tdep] = t_orig;
-                        if (!preferred_alias.count(tdep)) preferred_alias[tdep] = alias;
-                    }
-
-                    if (is_prod_reachable[pkg_id]) {
-                        is_prod_reachable[tdep] = true;
-                        if (out.packages.count(tdep)) out.packages[tdep].is_dev = false;
-                    } else if (!is_prod_reachable.count(tdep)) {
-                        is_prod_reachable[tdep] = false;
+                    if (!target_has_override && !check_or_record_origin(tdep, t_orig)) return out;
+                    if (!target_has_override && !preferred_alias.count(tdep)) {
+                        preferred_alias[tdep] = alias;
                     }
 
                     if (out.packages.count(tdep) && out.packages[tdep].source == "registry") {
@@ -1052,11 +1410,31 @@ public:
                 }
             }
         }
+        std::set<std::string> prod_reachable;
+        std::deque<std::string> prod_q;
+        if (manifest.contains("dependencies") && manifest.at_or_null("dependencies").is_object()) {
+            for (const auto& [root_id, _] : manifest.at_or_null("dependencies").as_object()) {
+                if (reachable.count(root_id) && prod_reachable.insert(root_id).second) {
+                    prod_q.push_back(root_id);
+                }
+            }
+        }
+        while (!prod_q.empty()) {
+            std::string cur = prod_q.front();
+            prod_q.pop_front();
+            auto pit = out.packages.find(cur);
+            if (pit == out.packages.end() || !pit->second.dependencies.is_object()) continue;
+            for (const auto& [dep_id, _] : pit->second.dependencies.as_object()) {
+                if (reachable.count(dep_id) && prod_reachable.insert(dep_id).second) {
+                    prod_q.push_back(dep_id);
+                }
+            }
+        }
         for (auto it = out.packages.begin(); it != out.packages.end(); ) {
             if (!reachable.count(it->first)) {
                 it = out.packages.erase(it);
             } else {
-                it->second.is_dev = !is_prod_reachable[it->first];
+                it->second.is_dev = !prod_reachable.count(it->first);
                 ++it;
             }
         }

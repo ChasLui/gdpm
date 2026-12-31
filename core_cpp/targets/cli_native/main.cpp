@@ -57,6 +57,9 @@ constexpr FlagSpec kFlagSpecs[] = {
     {"--name", "name", FlagKind::String},
     {"--template", "template", FlagKind::String},
     {"--platform", "platform", FlagKind::String},
+    {"--mode", "mode", FlagKind::String},
+    {"--pkg", "pkg", FlagKind::String},
+    {"--expected-plan-hash", "expected_plan_hash", FlagKind::String},
     {"--max-age", "max_age_days", FlagKind::NonNegInt},
     {"--registry", "registry", FlagKind::String},
     {"--subfolder", "subfolder", FlagKind::String},
@@ -64,7 +67,7 @@ constexpr FlagSpec kFlagSpecs[] = {
     {"--limit", "limit", FlagKind::NonNegInt},
     {"--cursor", "cursor", FlagKind::NonNegInt},
     {"--fields", "fields", FlagKind::String},
-    {"--transport", "", FlagKind::DiscardValue},
+    {"--transport", "transport", FlagKind::String},
     {"--dev", "dev", FlagKind::Bool},
     {"--link", "link", FlagKind::Bool},
     {"--exact", "exact", FlagKind::Bool},
@@ -98,6 +101,10 @@ const FlagSpec* find_flag_spec(const std::string& arg) {
     return nullptr;
 }
 
+bool is_known_flag_token(const std::string& tok) {
+    return tok == "--json" || tok == "--read-only" || tok == "--project" || find_flag_spec(tok) != nullptr;
+}
+
 bool parse_nonneg_int(const std::string& val, int64_t& out) {
     if (val.empty()) return false;
     try {
@@ -114,7 +121,7 @@ bool parse_nonneg_int(const std::string& val, int64_t& out) {
 void emit_cli_error(const std::string& cmd, bool json_mode, const std::string& msg) {
     auto cr = gdpm::CommandResult::fail(cmd, 2, "ERR_INVALID_ARGS", msg);
     if (json_mode) std::cout << gdpm::dump_json_compact(cr.to_envelope(0)) << "\n";
-    else std::cerr << "[gdpm ERROR] ERR_INVALID_ARGS: " << msg << "\n";
+    else std::cerr << "[gdpm ERROR] ERR_INVALID_ARGS: " << gdpm::redact_secrets(msg) << "\n";
 }
 
 }
@@ -123,19 +130,6 @@ int main(int argc, char** argv) {
     if (argc < 2) { print_help(); return 0; }
 
     std::vector<std::string> args(argv + 1, argv + argc);
-    std::string cmd = args[0];
-    if (cmd == "-h" || cmd == "--help") { print_help(); return 0; }
-    if (cmd == "-V" || cmd == "--version") {
-        std::cout << "gdpm " << gdpm::kGdpmVersion << " (C++20 Native Core, ABI v" << gdpm_abi_version() << ")\n";
-        return 0;
-    }
-
-    if (cmd == "i") cmd = "install";
-    else if (cmd == "ci") cmd = "ci-install";
-    else if (cmd == "rm") cmd = "remove";
-    else if (cmd == "ls") cmd = "list";
-    else if (cmd == "up") cmd = "update";
-
     std::string project = ".";
     bool read_only = false;
     bool json_mode = false;
@@ -145,7 +139,101 @@ int main(int argc, char** argv) {
     }
     gdpm::JsonValue req = gdpm::JsonValue::object();
 
-    size_t idx = 1;
+    std::string arg_parse_error;
+    std::string cmd;
+    size_t idx = 0;
+    while (idx < args.size()) {
+        const std::string& a = args[idx];
+        if (a == "-h" || a == "--help") { print_help(); return 0; }
+        if (a == "-V" || a == "--version") {
+            std::cout << "gdpm " << gdpm::kGdpmVersion << " (C++20 Native Core, ABI v" << gdpm_abi_version() << ")\n";
+            return 0;
+        }
+        if (a == "--") { ++idx; break; }
+        if (a == "--json") { json_mode = true; ++idx; continue; }
+        if (a == "--read-only") { read_only = true; ++idx; continue; }
+        std::string flag_name = a;
+        std::string eq_val;
+        bool has_eq = false;
+        if (a.size() >= 2 && a[0] == '-' && a[1] == '-') {
+            auto eq_pos = a.find('=');
+            if (eq_pos != std::string::npos) {
+                flag_name = a.substr(0, eq_pos);
+                eq_val = a.substr(eq_pos + 1);
+                has_eq = true;
+            }
+        }
+        if (flag_name == "--project") {
+            if (has_eq) {
+                project = eq_val;
+            } else {
+                if (idx + 1 >= args.size() || is_known_flag_token(args[idx + 1])) {
+                    arg_parse_error = "Missing value for flag --project";
+                    break;
+                }
+                project = args[++idx];
+            }
+            ++idx;
+            continue;
+        }
+        if (const FlagSpec* spec = find_flag_spec(flag_name)) {
+            if (spec->kind == FlagKind::Bool) {
+                if (has_eq) {
+                    if (eq_val == "true" || eq_val == "1") req.as_object_mut()[spec->json_key] = true;
+                    else if (eq_val == "false" || eq_val == "0") req.as_object_mut()[spec->json_key] = false;
+                    else { arg_parse_error = "Invalid boolean for " + flag_name + ": " + eq_val; break; }
+                } else {
+                    req.as_object_mut()[spec->json_key] = true;
+                }
+            } else {
+                std::string val;
+                if (has_eq) {
+                    val = eq_val;
+                } else {
+                    if (idx + 1 >= args.size() || is_known_flag_token(args[idx + 1])) {
+                        arg_parse_error = std::string("Missing value for flag ") + spec->flag;
+                        break;
+                    }
+                    val = args[++idx];
+                }
+                if (spec->kind == FlagKind::String) {
+                    req.as_object_mut()[spec->json_key] = val;
+                } else if (spec->kind == FlagKind::NonNegInt) {
+                    int64_t parsed = 0;
+                    if (!parse_nonneg_int(val, parsed)) {
+                        arg_parse_error = std::string("Invalid integer for ") + spec->flag + ": " + val;
+                        break;
+                    }
+                    req.as_object_mut()[spec->json_key] = parsed;
+                }
+            }
+            ++idx;
+            continue;
+        }
+        if (a.size() >= 2 && a[0] == '-') {
+            arg_parse_error = "Unknown option: " + a;
+            break;
+        }
+        cmd = a;
+        ++idx;
+        break;
+    }
+
+    if (!arg_parse_error.empty()) {
+        emit_cli_error(cmd.empty() ? "unknown" : cmd, json_mode, arg_parse_error);
+        return 2;
+    }
+    if (cmd.empty()) {
+        print_help();
+        return 0;
+    }
+
+    if (cmd == "i") cmd = "install";
+    else if (cmd == "ci") cmd = "ci-install";
+    else if (cmd == "rm") cmd = "remove";
+    else if (cmd == "ls") cmd = "list";
+    else if (cmd == "up") cmd = "update";
+
     if (cmd == "store") {
         if (idx < args.size() && args[idx].rfind("-", 0) != 0) {
             cmd = "store_" + args[idx++];
@@ -160,36 +248,65 @@ int main(int argc, char** argv) {
     req.as_object_mut()["command"] = cmd;
     req.as_object_mut()["is_tty"] = gdpm::is_interactive_stdin();
 
-    std::string arg_parse_error;
     std::vector<std::string> positionals;
     gdpm::JsonValue tool_args = gdpm::JsonValue::array();
     bool after_dashdash = false;
     for (; idx < args.size(); ++idx) {
         const std::string& a = args[idx];
         if (after_dashdash) {
-            tool_args.as_array_mut().push_back(a);
+            if (cmd == "exec" || cmd == "dlx") tool_args.as_array_mut().push_back(a);
+            else positionals.push_back(a);
             continue;
         }
-        if (a == "--" && (cmd == "exec" || cmd == "dlx")) {
+        if (a == "--") {
             after_dashdash = true;
             continue;
         }
         if (a == "--json") { json_mode = true; continue; }
         if (a == "--read-only") { read_only = true; continue; }
-        if (a == "--project") {
-            if (idx + 1 >= args.size()) { arg_parse_error = "Missing value for flag --project"; break; }
-            project = args[++idx];
-            continue;
+        std::string flag_name = a;
+        std::string eq_val;
+        bool has_eq = false;
+        if (a.size() >= 2 && a[0] == '-' && a[1] == '-') {
+            auto eq_pos = a.find('=');
+            if (eq_pos != std::string::npos) {
+                flag_name = a.substr(0, eq_pos);
+                eq_val = a.substr(eq_pos + 1);
+                has_eq = true;
+            }
         }
-        if (const FlagSpec* spec = find_flag_spec(a)) {
-            if (spec->kind == FlagKind::Bool) {
-                req.as_object_mut()[spec->json_key] = true;
+        if (flag_name == "--project") {
+            if (has_eq) {
+                project = eq_val;
             } else {
-                if (idx + 1 >= args.size()) {
-                    arg_parse_error = std::string("Missing value for flag ") + spec->flag;
+                if (idx + 1 >= args.size() || is_known_flag_token(args[idx + 1])) {
+                    arg_parse_error = "Missing value for flag --project";
                     break;
                 }
-                const std::string& val = args[++idx];
+                project = args[++idx];
+            }
+            continue;
+        }
+        if (const FlagSpec* spec = find_flag_spec(flag_name)) {
+            if (spec->kind == FlagKind::Bool) {
+                if (has_eq) {
+                    if (eq_val == "true" || eq_val == "1") req.as_object_mut()[spec->json_key] = true;
+                    else if (eq_val == "false" || eq_val == "0") req.as_object_mut()[spec->json_key] = false;
+                    else { arg_parse_error = "Invalid boolean for " + flag_name + ": " + eq_val; break; }
+                } else {
+                    req.as_object_mut()[spec->json_key] = true;
+                }
+            } else {
+                std::string val;
+                if (has_eq) {
+                    val = eq_val;
+                } else {
+                    if (idx + 1 >= args.size() || is_known_flag_token(args[idx + 1])) {
+                        arg_parse_error = std::string("Missing value for flag ") + spec->flag;
+                        break;
+                    }
+                    val = args[++idx];
+                }
                 if (spec->kind == FlagKind::String) {
                     req.as_object_mut()[spec->json_key] = val;
                 } else if (spec->kind == FlagKind::NonNegInt) {
@@ -203,7 +320,7 @@ int main(int argc, char** argv) {
             }
             continue;
         }
-        if (a.size() >= 2 && a[0] == '-' && a[1] == '-') {
+        if (a.size() >= 2 && a[0] == '-') {
             arg_parse_error = "Unknown option: " + a;
             break;
         }
@@ -214,6 +331,14 @@ int main(int argc, char** argv) {
     if (!arg_parse_error.empty()) {
         emit_cli_error(cmd, json_mode, arg_parse_error);
         return 2;
+    }
+
+    if (req.contains("transport")) {
+        std::string transport = req.get_string("transport", "");
+        if (cmd != "mcp" || transport != "stdio") {
+            emit_cli_error(cmd, json_mode, "Unsupported --transport value: " + transport);
+            return 2;
+        }
     }
 
     if (cmd == "mcp") {
@@ -264,19 +389,41 @@ int main(int argc, char** argv) {
         return res.exit_code != 0 ? res.exit_code : 1;
     }
 
-    if (json_mode) {
-        std::cout << res.json_envelope << "\n";
-    } else {
-        auto env = gdpm::parse_json(res.json_envelope);
-        if (env.get_bool("ok")) {
-            std::cout << "[gdpm] " << cmd << " succeeded (" << env.get_int("duration_ms") << " ms)\n";
-        } else {
-            const auto& err = env.at_or_null("error");
-            std::cerr << "[gdpm ERROR] " << err.get_string("code") << ": " << err.get_string("message") << "\n";
-        }
+    int code = res.exit_code;
+    gdpm::JsonValue parsed_env;
+    bool env_ok = false;
+    try {
+        parsed_env = gdpm::parse_json(res.json_envelope);
+        env_ok = parsed_env.is_object();
+    } catch (...) {}
+    if (env_ok) {
+        code = static_cast<int>(parsed_env.get_int("exit_code", code));
     }
 
-    int code = res.exit_code;
+    if (json_mode) {
+        std::cout << res.json_envelope << "\n";
+        if (env_ok && code == 0 && (cmd == "exec" || cmd == "dlx")) {
+            const auto& data = parsed_env.at_or_null("data");
+            if (data.is_object() && data.get_bool("executed", false)) {
+                code = static_cast<int>(data.get_int("tool_exit_code", 0));
+            }
+        }
+    } else if (env_ok && parsed_env.get_bool("ok")) {
+        const auto& data = parsed_env.at_or_null("data");
+        if ((cmd == "exec" || cmd == "dlx") && data.is_object() && data.get_bool("executed", false)) {
+            std::cout << data.get_string("tool_stdout");
+            std::cerr << gdpm::redact_secrets(data.get_string("tool_stderr"));
+            code = static_cast<int>(data.get_int("tool_exit_code", 0));
+        } else {
+            std::cout << "[gdpm] " << cmd << " succeeded (" << parsed_env.get_int("duration_ms") << " ms)\n";
+        }
+    } else if (env_ok) {
+        const auto& err = parsed_env.at_or_null("error");
+        std::cerr << "[gdpm ERROR] " << err.get_string("code") << ": " << gdpm::redact_secrets(err.get_string("message")) << "\n";
+    } else {
+        std::cerr << "[gdpm ERROR] " << gdpm::redact_secrets(res.json_envelope) << "\n";
+    }
+
     gdpm_result_free(&res);
     gdpm_ctx_destroy(ctx);
     return code;

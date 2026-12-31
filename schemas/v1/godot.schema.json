@@ -17,7 +17,7 @@
     "runtime": { "type": "string", "enum": ["gdscript", "csharp", "cpp", "wasm", "hybrid"], "default": "gdscript" },
     "install_root": {
       "type": "string",
-      "pattern": "^res://(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*(?:^|/)\\.(?:/|$))(?!.*//).+$",
+      "pattern": "^res://(?!/)(?!.*\\\\)(?!\\.\\.(?:/|$))(?!\\.(?:/|$))(?!.*/\\.\\.(?:/|$))(?!.*/\\.(?:/|$))(?!.*//).+$",
       "default": "res://addons"
     },
     "cache_dir": { "type": "string", "default": ".godot_pm/cache" },
