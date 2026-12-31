@@ -81,6 +81,7 @@ def main():
             "index_version": 1,
             "name": "test-reg",
             "layout": "sharded",
+            "packages_path_template": "packages/{name}.json",
             "packages": {"a": {"latest": "1.0.0"}},
         }))
         rc_ri, _, _ = run_cli(["validate", str(reg_idx_file), "--schema", "registry-index", "--json"])

@@ -246,6 +246,45 @@ def test_t85_path_traversal_supply_chain_and_redaction():
         assert "remediation" in parsed_err["error"]
         assert "p@ss_secret_99" not in json.dumps(parsed_err["error"]["remediation"])
 
+        pem_hdr = "-----BEGIN " + "PRIVATE KEY-----"
+        pem_arg = f"/no/such/{pem_hdr}body"
+        rc, out, err = run_cli(["validate", pem_arg, "--json"])
+        assert rc != 0 and pem_hdr not in (out + err), out + err
+
+        big_noise = tmp_path / "big_noise.json"
+        big_noise.write_text('{"name":"big-noise","version":"1.0.0","x_metadata":{"noise":"' + ("a" * 100000) + '"}}')
+        rc, out, _ = run_cli(["validate", str(big_noise), "--json"], timeout=10)
+        assert rc == 0, f"Large string validate failed or stalled: rc={rc} out={out}"
+        rc, out, _ = run_cli(["validate", "/no/such/Authorization: " + ("A" * 50000), "--json"], timeout=10)
+        assert rc != 0 and json.loads(out)["ok"] is False, f"Large redaction path failed: rc={rc}"
+
+        bad_sharded = tmp_path / "bad_sharded.json"
+        bad_sharded.write_text(json.dumps({"index_version": 1, "name": "s", "layout": "sharded", "packages": {}}))
+        rc, out, _ = run_cli(["validate", "--schema", "registry-index", str(bad_sharded), "--json"])
+        parsed_sharded = json.loads(out)
+        assert rc == 2 and parsed_sharded["error"]["code"] in ("ERR_MANIFEST_INVALID", "ERR_SCHEMA_INVALID"), out
+        assert any("packages_path_template" in v.get("pointer", "") for v in parsed_sharded["error"]["context"].get("violations", [])), out
+
+        bad_plan = tmp_path / "bad_plan.json"
+        bad_plan.write_text(json.dumps({
+            "plan_hash": "sha256:" + "0" * 64,
+            "operations": [],
+            "unexpected_field": True,
+        }))
+        rc, out, _ = run_cli(["validate", "--schema", "mcp-plan", str(bad_plan), "--json"])
+        parsed_plan = json.loads(out)
+        assert rc == 2 and parsed_plan["error"]["code"] in ("ERR_MANIFEST_INVALID", "ERR_SCHEMA_INVALID"), out
+        assert any("unexpected_field" in v.get("pointer", "") for v in parsed_plan["error"]["context"].get("violations", [])), out
+
+        bad_link = tmp_path / "bad_link.json"
+        bad_link.write_text(json.dumps({
+            "name": "bad-link",
+            "version": "1.0.0",
+            "dependencies": {"dep": {"source": "local", "path": "./dep", "link": "yes"}},
+        }))
+        rc, out, _ = run_cli(["validate", str(bad_link), "--json"])
+        assert rc != 0 and json.loads(out)["error"]["code"] == "ERR_MANIFEST_INVALID", out
+
     print("[PASS] T85: Path traversal, remote file:// block, pack exclusions & secret redaction")
 
 
@@ -366,6 +405,28 @@ def test_t86_zip_bomb_and_strict_parsers():
         assert rc == 2, f"Missing flag value should exit 2: rc={rc} out={out}"
         rc, out, _ = run_cli(["list", "--definitely-unknown-flag", "--json"])
         assert rc == 2 and json.loads(out)["error"]["code"] == "ERR_INVALID_ARGS", out
+        rc, out, _ = run_cli(["list", "--fields", "", "--json"])
+        assert rc == 2 and json.loads(out)["error"]["code"] == "ERR_INVALID_ARGS", out
+        rc, out, _ = run_cli(["list", "-z", "--json"])
+        assert rc == 2 and json.loads(out)["error"]["code"] == "ERR_INVALID_ARGS", out
+
+        valid_flag_eq = tmp_path / "flag_eq"
+        valid_flag_eq.mkdir()
+        (valid_flag_eq / "godot.json").write_text(json.dumps({"name": "flag-eq", "version": "1.0.0"}))
+        rc, out, _ = run_cli(["list", f"--project={valid_flag_eq}", "--json"])
+        assert rc == 0, out
+        rc, out, _ = run_cli(["validate", f"--project={valid_flag_eq}", "--json", "--", str(valid_flag_eq / "godot.json")])
+        assert rc == 0, out
+
+        dup_json = tmp_path / "dup.json"
+        dup_json.write_text('{"name":"a","version":"1.0.0"} trailing')
+        rc, out, _ = run_cli(["validate", str(dup_json), "--json"])
+        assert rc == 2, out
+
+        deep_json = tmp_path / "deep.json"
+        deep_json.write_text("[" * 200 + "0" + "]" * 200)
+        rc, out, _ = run_cli(["validate", str(deep_json), "--json"])
+        assert rc == 2, out
 
     print("[PASS] T86: ZIP bomb ratio, fake EOCD comment, strict JSON/SemVer & CLI flag errors")
 
@@ -501,6 +562,48 @@ def test_t87_concurrency_pipe_deadlock_and_eject():
                 r_after = client.exec("list")
                 assert r_std["ok"] is True and r_after["ok"] is True
                 assert r_after["data"]["host_engine_flavor"] == "standard", r_after
+
+        miss_proj = tmp_path / "miss_exec"
+        miss_proj.mkdir()
+        (miss_proj / "godot.json").write_text(json.dumps({"name": "miss-exec", "version": "1.0.0"}))
+        rc, out, _ = run_cli(["exec", "no_such_tool", "--run", "--project", str(miss_proj), "--json"])
+        assert rc != 0 and json.loads(out)["ok"] is False, out
+
+        rc, out, _ = run_cli(["override", "demo_pkg", "not-a-semver!!!", "--project", str(miss_proj), "--json"])
+        assert rc == 2 and json.loads(out)["error"]["code"] == "ERR_INVALID_ARGS", out
+
+        plan_proj = tmp_path / "plan_proj"
+        plan_proj.mkdir()
+        (plan_proj / "godot.json").write_text(json.dumps({"name": "plan-proj", "version": "1.0.0"}))
+        for plan_cmd in (
+            ["plan", "--project", str(plan_proj), "--store-dir", str(store_dir), "--json"],
+            ["install", "--dry-run", "--project", str(plan_proj), "--store-dir", str(store_dir), "--json"],
+        ):
+            rc, out, _ = run_cli(plan_cmd)
+            assert rc == 0, out
+            assert not (plan_proj / "addons" / ".gdignore").exists(), f"{plan_cmd[0]} must not write .gdignore"
+
+        fast_proj = tmp_path / "fast_proj"
+        fast_proj.mkdir()
+        (fast_proj / "godot.json").write_text(json.dumps({"name": "fast-proj", "version": "1.0.0"}))
+        (fast_proj / "godot-lock.json").write_text(json.dumps({
+            "lockfile_version": 1,
+            "gdpm_version": "0.1.0",
+            "godot_version_constraint": ">=4.7.0 <5.0.0",
+            "manifest_hash": "sha256:" + "0" * 64,
+            "root_dependencies": {},
+            "packages": {
+                "ghost_pkg": {
+                    "version": "1.0.0",
+                    "source": "registry",
+                    "files": {"a.gd": {"sha256": "ab" + "0" * 62, "size": 7}},
+                }
+            },
+        }))
+        fast_store = tmp_path / "fast_store"
+        (fast_store / "files").mkdir(parents=True)
+        rc, out, _ = run_cli(["store", "verify", "--fast", "--project", str(fast_proj), "--store-dir", str(fast_store), "--json"])
+        assert rc != 0 and json.loads(out)["error"]["code"] == "ERR_HASH_MISMATCH", out
 
     print("[PASS] T87: Pipe deadlock, concurrent install, eject +x, relative dereference & non-sticky flavor")
 
@@ -660,6 +763,9 @@ def test_t89_multi_runtime_sdk_safety():
             f"assert.equal(dlxRes.ok, false);\n"
             f"const ovRes = await c.override('demo_pkg', undefined);\n"
             f"assert.equal(typeof ovRes.ok, 'boolean');\n"
+            f"let ovFlagBlocked = false;\n"
+            f"try {{ await c.override('demo_pkg', '--remove'); }} catch (e) {{ ovFlagBlocked = true; }}\n"
+            f"assert.equal(ovFlagBlocked, true, 'override must reject leading-dash version arg');\n"
             f"const bad = new GdpmClient('{proj.as_posix()}', '{fake_crash_bin.as_posix()}');\n"
             f"let threw = false;\n"
             f"try {{ await bad.list(); }} catch (e) {{ threw = true; }}\n"
@@ -802,6 +908,38 @@ def test_t91_pages_and_playground_hardening():
         assert "javascript:" not in rendered_xss.lower(), rendered_xss
         assert "data:text/html" not in rendered_xss.lower(), rendered_xss
 
+        rendered_nul, _t2, _toc2, _s2 = pages_markdown.convert_markdown_to_html(
+            "[ok](https://example.com/?a=1\x00&b=2) ![GDPMTOKEN0](https://example.com/a.png)",
+            REPO / "README.md",
+            "index.html",
+            REPO,
+            {},
+        )
+        assert "\x00" not in rendered_nul, rendered_nul
+
+        cli_schema_html = (out_dir / "skills" / "gdpm" / "references" / "cli-json-schema.html").read_text(encoding="utf-8")
+        assert "<tbody></tbody>" not in cli_schema_html.replace("\n", "").replace(" ", ""), "Empty <tbody> in cli-json-schema.html"
+
+        xss_dir = tmp_path / "xss_site"
+        shutil.copytree(out_dir, xss_dir)
+        idx_file = xss_dir / "index.html"
+        idx_file.write_text(
+            idx_file.read_text(encoding="utf-8") + "\n<img src=x onerror=alert(1)>\n",
+            encoding="utf-8",
+        )
+        xss_errs = build_pages_site.verify_built_site(xss_dir, REPO)
+        assert any("onerror" in item.lower() or "event" in item.lower() or "handler" in item.lower() for item in xss_errs), xss_errs
+
+        script_dir = tmp_path / "script_site"
+        shutil.copytree(out_dir, script_dir)
+        s_idx = script_dir / "index.html"
+        s_idx.write_text(
+            s_idx.read_text(encoding="utf-8") + "\n<script>alert(1)</script>\n",
+            encoding="utf-8",
+        )
+        script_errs = build_pages_site.verify_built_site(script_dir, REPO)
+        assert any("script" in item.lower() for item in script_errs), script_errs
+
         schemas_html = (out_dir / "schemas" / "index.html").read_text(encoding="utf-8")
         assert "--schema lock" in schemas_html, "Missing --schema lock alias in schemas/index.html"
 
@@ -875,15 +1013,88 @@ def test_t92_guard_hook_and_hygiene_hardening():
         "git push origin +main",
         "git reset HEAD --hard",
         "git clean -f -d",
+        "git clean -f",
+        "git branch -D -- main",
         "rm -r -f ./addons",
+        "rm -r ./addons",
+        'sh -c "git reset --hard"',
+        'eval "rm -rf addons"',
+        "echo $(git push --force origin feat)",
         f"cat <<'EOF'\n{pem_marker}\nEOF",
     ]
     for cmd_text in blocked_commands:
         res = run_hook(cmd_text)
         assert is_denied(res), f"Guard hook failed to block: {cmd_text} -> {res}"
 
+    malformed_proc = subprocess.run(
+        [sys.executable, str(hook_script), "--harness", "claude"],
+        input="{broken",
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert malformed_proc.returncode == 0 and is_denied(json.loads(malformed_proc.stdout)), malformed_proc.stdout
+
     allowed_res = run_hook('git commit -m "block git reset --hard"')
     assert not is_denied(allowed_res), f"Guard hook falsely blocked quoted commit message: {allowed_res}"
+
+    import _audit_common  # noqa: E402
+    import check_github_hygiene  # noqa: E402
+
+    quoted_mac = '"/Users/' + 'alice"'
+    escaped_win = '"C:\\\\Users\\\\' + 'alice\\\\proj"'
+    masked_user = "/Users/" + "alice/x # <user>"
+    for sample_line in (quoted_mac, escaped_win, masked_user):
+        p_issues = _audit_common.scan_text_privacy(sample_line, "probe.txt")
+        assert any("personal path" in item for item in p_issues), f"Missed privacy leak {sample_line!r}: {p_issues}"
+
+    with tempfile.TemporaryDirectory(prefix="gdpm_t92_wf_") as wf_tmp:
+        wf_root = Path(wf_tmp)
+        wf_dir = wf_root / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        wf_file = wf_dir / "bad.yml"
+        pin = "actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0"
+        multi_expr = "${{\n  github.event.pull_request.title\n}}"
+        wf_file.write_text(
+            "name: bad\n"
+            "on: [push, pull_request_target]\n"
+            "permissions: write-all\n"
+            "jobs:\n"
+            "  a:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    timeout-minutes: true\n"
+            "    steps:\n"
+            f"      - run: |\n          echo {multi_expr.replace(chr(10), chr(10) + '          ')}\n"
+            f"      - uses: {pin}\n"
+            "        with:\n"
+            f"          script: |\n            console.log(`{multi_expr.replace(chr(10), chr(10) + '            ')}`)\n",
+            encoding="utf-8",
+        )
+        wf_issues = check_github_hygiene.audit_workflow_file(wf_file, wf_root)
+        assert any("pull_request_target" in x for x in wf_issues), wf_issues
+        assert any("write-all" in x for x in wf_issues), wf_issues
+        assert any("timeout-minutes" in x for x in wf_issues), wf_issues
+        assert sum(1 for x in wf_issues if "untrusted expression interpolation" in x) >= 2, wf_issues
+
+    opt_env = os.environ.copy()
+    opt_env["PYTHONOPTIMIZE"] = "1"
+    opt_proc = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "verify_local.py"), "--static-only"],
+        cwd=REPO,
+        env=opt_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert opt_proc.returncode == 0, f"PYTHONOPTIMIZE=1 static audit failed:\n{opt_proc.stdout}\n{opt_proc.stderr}"
+    req_proc = subprocess.run(
+        [sys.executable, "-O", "-c", "import sys; sys.path.insert(0,'scripts'); import verify_local; verify_local.require(False,'boom')"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert req_proc.returncode != 0 and "boom" in req_proc.stderr, req_proc.stderr
 
     import importlib.machinery
     import importlib.util
