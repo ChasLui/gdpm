@@ -1,87 +1,87 @@
-# 系统架构与 Godot 4.7.2 多入口引擎协同设计
+# System architecture and Godot 4.7.2 multi-target engine design
 
-> 返回总览：[README.md](../README.md) · [文档中心](./README.md) | 关联文档：[清单与依赖解析](./manifests-and-resolution.md) · [存储与链接引擎](./storage-and-linking.md) · [多注册表适配器](./registries.md) · [`gdx` 运行器](./gdx-runner.md) · [CLI 与 CI/CD](./cli-and-ci.md) · [安全与路线图](./security-and-roadmap.md) · [高性能架构](./performance.md) · [核心模块接口契约](./module-contracts.md) · [测试与验收矩阵](./testing-and-verification.md)
+> Back to overview: [Repository Overview](../README.md) · [Documentation Hub](./README.md) | Related docs: [Manifests and Resolution](./manifests-and-resolution.md) · [Storage and Linking](./storage-and-linking.md) · [Multi-Registry Adapters](./registries.md) · [`gdx` Runner](./gdx-runner.md) · [CLI and CI/CD](./cli-and-ci.md) · [Security and Roadmap](./security-and-roadmap.md) · [Performance Engineering](./performance.md) · [Module Contracts](./module-contracts.md) · [Testing and Verification](./testing-and-verification.md) · [简体中文](./zh-CN/architecture.md)
 
-本文定义 `gdpm` 与 `gdx` 的**多入口纯引擎内核架构（一核十一端）**、十一类运行与语言生态（无运行时 C++ 二进制、Rust、Node.js、Python、Golang、C# `Godot_mono`、Godot C++ GDExtension、`libgodot` 嵌入式引擎库、WASM、Docker OCI 容器、纯 GDScript）的协同边界、目录与产物布局、四步安装/卸载/热重载生命周期，以及针对 **Godot 4.7.2** 运行时特性的工程不变式与已知 Issue 规避矩阵。
+This document defines the **multi-target pure-engine core architecture (one core, eleven targets)** for `gdpm` and `gdx`. It specifies the integration boundaries across eleven runtimes and language ecosystems (runtime-free C++ binary, Rust, Node.js, Python, Go, C# `Godot_mono`, Godot C++ GDExtension, `libgodot` embedded engine host, WASM, Docker OCI containers, and pure GDScript). It also defines directory and artifact layouts, the four-step install, uninstall, and hot-reload lifecycle, and the **Godot 4.7.2** runtime invariants and known issue workarounds.
 
 > [!NOTE]
-> **规范归属说明（已评审定稿）**：
+> **Specification attribution (reviewed and finalized)**:
 >
-> - **基线规范（Baseline Spec）**：声明式清单、单版本扁平化求解、按卷分库 CAS、四步热重载与安全红线。
-> - **多入口演进定稿（RFC-07）**：由单一 GDScript 双入口升级为“同源 C++20 零运行时核心（`libgdpm_core` + 稳定 C ABI `gdpm_c_api.h`）+ 100% 协议对等纯 GDScript 兜底内核”的一核十一端架构。核心本身不依赖任何外部重型运行时，同时通过薄绑定与 OCI 镜像无缝融入 Rust / Node.js / Python / Golang / C# / `libgodot` / WASM / Docker 全栈工具链。
+> - **Baseline specification**: Declarative manifests, flat single-version resolution, per-volume CAS storage, four-step hot reload, and security guardrails.
+> - **Multi-target evolution (RFC-07)**: Upgraded from a dual GDScript-only entry point to a single-source C++20 zero-runtime core (`libgdpm_core` plus the stable C ABI `gdpm_c_api.h`) paired with a 100% protocol-equivalent pure GDScript fallback kernel. The core requires no heavy external runtime. Thin bindings and OCI images connect it to Rust, Node.js, Python, Go, C#, `libgodot`, WASM, and Docker toolchains.
 
 ---
 
-## 1. 多入口纯引擎内核架构（一核十一端）
+## 1. Multi-target pure-engine core architecture (one core, eleven targets)
 
-### 1.1 十一大运行形态与入口矩阵
+### 1.1 Eleven runtime targets and entry matrix
 
-所有十一类入口共享同一套 `godot.json` / `godot-lock.json`（v1）/ CAS 存储 / `GdpmResult` 错误码 / `--json` 信封规范，严禁在各语言绑定或容器包装中重复实现依赖求解、哈希校验或 CAS 逻辑：
+All eleven entry targets share one specification for `godot.json`, `godot-lock.json` (v1), CAS storage, `GdpmResult` error codes, and the `--json` envelope. Do not duplicate dependency resolution, hash verification, or CAS logic inside language bindings or container wrappers.
 
-| 入口形态 | 编译与运行载体 | 核心内核路径 | 文件系统与引擎协同能力 | 典型适用场景 |
+| Entry target | Build and runtime carrier | Core execution path | Filesystem and engine integration | Primary use cases |
 | --- | --- | --- | --- | --- |
-| **1. 无运行时二进制（C++ CLI）** | 独立静态/零依赖 C++20 单文件二进制（`gdpm` / `gdx`） | 直调 `libgdpm_core`（内置 OS TLS/HTTPS、ZIP、硬件 SHA-256、求解器与 CAS） | **直调 OS 系统调用**（`clonefile()` / `FICLONE` / `CreateHardLinkW` / Junction，零子进程派生） | 极速本地终端、**无需预装 Godot 的 CI Step 1**、大型 Monorepo |
-| **2. Godot (C++) 原生扩展（GDExtension）** | `godot-cpp` 封装 `libgdpm_core`（`.dylib`/`.so`/`.dll` + `gdpm.gdextension`） | 同源 `libgdpm_core` 经 GDExtension 暴露 `GdpmCore` 类 | 直调 OS 系统调用 + 独立 C++ 线程池（不争用 Godot `WorkerThreadPool`） | 标准版 Godot 4.7.2 编辑器 GUI 与无头模式最高性能运行 |
-| **3. `libgodot` 嵌入式引擎宿主** | 按需动态加载 Godot 4.7.2 `libgodot` 共享库（`libgodot_create_godot_instance`） | `libgdpm_core` + 进程内嵌入式 Godot 实例 | 独立 C++/Rust/Go/Python/Node.js/C# 进程可在**进程内直接执行资源预导入或运行 `gdx` 脚本**，无需外部 `godot` 可执行文件（缺失 `libgodot` 时自动回退外部 `godot --headless`） | 单二进制一体化 CI Runner、嵌入式工具链与零子进程 `gdx` |
-| **4. C# 版本（`Godot_mono` / .NET）** | C# `EditorPlugin` + `Gdpm.Bindings`（NuGet / 本地引用） | 编辑器内优先调用 GDExtension `GdpmCore`，独立进程 P/Invoke `gdpm_c_api.h` | 复用原生 C++ 系统调用；支持 `engine_flavor: "mono"` 校验、`.csproj` 协同与 `dotnet build` 触发 | Godot 4.7.2 .NET（`Godot_mono`）项目与 C# 插件生态 |
-| **5. Rust 生态绑定（`bindings/rust/`）** | 手工 C ABI 封装（`src/lib.rs` + `build.rs`） | 动态链接 `libgdpm_core` C ABI | RAII `ResultGuard` 自动调用 `gdpm_result_free`，完整 RFC 8259 字符串转义 | Rust 游戏插件作者、Cargo 自动化构建脚本与自定义 CLI |
-| **6. Node.js 生态绑定（`bindings/nodejs/`）** | ESM CLI 桥接封装（`index.mjs`） | 经 `execFile` 调用 `gdpm --json`（支持 `AbortSignal` 与 32 MiB 缓冲） | 支持 `GdpmClient` 与 `planAndApply()`，参数安全插入 `--` 之前 | 前端/Web 游戏工具链与 Node.js 自动化脚本 |
-| **7. Python 生态绑定（`bindings/python/`）** | `ctypes` 绑定（`gdpm/__init__.py`） | 封装 `gdpm_c_api.h`（带 `RLock` 生命周期锁与回调异常保护） | 原生 Python API、`plan_and_apply()` 与进度回调 | Blender / Maya 等 DCC 资产导出管线与 Python CI 自动化 |
-| **8. Golang 生态绑定（`bindings/go/`）** | 标准 Go module（`cgo` 原生 + `!cgo` 存根） | `cgo` 封装 `gdpm_c_api.h`（互斥锁 + `WaitGroup` 取消安全） | 支持 `context.Context` 取消传播与并发安全 `Close()` | 云原生构建编排器与游戏后端工具链 |
-| **9. WebAssembly（WASM）** | `libgdpm_core` 编译为 `gdpm.wasm`（Emscripten） | 同源 `libgdpm_core`（`__EMSCRIPTEN__` 条件编译） | 浏览器 Worker + OPFS/MEMFS 虚拟文件系统演练场 | 文档门户交互演练场与浏览器沙箱预览 |
-| **10. Docker / OCI 容器镜像** | 非 root 多阶段 OCI 镜像：`docker/slim.Dockerfile`（`debian:bookworm-slim`）与 `docker/godot-ci.Dockerfile`（含 Godot 4.7.2 无头版） | 容器内运行原生 `gdpm` / `gdx` 二进制与 `libgdpm_core.so` | 支持挂载共享 CAS 卷；默认非 root `UID 10001` | 标准化 CI/CD Runner 与隔离化 `gdpm mcp` 服务 |
-| **11. 纯 GDScript 入口（零编译兜底）** | 纯 GDScript 内核（`addons/gdpm/core/*.gd` + `plugin.gd` + `cli.gd`） | 完整实现同一套规范的纯 GDScript 引擎原生内核 | Godot 4.7.2 原生 `HTTPRequest`（GH-121759）/`ZIPReader`/`HashingContext.HASH_SHA256` + 跨平台批处理原语 | 未预编译原生二进制的平台（如 Android 编辑器）或纯脚本零信任审计模式 |
+| **1. Runtime-free binary (C++ CLI)** | Standalone zero-dependency C++20 single binary (`gdpm` / `gdx`) | Calls `libgdpm_core` directly (built-in OS TLS/HTTPS, ZIP, SHA-256, resolver, and CAS) | **Direct OS system calls** (`clonefile()`, `FICLONE`, `CreateHardLinkW`, Junction) with no child process spawning | Fast local terminals, **CI Step 1 without Godot installed**, large monorepos |
+| **2. Godot (C++) native extension (GDExtension)** | `godot-cpp` wrapper over `libgdpm_core` (`.dylib`, `.so`, `.dll` plus `gdpm.gdextension`) | Same `libgdpm_core` exposed as the `GdpmCore` class via GDExtension | Direct OS system calls plus a dedicated C++ thread pool that does not contend with Godot `WorkerThreadPool` | Standard Godot 4.7.2 editor GUI and headless mode at peak performance |
+| **3. `libgodot` embedded engine host** | Dynamically loads Godot 4.7.2 `libgodot` shared library on demand (`libgodot_create_godot_instance`) | `libgdpm_core` plus an in-process embedded Godot instance | C++, Rust, Go, Python, Node.js, and C# hosts can **run asset pre-import or `gdx` scripts in-process** with no external `godot` binary (falls back to external `godot --headless` if `libgodot` is absent) | Single-binary CI runners, embedded toolchains, and zero-subprocess `gdx` |
+| **4. C# edition (`Godot_mono` / .NET)** | C# `EditorPlugin` plus `Gdpm.Bindings` (NuGet or local reference) | Calls GDExtension `GdpmCore` inside the editor, or P/Invokes `gdpm_c_api.h` out of process | Reuses native C++ system calls; supports `engine_flavor: "mono"` checks, `.csproj` coordination, and `dotnet build` triggers | Godot 4.7.2 .NET (`Godot_mono`) projects and C# plugin ecosystems |
+| **5. Rust binding (`bindings/rust/`)** | Hand-written C ABI wrapper (`src/lib.rs` plus `build.rs`) | Dynamically links the `libgdpm_core` C ABI | RAII `ResultGuard` frees results automatically via `gdpm_result_free`, with full RFC 8259 string escaping | Rust game plugin authors, Cargo build scripts, and custom CLIs |
+| **6. Node.js binding (`bindings/nodejs/`)** | ESM CLI bridge (`index.mjs`) | Invokes `gdpm --json` via `execFile` (`AbortSignal` and 32 MiB buffer) | Provides `GdpmClient` and `planAndApply()`, inserting arguments safely before `--` | Web and frontend game toolchains and Node.js automation scripts |
+| **7. Python binding (`bindings/python/`)** | `ctypes` binding (`gdpm/__init__.py`) | Wraps `gdpm_c_api.h` with `RLock` lifecycle safety and callback exception guards | Native Python API, `plan_and_apply()`, and progress callbacks | Blender and Maya DCC export pipelines and Python CI automation |
+| **8. Go binding (`bindings/go/`)** | Standard Go module (`cgo` native plus `!cgo` stub) | `cgo` wraps `gdpm_c_api.h` (mutex plus `WaitGroup` cancellation safety) | Supports `context.Context` cancellation propagation and concurrency-safe `Close()` | Cloud-native build orchestrators and game backend toolchains |
+| **9. WebAssembly (WASM)** | `libgdpm_core` compiled to `gdpm.wasm` (Emscripten) | Same `libgdpm_core` (`__EMSCRIPTEN__` conditional build) | Browser Web Worker plus OPFS or MEMFS virtual filesystem playground | Documentation portal playground and browser sandbox previews |
+| **10. Docker / OCI container images** | Non-root multi-stage OCI images: `docker/slim.Dockerfile` (`debian:bookworm-slim`) and `docker/godot-ci.Dockerfile` (includes headless Godot 4.7.2) | Runs native `gdpm` / `gdx` binaries and `libgdpm_core.so` inside the container | Supports mounted shared CAS volumes; defaults to non-root `UID 10001` | Standardized CI/CD runners and isolated `gdpm mcp` servers |
+| **11. Pure GDScript entry (zero-compile fallback)** | Pure GDScript core (`addons/gdpm/core/*.gd`, `plugin.gd`, `cli.gd`) | Full implementation of the same specification in pure GDScript | Godot 4.7.2 native `HTTPRequest` (GH-121759), `ZIPReader`, `HashingContext.HASH_SHA256`, and cross-platform batch scripts | Platforms without precompiled binaries (such as the Android editor) or zero-trust script audits |
 
-### 1.2 为何采用“同源 C++20 核心 + 稳定 C ABI + 纯 GDScript 兜底”
+### 1.2 Why one C++20 core, a stable C ABI, and a pure GDScript fallback
 
-1. **一处核心实现、SSOT 元数据驱动、十一端零漂移**：所有复杂算法（SemVer/MRV 求解器、跨源与 Flavor 冲突检测、SHA-256 CAS、并发锁、Staging+Swap、Zip 防穿越）仅在 `libgdpm_core`（C++20）与兜底纯 GDScript 中各实现一套，且**错误码枚举、退出码映射、Draft 2020-12 JSON Schema 静态字节与 Conformance Fixtures 全部由单一元数据真值源（SSOT Codegen）自动生成**（禁止手工双写常量与正则），再经十一端一致性套件强制校验；Rust / Node.js / Python / Golang / C# / GDExtension / WASM / Docker 均只是薄绑定或容器分发层，彻底杜绝多语言维护分裂。
-2. **`libgodot` 进程内托管与容器化打通最后 1 公里**：传统外部工具完成依赖物化后仍需派生外部 `godot --headless --import` 进程；接入 `libgodot` 宿主桥接后，具备 `libgodot` 的 C++/Rust/Go/Python/Node.js/C# 宿主或 `gdpm:godot-4.7.2` 容器镜像可在同一进程或单阶段容器内完成预导入与 `gdx` 执行（不具备 `libgodot` 时透明回退至外部 `godot --headless`）。
-3. **零强制外部运行时与 100% 兜底**：使用独立 C++ 二进制或 `debian:bookworm-slim` 容器不需要装 Node.js / Python / Rust / Go / .NET；而若在纯 Godot 环境下缺少对应平台二进制，纯 GDScript 内核立即接管。
+1. **One core implementation, SSOT metadata generation, and zero drift across eleven targets.** Complex algorithms (SemVer and MRV solver, cross-source and flavor conflict checks, SHA-256 CAS, concurrent locks, Staging plus Swap, and ZIP traversal guards) live only in `libgdpm_core` (C++20) and the pure GDScript fallback. **Error code enums, exit code mappings, embedded Draft 2020-12 JSON Schemas, and conformance fixtures are generated from a single source of truth (SSOT)** without manual duplication of constants or regexes, and an eleven-target conformance suite enforces parity. Rust, Node.js, Python, Go, C#, GDExtension, WASM, and Docker are thin bindings or packaging layers, which prevents multi-language drift.
+2. **In-process `libgodot` hosting and containers close the last mile.** Traditional external tools still have to spawn `godot --headless --import` after materializing dependencies. With the `libgodot` host bridge, C++, Rust, Go, Python, Node.js, and C# hosts with `libgodot`, or the `gdpm:godot-4.7.2` container image, run pre-import and `gdx` execution in one process or one container stage. When `libgodot` is missing, `gdpm` falls back to external `godot --headless`.
+3. **No mandatory external runtime and 100% fallback.** The standalone C++ binary and the `debian:bookworm-slim` container do not require Node.js, Python, Rust, Go, or .NET. When a Godot project runs on a platform without a matching native binary, the pure GDScript core takes over.
 
-### 1.3 总体系统架构图（多入口一核十一端）
+### 1.3 Overall system architecture diagram (one core, eleven targets)
 
 ```mermaid
 flowchart TD
-    subgraph NativeTargets["引擎与无运行时入口"]
-        NativeCLI["1. 无运行时 C++ 二进制 (gdpm / gdx)"]
+    subgraph NativeTargets["Engine and runtime-free targets"]
+        NativeCLI["1. Runtime-free C++ binary (gdpm / gdx)"]
         GDCpp["2. Godot C++ GDExtension"]
-        LibGodot["3. libgodot 嵌入式引擎宿主"]
+        LibGodot["3. libgodot embedded engine host"]
         GDMono["4. C# Godot_mono (.NET)"]
     end
 
-    subgraph LangTargets["多语言 SDK、Web、容器与脚本入口"]
+    subgraph LangTargets["Language SDKs, Web, container, and script targets"]
         RustSDK["5. Rust Crate (bindings/rust/)"]
         NodeSDK["6. Node.js ESM (bindings/nodejs/)"]
         PySDK["7. Python ctypes (bindings/python/)"]
         GoSDK["8. Go Module (bindings/go/: cgo / stub)"]
         WasmEntry["9. WASM (Web Worker / OPFS)"]
         DockerEntry["10. Docker OCI (slim / godot-ci)"]
-        GDScriptEntry["11. 纯 GDScript 兜底 (EditorPlugin + cli.gd)"]
+        GDScriptEntry["11. Pure GDScript fallback (EditorPlugin + cli.gd)"]
     end
 
-    subgraph ABILayer["统一适配与契约层 (Shared Protocol & C ABI)"]
-        CABI["稳定 C ABI (gdpm_c_api.h) & GdpmResult"]
-        FallbackRouter["运行时探测路由 (优先原生 C++，缺失回退 GDScript)"]
+    subgraph ABILayer["Unified adaptation and contract layer (Shared Protocol & C ABI)"]
+        CABI["Stable C ABI (gdpm_c_api.h) & GdpmResult"]
+        FallbackRouter["Runtime probe router (prefer native C++, fallback to GDScript)"]
     end
 
-    subgraph Core["同源双实现内核 (libgdpm_core C++20 / Pure GDScript)"]
+    subgraph Core["Dual-implementation core (libgdpm_core C++20 / Pure GDScript)"]
         Manifest["manifest & lockfile (godot.json / godot-lock.json)"]
-        Resolver["resolver (单版本扁平化 SemVer + 来源/Flavor 求解)"]
-        Registry["registry (RegistryAdapter 多注册表路由)"]
-        Installer["installer (下载 / 校验 / Staging+Swap 流水线)"]
-        CAS["cas_store (SHA-256 文件级 CAS 与按卷分库)"]
-        Linker["linker (OS Syscall / 批处理 / WASM Copy 引擎)"]
-        Bridge["editor_bridge (热重载 / project.godot / .csproj / libgodot)"]
-        GdxRunner["gdx_runner (三层解析 / 隔离执行 / 实时管道)"]
+        Resolver["resolver (flat single-version SemVer + source/flavor solver)"]
+        Registry["registry (RegistryAdapter multi-registry routing)"]
+        Installer["installer (download / verify / Staging+Swap pipeline)"]
+        CAS["cas_store (SHA-256 file-level CAS & per-volume sharding)"]
+        Linker["linker (OS syscall / batch / WASM copy engine)"]
+        Bridge["editor_bridge (hot reload / project.godot / .csproj / libgodot)"]
+        GdxRunner["gdx_runner (3-tier resolution / isolated execution / pipes)"]
     end
 
-    subgraph External["外部注册表与平台资源"]
-        RegGH["GitHub 静态索引 / 仓库直连"]
-        RegLegacy["旧版 AssetLib API"]
-        RegStore["新版 Asset Store (Beta 桥接/预留)"]
-        VolStore["全局/分卷 CAS 存储 (.gdpm-store)"]
-        GdxCache["gdx 临时缓存 (OS.get_cache_dir)"]
-        ProjAddons["项目依赖根目录 (res://addons/)"]
+    subgraph External["External registries and platform resources"]
+        RegGH["GitHub static index / direct repo"]
+        RegLegacy["Legacy AssetLib API"]
+        RegStore["New Asset Store (Beta bridge / reserved)"]
+        VolStore["Global / per-volume CAS store (.gdpm-store)"]
+        GdxCache["gdx ephemeral cache (OS.get_cache_dir)"]
+        ProjAddons["Project dependency root (res://addons/)"]
         ProjCfg["project.godot / .csproj / EditorFileSystem"]
     end
 
@@ -107,7 +107,6 @@ flowchart TD
     Installer --> CAS
     Installer --> Linker
     Installer --> Bridge
-
     Resolver --> Manifest
     Resolver --> Registry
     GdxRunner --> Registry
@@ -126,200 +125,200 @@ flowchart TD
 
 ---
 
-## 2. 推荐目录与产物布局
+## 2. Recommended directory and artifact layout
 
-### 2.1 项目根目录与全局/分卷存储布局（基线规范）
+### 2.1 Project root and global or per-volume store layout (baseline specification)
 
-在接入 `gdpm` 与 `gdx` 的研发环境中，存储与工作目录按**作用域**和**磁盘卷边界**严格分层：
+In a workspace using `gdpm` and `gdx`, storage and working directories are separated by **scope** and **disk volume boundary**:
 
 ```text
-<system_or_volume_store>/          # 全局/分卷内容寻址存储（按卷自动定位，支持 store_dir 显式覆盖）
-│                                  # 默认路径：Windows ~/AppData/Local/gdpm/store
-│                                  #          macOS   ~/Library/gdpm/store
-│                                  #          Linux   ~/.local/share/gdpm/store
-│                                  # 同卷分库：D:\.gdpm-store 或 <mount>/.gdpm-store 或 .godot_pm/store
-├── files/<sha256_prefix>/...      # 按单个文件内容 SHA-256 哈希去重存储的不可变文件实体（原生 C++ HashingContext）
-├── trees/<tree_sha256>/...        # 可选包级只读预装配树（供 macOS APFS cp -c -R / Linux Reflink 毫秒级整树克隆）
-├── projects/<proj_hash>.json      # 按项目分片的引用登记表（单项目小文件原子写，避免全局锁竞争）
-├── .lock                          # 跨进程并发锁文件（保护 projects 聚合与 prune 一致性）
-└── index.json / index.bin         # 全局对象索引（JSON 权威真值 + store_var(..., false) 二进制加速镜像）
+<system_or_volume_store>/          # Global or per-volume CAS (auto-located per volume; overridable with store_dir)
+│                                  # Defaults: Windows ~/AppData/Local/gdpm/store
+│                                  #           macOS   ~/Library/gdpm/store
+│                                  #           Linux   ~/.local/share/gdpm/store
+│                                  # Same-volume shard: D:\.gdpm-store or <mount>/.gdpm-store or .godot_pm/store
+├── files/<sha256_prefix>/...      # Immutable file objects deduplicated by SHA-256 (native C++ HashingContext)
+├── trees/<tree_sha256>/...        # Optional read-only pre-assembled package trees (for APFS cp -c -R / Linux reflink)
+├── projects/<proj_hash>.json      # Per-project reference registry (atomic small-file writes avoid global lock contention)
+├── .lock                          # Cross-process lock file (guards project aggregation and prune consistency)
+└── index.json / index.bin         # Global object index (authoritative JSON + store_var(..., false) binary cache)
 ```
 
 ```text
-<gdx_ephemeral_cache>/             # gdx 临时工具缓存（由 OS.get_cache_dir() 定位，如 ~/.cache/godot/gdpm_dlx/）
-├── .gdignore                      # 空文件，阻止任何意外扫描进入编辑器资源树
-├── packages/<pkg>@<ver>/          # 通过 CAS Reflink/Hardlink 快速装配的可运行工具目录
-└── metadata.json                  # 缓存有效期与 SHA-256 摘要校验记录
+<gdx_ephemeral_cache>/             # gdx ephemeral tool cache (via OS.get_cache_dir(), e.g. ~/.cache/godot/gdpm_dlx/)
+├── .gdignore                      # Empty marker file to keep editor scans out of cache directories
+├── packages/<pkg>@<ver>/          # Runnable tool directory materialized from CAS via reflink or hardlink
+└── metadata.json                  # Cache TTL and SHA-256 verification metadata
 ```
 
 ```text
 <project_root>/
-├── project.godot                  # 引擎主配置（[editor_plugins] 由 editor_bridge 安全合并保存）
-├── godot.json                     # 项目依赖清单（对标 package.json，提交至 Git）
-├── godot-lock.json                # 确定性依赖锁文件（lockfile_version: 1，提交至 Git）
-├── .gitignore                     # 忽略 .godot/、.godot_pm/ 与受管第三方 addons/（含链接/联接）
-├── .gitattributes                 # 统一 LF 换行符并配置 Git LFS 追踪大体积二进制资产
-├── .godot_pm/                     # 项目本地临时工作区与按需降级存储（被 Git 忽略）
-│   ├── .gdignore                  # 空文件（强制自动生成），阻止 Godot 编辑器扫描缓存触发冲突
-│   ├── project.lock               # 项目级写锁（协调 CLI / MCP Server / 运行中编辑器的并发修改）
-│   ├── reload_signal.json         # 外部 CLI/MCP 落盘后通知驻留 EditorPlugin 安全热重载的信号文件
-│   ├── cache/                     # 默认 cache_dir，存放注册表元数据缓存（ETag/索引分片）
-│   ├── store/                     # 跨卷回退或 virtual_link 局部虚拟存储层
-│   └── tmp/                       # 非桌面平台回退或受控暂存目录
-└── addons/                        # 受管依赖扁平化安装根目录（res://addons/）
-    ├── gdpm/                      # 包管理器内核、EditorPlugin 与 cli.gd 入口
-    ├── dialogue_manager/          # 第三方受管依赖（独立实体目录，内含 Reflink/Hardlink 文件）
-    ├── my_local_kit/              # 本地联调包（Unix Symlink 或 Windows Directory Junction）
-    └── my_internal_plugin/        # 项目自研未抽离插件（可在 .gitignore 中通过 ! 显式放行）
+├── project.godot                  # Main engine config ([editor_plugins] safely merged by editor_bridge)
+├── godot.json                     # Project dependency manifest (equivalent to package.json; commit to Git)
+├── godot-lock.json                # Deterministic dependency lockfile (lockfile_version: 1; commit to Git)
+├── .gitignore                     # Ignores .godot/, .godot_pm/, and managed third-party addons/ (including links)
+├── .gitattributes                 # Normalizes LF line endings and configures Git LFS for large binary assets
+├── .godot_pm/                     # Local temporary workspace and fallback store (ignored by Git)
+│   ├── .gdignore                  # Empty marker file (auto-created) to prevent editor scans and conflicts
+│   ├── project.lock               # Project-level write lock (coordinates CLI, MCP Server, and running editor)
+│   ├── reload_signal.json         # Signal file written by external CLI/MCP to trigger safe EditorPlugin hot reload
+│   ├── cache/                     # Default cache_dir storing registry metadata caches (ETags and index shards)
+│   ├── store/                     # Cross-volume fallback or virtual_link local store
+│   └── tmp/                       # Non-desktop fallback or controlled staging directory
+└── addons/                        # Flat installation root for managed dependencies (res://addons/)
+    ├── gdpm/                      # Package manager core, EditorPlugin, and cli.gd entry point
+    ├── dialogue_manager/          # Managed third-party package (real directory holding reflink/hardlink files)
+    ├── my_local_kit/              # Local dev-linked package (Unix symlink or Windows directory junction)
+    └── my_internal_plugin/        # Project-local internal plugin (explicitly allowed with ! in .gitignore)
 ```
 
-> 关键隔离规则：
+> Key isolation rules:
 >
-> - 项目内 `.godot_pm/` 与全局 `gdx` 缓存目录初始化时**必须写入空 `.gdignore` 文件**，防止编辑器误扫缓存脚本引发重复导入或 `class_name` 冲突。
-> - 主项目自身的 `.uid` 与 `.import` 文件保留在 Git 中，受管第三方 `addons/<pkg>/` 整体忽略（详见 [清单规范与依赖解析](./manifests-and-resolution.md) 与 [CLI 与 CI/CD 规范](./cli-and-ci.md)）。
+> - Initialize `.godot_pm/` and the global `gdx` cache directory with an **empty `.gdignore` file** so the Godot editor skips cached scripts and avoids duplicate imports or `class_name` collisions.
+> - Commit the host project's own `.uid` and `.import` files to Git, and ignore managed third-party `addons/<pkg>/` directories (see [Manifests and Resolution](./manifests-and-resolution.md) and [CLI and CI/CD](./cli-and-ci.md)).
 
-### 2.2 一核十一端工程源码与分发目录布局（已评审定稿）
+### 2.2 Multi-target source and distribution layout (reviewed and finalized)
 
-仓库按“共享 C++20 核心 → 多目标构建产物（Native CLI / GDExtension / `libgodot` 宿主 / C ABI / WASM）→ 多语言薄绑定（C# / Rust / Node.js / Python / Golang）→ Docker OCI 镜像 → 纯 GDScript 兜底插件”分层组织：
+The repository is organized in layers: shared C++20 core, multi-target build outputs (Native CLI, GDExtension, `libgodot` host, C ABI, WASM), thin language bindings (C#, Rust, Node.js, Python, Go), Docker OCI images, and the pure GDScript fallback plugin:
 
 ```text
 gdpm/
-├── core_cpp/                      # 同源 C++20 零运行时核心（libgdpm_core）
-│   ├── include/gdpm_c_api.h       # 稳定 C ABI 头文件（全部语言绑定与外部宿主的唯一原生契约）
+├── core_cpp/                      # Single-source zero-runtime C++20 core (libgdpm_core)
+│   ├── include/gdpm_c_api.h       # Stable C ABI header (native contract for all language bindings and hosts)
 │   ├── src/                       # manifest / lockfile / resolver / registry / cas / linker(syscall) / installer
 │   ├── targets/
-│   │   ├── cli_native/            # 入口 1：无运行时单文件二进制（gdpm / gdx）
-│   │   ├── gdextension/           # 入口 2：godot-cpp 绑定，产出 libgdpm.{dylib,so,dll}
-│   │   ├── libgodot_host/         # 入口 3：按需动态加载 libgodot 的进程内引擎宿主桥接
-│   │   └── wasm/                  # 入口 9：Emscripten (Web Editor) 与 WASI Preview 2 适配层
-│   └── CMakeLists.txt             # 多平台（x64/arm64）与 wasm32 交叉构建配置
+│   │   ├── cli_native/            # Target 1: runtime-free single binary (gdpm / gdx)
+│   │   ├── gdextension/           # Target 2: godot-cpp binding producing libgdpm.{dylib,so,dll}
+│   │   ├── libgodot_host/         # Target 3: in-process host bridge loading libgodot on demand
+│   │   └── wasm/                  # Target 9: Emscripten (Web Editor) and WASI Preview 2 adapter
+│   └── CMakeLists.txt             # Cross-platform (x64/arm64) and wasm32 build configuration
 ├── bindings/
-│   ├── csharp/                    # 入口 4：Godot_mono (.NET) C# EditorPlugin、GdpmClient 与 .csproj 协同
-│   ├── rust/                      # 入口 5：手工 C ABI 封装 Rust crate gdpm
-│   ├── nodejs/                    # 入口 6：ESM CLI 桥接封装（index.mjs）
-│   ├── python/                    # 入口 7：gdpm Python ctypes 包
-│   └── go/                        # 入口 8：gdpm-go（cgo 直连 C ABI + !cgo 存根）
-├── docker/                        # 入口 10：多阶段非 root OCI 容器构建定义
-│   ├── slim.Dockerfile            # debian:bookworm-slim 极简镜像（含 gdpm/gdx/libgdpm_core.so/gdpm_c_api.h）
-│   └── godot-ci.Dockerfile        # Godot 4.7.2 无头版 + gdpm 复合 CI 镜像
-└── addons/gdpm/                   # 分发至业务项目的 Godot 插件包（自动探测原生扩展或回退纯 GDScript）
-    ├── plugin.cfg                 # Godot 原生插件元数据
-    ├── gdpm.gdextension           # 可选原生加速扩展清单（缺失对应平台库时静默回退纯 GDScript）
-    ├── bin/                       # 预编译原生库（libgdpm.*）与 Web 端 gdpm.wasm
-    ├── godot.json                 # gdpm 自身包清单
-    ├── plugin.gd                  # EditorPlugin 入口（优先路由 GdpmCore，否则回退纯 GDScript 内核）
-    ├── cli.gd                     # SceneTree 无头入口（纯 GDScript / GDExtension 兼容）
-    ├── core/                      # 入口 11：100% 协议对等的纯 GDScript 内核
-    ├── registries/                # 纯 GDScript RegistryAdapter 实现
-    └── ui/                        # EditorPlugin 界面组件（面板、文件树审阅弹窗、gdx 运行对话框）
+│   ├── csharp/                    # Target 4: Godot_mono (.NET) C# EditorPlugin, GdpmClient, and .csproj bridge
+│   ├── rust/                      # Target 5: hand-written C ABI wrapper crate gdpm
+│   ├── nodejs/                    # Target 6: ESM CLI bridge (index.mjs)
+│   ├── python/                    # Target 7: gdpm Python ctypes package
+│   └── go/                        # Target 8: gdpm-go (cgo C ABI + !cgo stub)
+├── docker/                        # Target 10: multi-stage non-root OCI image definitions
+│   ├── slim.Dockerfile            # debian:bookworm-slim minimal image (gdpm, gdx, libgdpm_core.so, gdpm_c_api.h)
+│   └── godot-ci.Dockerfile        # Godot 4.7.2 headless + gdpm combined CI image
+└── addons/gdpm/                   # Godot plugin package (auto-detects native extension or falls back to GDScript)
+    ├── plugin.cfg                 # Godot native plugin metadata
+    ├── gdpm.gdextension           # Optional native extension manifest (silently falls back when library is absent)
+    ├── bin/                       # Precompiled native libraries (libgdpm.*) and Web gdpm.wasm
+    ├── godot.json                 # Self-manifest for gdpm
+    ├── plugin.gd                  # EditorPlugin entry (prefers GdpmCore, falls back to pure GDScript core)
+    ├── cli.gd                     # Headless SceneTree entry (pure GDScript / GDExtension compatible)
+    ├── core/                      # Target 11: 100% protocol-equivalent pure GDScript core
+    ├── registries/                # Pure GDScript RegistryAdapter implementations
+    └── ui/                        # EditorPlugin UI components (panel, file-tree review dialog, gdx runner dialog)
 ```
 
 ---
 
-## 3. 核心子系统边界与职责（已评审定稿）
+## 3. Core subsystem boundaries and responsibilities (reviewed and finalized)
 
-下表界定 10 个核心子系统的单一职责、关键输入输出、上下游依赖及详细设计文档索引，确保实现阶段低耦合、可单测：
+The table below defines the single responsibility, inputs, outputs, dependencies, and reference documentation for each of the 10 core subsystems.
 
-| 子系统 | 核心职责 | 关键输入 / 输出 | 协作依赖与详细设计 |
+| Subsystem | Core responsibility | Key inputs / outputs | Dependencies and detailed spec |
 | --- | --- | --- | --- |
-| **`manifest`** | 解析与校验 `godot.json`（含项目清单与插件/工具扩展字段 `bin`、`requires_editor`、`executable_paths`），补齐 `install_root`、`import_method` 等默认值，并与 `plugin.cfg` 做元数据核对 | 输入：`godot.json` 路径；输出：强类型 `ManifestModel` 与校验诊断 | 无底层 I/O 副作用；详见 [清单与依赖解析](./manifests-and-resolution.md) |
-| **`lockfile`** | 读写 `godot-lock.json`（`lockfile_version: 1`），提供稳定键序序列化以减少 Git Diff 噪音，校验锁定快照与 `godot.json` 范围一致性及文件级 SHA-256 索引 | 输入：求解图 / `godot-lock.json`；输出：`LockfileModel` 与校验结果 | 配合 `resolver` 与 `cas_store`；详见 [清单与依赖解析](./manifests-and-resolution.md) |
-| **`resolver`** | 递归读取所有传递依赖的 `godot.json`，执行来源一致性校验与 SemVer 区间求交集并收敛至单一扁平版本；检测环形依赖、跨源同名冲突、钻石冲突与引擎版本不兼容；应用 `overrides` 裁决并输出可读冲突链路 | 输入：根 `ManifestModel` + 注册表元数据；输出：扁平 `ResolvedGraph` 或冲突报告 | 依赖 `manifest`、`registry`；详见 [清单与依赖解析](./manifests-and-resolution.md) |
-| **`registry`** | 定义统一 `RegistryAdapter` 契约，按 `source` 路由至 GitHub 静态索引、GitHub 直连、旧版 AssetLib 或预留 Asset Store 适配器；处理 `GITHUB_TOKEN`/`.gdpmrc` 鉴权、跨域名重定向鉴权剥离、ETag 缓存、指数退避重试与私有 SSH 回退 | 输入：包名、版本约束、注册表配置；输出：版本列表、远端 `godot.json`、归档 URL 与校验和 | 封装 Godot `HTTPRequest` + `TLSOptions`；详见 [多注册表适配器](./registries.md) |
-| **`cas_store`** | 维护按卷隔离的 SHA-256 文件级内容寻址存储（`<store>/files/<prefix>/...` + `.lock` + `index.json`/`index.db`）；执行归档解压入库、跨进程并发锁、只读权限设定、`store status`/`verify`/`prune` 垃圾回收与项目引用追踪 | 输入：解压暂存文件 / 哈希列表；输出：CAS 物理路径映射与存储健康报告 | 依赖 OS 卷探测；详见 [存储与链接引擎](./storage-and-linking.md) |
-| **`linker`** | 封装跨平台文件物化与目录链接原语：执行 `import_method`（`auto` 下的 `clone` → `hardlink` → `copy` 降级与 `virtual_link`），处理本地 `link: true` 的 Windows `mklink /J` 与 POSIX Symlink，并强制执行 `DirAccess.is_link()` 安全卸载守卫 | 输入：CAS/本地源路径 + 目标 `res://addons/<pkg>` + 策略；输出：物化/链接结果与回退审计 | 被 `installer` 与 `gdx_runner` 调用；详见 [存储与链接引擎](./storage-and-linking.md) |
-| **`installer`** | 顶层事务编排器：协调沙箱下载（`create_temp` / 非桌面回退）、SHA-256 校验、`ZIPReader` 解压（单层包裹目录与 `subfolder` 剥离 + 路径穿越拦截）、四步安装流水线、`eject`、`export-prepare`、`pack` 与 `executable_paths` 白名单提权 | 输入：安装/卸载/导出准备请求；输出：事务执行报告与待审阅文件清单 | 编排 `manifest`、`lockfile`、`resolver`、`registry`、`cas_store`、`linker`、`editor_bridge` |
-| **`editor_bridge`** | 隔离所有与 Godot 编辑器运行时的交互：严格以 `Engine.is_editor_hint()` 门控 `EditorInterface`，在覆盖前安全禁用插件，等待 `not fs.is_scanning()` 后调用 `fs.scan()` 与 `await fs.filesystem_changed`，以及安全合并保存 `project.godot` `[editor_plugins]` | 输入：插件变更集合与启用意图；输出：热重载完成状态与 `project.godot` 持久化结果 | 仅在编辑器环境激活 GUI 钩子，无头模式仅走配置合并安全路径（受 `.godot/` 存在性守卫） |
-| **`gdx_runner`** | 实现 `gdx` / `gdpm exec` / `gdpm dlx`：三层解析链（本地 → 全局临时缓存 + CAS → 远程）、交互安全确认（含 `requires_editor` 提示）、三种零污染隔离运行模式、Windows `*_console.exe` 识别以及 `OS.execute_with_pipe()` + `Thread` 实时输出流 | 输入：工具标识、版本、透传用户参数；输出：子进程退出码与实时 `stdout`/`stderr` 流 | 依赖 `registry`、`cas_store`、`linker`；详见 [`gdx` 运行器](./gdx-runner.md) |
-| **`cli`** | 继承 `SceneTree` 的无头命令行入口，解析 `--` 之后的 `OS.get_cmdline_user_args()`，分发 `install`、`ci-install`、`store`、`eject`、`export-prepare`、`pack`、`exec`/`dlx` 等子命令并返回标准化退出码 | 输入：命令行用户参数；输出：终端输出与 `quit(exit_code)` | 调用 `installer`、`cas_store`、`gdx_runner`；详见 [CLI 与 CI/CD](./cli-and-ci.md) |
+| **`manifest`** | Parses and validates `godot.json` (including plugin and tool fields `bin`, `requires_editor`, and `executable_paths`), fills defaults such as `install_root` and `import_method`, and checks metadata parity with `plugin.cfg` | In: `godot.json` path; Out: typed `ManifestModel` and diagnostics | No low-level I/O side effects; see [Manifests and Resolution](./manifests-and-resolution.md) |
+| **`lockfile`** | Reads and writes `godot-lock.json` (`lockfile_version: 1`) with deterministic key ordering to minimize Git diffs, verifies lock snapshots against `godot.json` ranges, and maintains file-level SHA-256 indexes | In: resolved graph / `godot-lock.json`; Out: `LockfileModel` and check status | Pairs with `resolver` and `cas_store`; see [Manifests and Resolution](./manifests-and-resolution.md) |
+| **`resolver`** | Recursively fetches transitive `godot.json` files, validates source consistency, intersects SemVer ranges into a single flat version, detects cycles, cross-source collisions, diamond conflicts, and engine incompatibilities, applies `overrides`, and reports readable conflict chains | In: root `ManifestModel` + registry metadata; Out: flat `ResolvedGraph` or conflict report | Depends on `manifest` and `registry`; see [Manifests and Resolution](./manifests-and-resolution.md) |
+| **`registry`** | Defines the `RegistryAdapter` contract, routes by `source` to GitHub static index, direct GitHub, legacy AssetLib, or reserved Asset Store adapters, handles `GITHUB_TOKEN`/`.gdpmrc` auth, strips auth on cross-origin redirects, caches ETags, retries with backoff, and supports private SSH fallback | In: package name, version constraint, registry config; Out: version list, remote `godot.json`, archive URL, checksum | Wraps Godot `HTTPRequest` + `TLSOptions`; see [Multi-Registry Adapters](./registries.md) |
+| **`cas_store`** | Manages per-volume SHA-256 file-level CAS (`<store>/files/<prefix>/...`, `.lock`, `index.json`/`index.db`), performs archive ingestion, cross-process locking, read-only permissions, `store status`/`verify`/`prune`, and project reference tracking | In: staged extracted files / hash list; Out: CAS physical path map and health report | Depends on OS volume probing; see [Storage and Linking](./storage-and-linking.md) |
+| **`linker`** | Wraps cross-platform materialization and directory link APIs: executes `import_method` (`clone` -> `hardlink` -> `copy` under `auto`, plus `virtual_link`), handles local `link: true` via Windows `mklink /J` or POSIX symlinks, and enforces the `DirAccess.is_link()` uninstall guard | In: CAS/local source + target `res://addons/<pkg>` + policy; Out: materialization/link result and fallback audit | Called by `installer` and `gdx_runner`; see [Storage and Linking](./storage-and-linking.md) |
+| **`installer`** | Top-level transaction orchestrator: coordinates sandbox download (`create_temp` or non-desktop fallback), SHA-256 verification, `ZIPReader` extraction (single-root and `subfolder` stripping plus path traversal checks), the four-step install pipeline, `eject`, `export-prepare`, `pack`, and `executable_paths` allowlist chmod | In: install, uninstall, or export-prepare request; Out: transaction report and review file list | Orchestrates `manifest`, `lockfile`, `resolver`, `registry`, `cas_store`, `linker`, and `editor_bridge` |
+| **`editor_bridge`** | Isolates all interactions with the running Godot editor: gates `EditorInterface` strictly on `Engine.is_editor_hint()`, disables plugins before overwrite, waits for `not fs.is_scanning()` before calling `fs.scan()` and `await fs.filesystem_changed`, and merges `project.godot` `[editor_plugins]` safely | In: changed plugin set and enable intent; Out: hot-reload status and persisted `project.godot` state | GUI hooks run only inside the editor; headless mode uses the `.godot/`-guarded config merge path |
+| **`gdx_runner`** | Implements `gdx`, `gdpm exec`, and `gdpm dlx`: 3-tier resolution (local, global cache + CAS, remote), interactive security confirmation (including `requires_editor` warnings), three isolated execution modes, Windows `*_console.exe` detection, and `OS.execute_with_pipe()` plus `Thread` live streaming | In: tool ID, version, forwarded user args; Out: child exit code and live `stdout`/`stderr` streams | Depends on `registry`, `cas_store`, and `linker`; see [`gdx` Runner](./gdx-runner.md) |
+| **`cli`** | Headless `SceneTree` CLI entry point that parses `OS.get_cmdline_user_args()` after `--`, dispatches `install`, `ci-install`, `store`, `eject`, `export-prepare`, `pack`, and `exec`/`dlx`, and exits with standardized codes | In: CLI user arguments; Out: terminal output and `quit(exit_code)` | Calls `installer`, `cas_store`, and `gdx_runner`; see [CLI and CI/CD](./cli-and-ci.md) |
 
-### 3.1 统一返回值与错误传播契约（`GdpmResult`）
+### 3.1 Unified Return Value and Error Propagation Contract (`GdpmResult`)
 
-由于 GDScript **没有 `try/catch` 异常机制**，为防止底层模块裸返回 `null` 或 `ERR_FAILED` 导致错误原因、冲突链路与标准退出码丢失，全内核 10 个子模块强制统一返回轻量值对象 `GdpmResult`（`RefCounted` 派生）：
+GDScript does not have `try/catch` exceptions. If low-level modules returned bare `null` or `ERR_FAILED`, error causes, conflict chains, and standard exit codes would be lost. Every one of the 10 core modules must return a lightweight `GdpmResult` value object derived from `RefCounted`:
 
 ```gdscript
 class_name GdpmResult
 extends RefCounted
 
 var ok: bool = false
-var value: Variant = null          # 成功时的强类型载荷（ManifestModel / ResolvedGraph / Dictionary 等）
-var exit_code: int = 1             # 直接映射 CLI 标准退出码（0 / 1–7 / 130，见 cli-and-ci.md §2.5）
-var error_code: String = ""        # 机器可读稳定错误码（如 "ERR_HASH_MISMATCH"、"ERR_SOURCE_CONFLICT"）
-var message: String = ""           # 面向开发者的人类可读诊断与修复建议
-var warnings: Array[String] = []   # 非致命告警（如 Tag Archive 重压缩漂移、环依赖、overrides 覆盖提示）
-var context: Dictionary = {}       # 结构化诊断附加上下文（供 --json 与 EditorPlugin 面板渲染）
+var value: Variant = null          # Typed success payload (ManifestModel / ResolvedGraph / Dictionary, etc.)
+var exit_code: int = 1             # Maps directly to standard CLI exit codes (0 / 1-7 / 130; see cli-and-ci.md §2.5)
+var error_code: String = ""        # Machine-readable stable error code (e.g. "ERR_HASH_MISMATCH", "ERR_SOURCE_CONFLICT")
+var message: String = ""           # Human-readable diagnostic and remediation hint
+var warnings: Array[String] = []   # Non-fatal warnings (e.g. tag archive recompression drift, cycles, overrides)
+var context: Dictionary = {}       # Structured diagnostic payload for --json and EditorPlugin UI rendering
 ```
 
-- **强制约定**：任何可能失败的异步或同步内核方法均须返回 `GdpmResult`；上层调用方统一汇总 `warnings`，遇 `not res.ok` 立即短路透传 `exit_code` 与 `context`，确保 CLI、JSON 输出与编辑器弹窗呈现 100% 一致的错误语义。
+- **Mandatory rule**: Every synchronous or asynchronous core method that can fail must return `GdpmResult`. Callers aggregate `warnings` and short-circuit immediately when `not res.ok`, propagating `exit_code` and `context` unchanged so CLI output, JSON envelopes, and editor dialogs report identical error semantics.
 
 ---
 
-## 4. 四步安装、卸载与热重载生命周期
+## 4. Four-step install, uninstall, and hot-reload lifecycle
 
-在 Godot 4.7.2 中自动化安装、升级或卸载插件，不能仅做“覆盖解压”，必须严格控制**沙箱校验、旧版停用与重解析点安全清理、链接建立、全局类缓存刷新与配置持久化**的先后时序。
+Automating plugin install, upgrade, or uninstall in Godot 4.7.2 requires more than overwriting files. You must strictly sequence **sandbox verification, disabling old plugins, safe reparse-point removal, link creation, global class cache refresh, and config persistence**.
 
-### 4.1 生命周期详细步骤（基线规范）
+### 4.1 Detailed lifecycle steps (baseline specification)
 
-#### 步骤 0（前置快速短路）：状态戳与 CAS 零下载检查
+#### Step 0 (fast short-circuit): state stamp and zero-download CAS check
 
-- **热安装 O(1) 短路**：执行 `install` 时优先核对 `.godot_pm/install-state.json`；若锁文件 `manifest_hash` 未变且 `res://addons/<pkg>/` 的文件数、`size` 与 `mtime_sec` 全部匹配，直接跳过该包（零网络、零解压、零扫描）。
-- **CAS 全命中零下载**：若目标包未命中本地状态但 `godot-lock.json` 中全部 `files.*.sha256` 均已存在于同卷 CAS 且大小一致，跳过 HTTPS 下载与 ZIP 解压，直接进入 Staging 批量物化。
+- **Hot-install O(1) short-circuit**: Before downloading, `install` checks `.godot_pm/install-state.json`. If the lockfile `manifest_hash` is unchanged and `res://addons/<pkg>/` matches on file count, `size`, and `mtime_sec`, `gdpm` skips the package with zero network, zero extraction, and zero scanning.
+- **Full-CAS-hit zero download**: If local state misses but every `files.*.sha256` entry in `godot-lock.json` already exists in the same-volume CAS with matching size, `gdpm` skips HTTPS download and ZIP extraction and jumps straight to staged batch materialization.
 
-#### 步骤 1：沙箱下载、缓存隔离、多核并行解压与 CAS 入库
+#### Step 1: sandbox download, cache isolation, parallel extraction, and CAS ingestion
 
-1. **隔离本地缓存目录**：若项目本地使用 `.godot_pm/`，初始化时立即自动创建空文件 `.godot_pm/.gdignore`，确保 Godot 编辑器扫描器跳过该目录。
-2. **创建临时下载沙箱（生命周期托管）**：
-   - macOS / Linux / Windows 桌面端：调用 `DirAccess.create_temp("gdpm_", true)`（受益于 Godot 4.7.2 对 **GH-121315** 的修复；**必须显式传 `keep = true`** 或由事务上下文持续持有 `DirAccess` 引用，防止默认 `keep = false` 在函数返回后引用计数归零导致临时目录被提前销毁），事务结束时由 `gdpm` 按 `is_link()` 守卫统一清理。
-   - 非桌面平台（如 Android 编辑器，引擎未实现 `DirAccess.create_temp`）：自动回退至 `user://.gdpm_tmp/<session_id>/`。
-3. **HTTPS 拉取与归档校验**：通过内置 `HTTPRequest`（配置 `accept_gzip = true`、`use_threads = true`、显式绑定 `TLSOptions`，私有源设 `max_redirects = 0` 手动剥离跨域名重定向 `Authorization` 头）流式落盘归档，在 `WorkerThreadPool` 中调用原生 C++ `FileAccess.get_sha256()` 校验归档 **SHA-256** 摘要；不匹配（排除 GitHub Tag Archive 重压缩漂移特例后）立即中止并清理暂存目录。
-4. **安全解压、边界防护与目录剥离**：主线程先用 `ZIPReader` 读取条目清单并完成前置安全审计，随后经 `WorkerThreadPool` 由多工作线程各自打开独立只读 `ZIPReader` 实例并行解压：
-   - **路径防穿越检查**：规范化每个条目路径，凡包含 `..`、盘符、绝对路径前缀或空字节立即拒绝。
-   - **Zip Bomb 与 OOM 防护**：校验归档体积上限、单文件解压上限（防止 `ZIPReader.read_file()` 全量读入 `PackedByteArray` 触发内存耗尽）、总解压体积与最大条目数上限。
-   - **跨平台文件系统安全**：检测同一归档内仅大小写不同的路径冲突（防止在 macOS/Windows 上静默覆盖）、拦截 Windows 保留设备名（`CON`/`PRN`/`AUX`/`NUL`/`COM1`–`LPT9`），并对超长路径（>240 字符）触发预警或 Windows `\\?\` 兼容处理。
-   - **目录层级剥离与 `exclude` 过滤**：参考 Godot 4.7.2 源码 `editor_asset_installer.cpp` 中 `open_asset(file, true)` 的规则，自动剥离单层包裹目录（如 `{repo}-{tag}/`）及 `godot.json` 指定的 `subfolder`，并按显式 `exclude` 规则过滤排除条目。
-5. **并行 SHA-256 入库、确定性 UID 合成与 Staging 批量预物化**：工作线程使用引擎原生 C++ `HashingContext.HASH_SHA256` 并行计算 SHA-256 并原子写入同卷 CAS（收尾阶段单次批量设只读权限，零逐文件进程派生）；随后在同卷暂存目录 `.godot_pm/staging/<pkg>_<nonce>/` 按 `import_method`（APFS 优先 `cp -c -R` 树克隆，Windows 优先单次 PowerShell 批量 `New-Item -ItemType HardLink`）并行完成多包预物化，并对上游缺失 `.gd.uid`/`.shader.uid` 的脚本确定性合成 `.uid` 伴生文件（详见 [清单与依赖解析](./manifests-and-resolution.md) §3.2）。
+1. **Isolate the local cache directory.** When using `.godot_pm/`, create an empty `.godot_pm/.gdignore` immediately so Godot skips it during project scans.
+2. **Create a temporary download sandbox (lifecycle-managed):**
+   - Desktop (macOS, Linux, Windows): Call `DirAccess.create_temp("gdpm_", true)`, relying on the Godot 4.7.2 fix for **GH-121315**. **Always pass `keep = true`** or hold the `DirAccess` reference in transaction state. Leaving the default `keep = false` destroys the directory as soon as the reference count hits zero on function return. The transaction cleans the sandbox itself using the `is_link()` guard.
+   - Non-desktop platforms (such as the Android editor, where `DirAccess.create_temp` is unavailable): Fall back to `user://.gdpm_tmp/<session_id>/`.
+3. **Fetch over HTTPS and verify the archive.** Stream the archive to disk with built-in `HTTPRequest` (`accept_gzip = true`, `use_threads = true`, explicit `TLSOptions`, and `max_redirects = 0` on private sources to strip `Authorization` on cross-origin redirects). On `WorkerThreadPool`, compute the **SHA-256** digest using native C++ `FileAccess.get_sha256()`. Abort and clean staging immediately on mismatch (excluding the documented GitHub tag-archive recompression drift case).
+4. **Extract safely, guard boundaries, and strip wrappers.** On the main thread, read the `ZIPReader` entry list and run safety checks. Then dispatch workers on `WorkerThreadPool`, each opening its own read-only `ZIPReader` instance in parallel:
+   - **Path traversal guard**: Normalize every entry path and reject `..`, drive letters, absolute prefixes, or null bytes.
+   - **Zip Bomb and OOM guards**: Enforce limits on compressed archive size, single-file uncompressed size (preventing `ZIPReader.read_file()` from exhausting RAM in a `PackedByteArray`), total extracted size, and maximum entry count.
+   - **Cross-platform filesystem safety**: Detect case-only path collisions inside the archive (preventing silent overwrites on macOS and Windows), block Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `LPT9`), and warn or apply Windows `\\?\` handling for paths exceeding 240 characters.
+   - **Directory stripping and `exclude` filtering**: Following `open_asset(file, true)` in Godot 4.7.2 `editor_asset_installer.cpp`, strip a single wrapping root folder (such as `{repo}-{tag}/`) and any `subfolder` declared in `godot.json`, then filter out explicit `exclude` patterns.
+5. **Parallel SHA-256 ingestion, deterministic UID synthesis, and staged batch materialization.** Workers compute SHA-256 using native C++ `HashingContext.HASH_SHA256`, write atomically into the same-volume CAS, and apply read-only permissions in a single batch at the end (no per-file process spawning). Next, materialize packages in parallel inside same-volume `.godot_pm/staging/<pkg>_<nonce>/` according to `import_method` (APFS prefers `cp -c -R` tree clones; Windows prefers a single PowerShell batch running `New-Item -ItemType HardLink`). Synthesize deterministic `.uid` sidecars for any script missing `.gd.uid` or `.shader.uid` upstream (see [Manifests and Resolution](./manifests-and-resolution.md) §3.2).
 
-> **项目级并发锁、启动崩溃自愈与编辑器协同（`project.lock`）**：
+> **Project-level concurrency lock, crash recovery, and editor coordination (`project.lock`)**:
 >
-> - **OS 内核句柄锁**：任何外部进程（CLI / `gdpm mcp` / CI）在修改 `res://addons/` 与 `godot-lock.json` 前必须先获取 `.godot_pm/project.lock`（底层优先采用 POSIX `flock()` / Windows `LockFileEx()`，进程异常终止由内核自动释放，彻底杜绝僵尸锁）。
-> - **断电 / `SIGKILL` 启动自愈协议（Startup Crash Recovery）**：成功获取 `project.lock` 后、执行任何新写操作前，内核先巡检 `.godot_pm/backup/<pkg>_*` 与 `.godot_pm/staging/<pkg>_*`：① 若存在 `backup/<pkg>_*` 且对应 `res://addons/<pkg>` 缺失（上次 Swap 在移走旧版后、切入新版前被强杀或断电），立即将 backup 原子 `rename` 迁回 `res://addons/<pkg>` 完成确定性回滚；② 若 `res://addons/<pkg>` 已完整存在，则遵循 `DirAccess.is_link()` 守卫安全清理残留的 `staging/*` 与 `backup/*`。
-> - **编辑器热重载信号**：若检测到 `.godot_pm/editor.pid` 对应存活的 Godot 编辑器进程，外部写操作完成后原子写入 `.godot_pm/reload_signal.json`，由编辑器内 `EditorPlugin` 轮询/监听并在安全时机停用旧插件、执行 `fs.scan()` 完成热同步。
+> - **OS kernel handle lock**: Every external writer (CLI, `gdpm mcp`, CI) must acquire `.godot_pm/project.lock` before modifying `res://addons/` or `godot-lock.json`. The lock uses POSIX `flock()` or Windows `LockFileEx()`, so the OS releases it automatically on process crash with no stale locks.
+> - **Power-loss / `SIGKILL` startup crash recovery**: After acquiring `project.lock` and before any write, inspect `.godot_pm/backup/<pkg>_*` and `.godot_pm/staging/<pkg>_*`: (1) if `backup/<pkg>_*` exists and `res://addons/<pkg>` is missing (previous swap died between moving the old copy out and moving the new copy in), atomically `rename` the backup back to `res://addons/<pkg>`; (2) if `res://addons/<pkg>` is intact, remove leftover `staging/*` and `backup/*` entries using the `DirAccess.is_link()` guard.
+> - **Editor hot-reload signal**: If `.godot_pm/editor.pid` identifies a live Godot editor, external writers atomically write `.godot_pm/reload_signal.json` after finishing disk updates. The resident `EditorPlugin` polls or watches that signal, disables old plugins safely, and triggers `fs.scan()`.
 
-#### 步骤 2：自举防自毁守卫、安全卸载旧版与 Staging + Swap 原子替换
+#### Step 2: self-upgrade guard, safe uninstall, and atomic Staging plus Swap
 
-1. **严格的编辑器环境判定**：仅在 `Engine.is_editor_hint()` 为 `true` 时访问 `EditorInterface`。**严禁使用 `Engine.has_singleton("EditorInterface")`** 作为判定依据（实测表明该方法在非编辑器导出环境中仍可能返回 `true`）。
-2. **禁止编辑器内热升级 `gdpm` 自身**：若目标包为 `gdpm` 自身且 `Engine.is_editor_hint() == true`，拒绝热覆盖正在运行的内核脚本，提示用户退出编辑器或使用无头 CLI / 引导脚本完成升级。
-3. **先停用旧插件**：若目标插件已安装且 `EditorInterface.is_plugin_enabled(plugin_name)` 为 `true`，先记录原启用状态并调用 `EditorInterface.set_plugin_enabled(plugin_name, false)`，完整卸载其场景节点、工具栏与 `Autoload` 单例。
-4. **强制 `DirAccess.is_link()` 守卫与原子切换（防半残状态）**：
-   - 操作旧版 `res://addons/<pkg>` 前，**必须先调用 `DirAccess.is_link(abs_path)`**：
-     - 若返回 `true`（符号链接或 Windows 目录联接）：**严禁递归遍历子目录**（规避 `godot-ai` **#185** 穿透删库事故），仅移除重解析点本身——POSIX 调用 `DirAccess.remove_absolute(abs_path)`，Windows 目录联接调用 `cmd /c rmdir "<abs_path>"`。
-     - 若返回 `false`（真实物理目录）：不直接原地删除，而是先将其同卷原子 `rename` 移至 `.godot_pm/backup/<pkg>_<nonce>/` 暂存。
-   - 随后将步骤 1 准备好的 `.godot_pm/staging/<pkg>_<nonce>/` 原子 `rename` 切入 `res://addons/<pkg>`。
-   - 切换成功后安全清理 `.godot_pm/backup/<pkg>_<nonce>/`（内部逐层仍检 `is_link()`）；若中途发生任何磁盘/权限异常，立即将 backup 原子迁回 `res://addons/<pkg>` 完成事务回滚。
+1. **Gate strictly on editor mode.** Check `Engine.is_editor_hint()` before touching `EditorInterface`. **Never use `Engine.has_singleton("EditorInterface")`** because it can return `true` outside the editor in exported builds.
+2. **Block in-editor self-upgrade of `gdpm`.** When the target package is `gdpm` and `Engine.is_editor_hint() == true`, refuse to overwrite the running core scripts. Direct the user to close the editor or upgrade through the headless CLI or bootstrap script.
+3. **Disable the old plugin first.** If the target plugin is installed and `EditorInterface.is_plugin_enabled(plugin_name)` is `true`, record its previous enabled state and call `EditorInterface.set_plugin_enabled(plugin_name, false)` to cleanly unload its nodes, toolbars, and `Autoload` singletons.
+4. **Enforce `DirAccess.is_link()` and swap atomically:**
+   - Before touching an existing `res://addons/<pkg>`, **call `DirAccess.is_link(abs_path)`**:
+     - If `true` (symlink or Windows directory junction): **Do not recurse into children** (prevents `godot-ai` **#185** linked-directory deletion). Remove only the reparse point: `DirAccess.remove_absolute(abs_path)` on POSIX, or `cmd /c rmdir "<abs_path>"` on Windows junctions.
+     - If `false` (real directory): Do not delete in place. Atomically `rename` it on the same volume to `.godot_pm/backup/<pkg>_<nonce>/`.
+   - Atomically `rename` `.godot_pm/staging/<pkg>_<nonce>/` into `res://addons/<pkg>`.
+   - After the swap succeeds, delete `.godot_pm/backup/<pkg>_<nonce>/` (checking `is_link()` at every level). If any disk or permission error occurs mid-swap, atomically `rename` the backup back to `res://addons/<pkg>` to roll back.
 
-#### 步骤 3：本地联调链接与虚拟层建立
+#### Step 3: local development links and virtual layer setup
 
-- 对于 `source: "local"` 且 `link: true` 的依赖，或采用 `import_method: "virtual_link"`（先在 `.godot_pm/store/<pkg>@<ver>/` 物化硬链接副本，再向 `res://addons/<pkg>` 映射目录指针）的场景：
-  - **Windows**：优先执行 `cmd /c mklink /J "<link_path>" "<target_path>"` 创建 NTFS 目录联接（支持本地跨盘、**无需管理员权限或开发者模式**，`DirAccess.is_link()` 原生可识别）。若目标位于 SMB 网络共享路径，则尝试 `DirAccess.create_link()`（提示需开发者模式/提权）或降级为目录同步拷贝。
-  - **macOS / Linux**：调用 `DirAccess.create_link(abs_source, abs_target)`（或 `ln -s`）创建绝对路径目录符号链接。
-- 若清单声明了 `executable_paths` 白名单，经用户确认后仅对白名单内的 GDExtension 辅助二进制补全 POSIX 可执行权限（不执行任何任意 `postinstall` 脚本）。
+- For `source: "local"` with `link: true`, or for `import_method: "virtual_link"` (materializing hardlink copies inside `.godot_pm/store/<pkg>@<ver>/` and pointing `res://addons/<pkg>` to it):
+  - **Windows**: Run `cmd /c mklink /J "<link_path>" "<target_path>"` to create an NTFS directory junction. Junctions support local cross-drive targets, **require no administrator or Developer Mode privileges**, and are detected natively by `DirAccess.is_link()`. For SMB network shares, try `DirAccess.create_link()` (noting the elevation requirement) or fall back to directory copy.
+  - **macOS / Linux**: Call `DirAccess.create_link(abs_source, abs_target)` (or `ln -s`) to create an absolute directory symlink.
+- If the manifest declares an `executable_paths` allowlist, prompt the user before setting POSIX execute bits only on the allowlisted GDExtension helper binaries. Never run arbitrary `postinstall` scripts.
 
-#### 步骤 4：文件系统重扫、`class_name` 缓存同步与 `project.godot` 持久化
+#### Step 4: filesystem rescan, `class_name` cache sync, and `project.godot` persistence
 
-1. **编辑器热重载时序（规避 `godot-ai` #83）**：
-   - 文件落盘或链接建立后，**严禁立即调用 `set_plugin_enabled(..., true)`**，否则新引入的 `class_name` 尚未写入 `.godot/global_script_class_cache.cfg`，插件将静默加载失败（无弹窗无崩溃，但 `_enable_plugin()` 不执行）。
-   - 同时，若前一次扫描未完成时再次调用 `EditorFileSystem.scan()`，引擎会静默忽略本次调用。
-   - **合并单次扫描与定向增量协议（规避 #83 且避免 N 次全树扫描）**：
-     1. 批量安装/更新多个包时，**绝不逐包扫描**，全部包完成 Swap 后统一合并为单次刷新；
-     2. 若仅修改已有非脚本资源（无目录结构与 `class_name` 变更），直接调用 `fs.update_file(path)` 与 `fs.reimport_files(paths)` 增量刷新；
-     3. 若涉及新增包、目录变更或新脚本/插件，先等待 `not fs.is_scanning()`，执行一次 `fs.scan()` 并 `await fs.filesystem_changed`；
-     4. 扫描完成后，仅在“升级前原本已启用”或“用户经文件树审阅确认启用（默认 `auto_enable: false`）”时，才调用 `EditorInterface.set_plugin_enabled(plugin_name, true)`，并更新 `.godot_pm/install-state.json`。
-2. **无头环境 `project.godot` 安全合并与边界约束**：
-   - 修改 `[editor_plugins]` 下的 `enabled` 列表时，必须先读取现有的 `PackedStringArray`，执行去重合并而非整体覆写，随后显式调用 `ProjectSettings.save()` 落盘。
-   - **严禁向从未被编辑器打开过（根目录不存在 `.godot/`）的全新项目写入 `[editor_plugins]`**：否则 Godot 在无头/命令行启动时的 `is_cmdline_mode` 阶段会触发空指针中止错误。
-   - **严禁尝试用 `override.cfg` 覆盖个人开发插件列表**：`override.cfg` 仅在导出后的运行包生效，Godot 编辑器在启动与运行期会直接忽略该文件。
+1. **Editor hot-reload ordering (prevents `godot-ai` #83):**
+   - After writing files or links, **do not call `set_plugin_enabled(..., true)` immediately**. Until new `class_name` entries are written into `.godot/global_script_class_cache.cfg`, the plugin fails silently with no dialog, no crash, and no `_enable_plugin()` call.
+   - If a scan is already running, calling `EditorFileSystem.scan()` again is silently ignored.
+   - **Coalesced single scan and incremental updates (avoids #83 and N full scans):**
+     1. When installing or updating multiple packages, **never scan per package**. Wait until every swap finishes, then run one refresh.
+     2. If only existing non-script assets changed (no directory layout or `class_name` changes), call `fs.update_file(path)` and `fs.reimport_files(paths)` directly.
+     3. If packages, directories, scripts, or plugins were added, wait until `not fs.is_scanning()`, run one `fs.scan()`, and `await fs.filesystem_changed`.
+     4. Only after scanning finishes, call `EditorInterface.set_plugin_enabled(plugin_name, true)` if the plugin was already enabled before the upgrade or the user confirmed it in the review dialog (default `auto_enable: false`). Then update `.godot_pm/install-state.json`.
+2. **Safe headless `project.godot` merging and guardrails:**
+   - When updating `enabled` under `[editor_plugins]`, read the existing `PackedStringArray`, merge and deduplicate entries instead of overwriting, and call `ProjectSettings.save()` explicitly.
+   - **Never write `[editor_plugins]` to a brand-new project with no `.godot/` directory.** Doing so triggers a null-pointer abort in Godot's `is_cmdline_mode` phase during headless startup.
+   - **Never try to override developer plugin lists via `override.cfg`.** That file applies only to exported builds; the Godot editor ignores it on startup and at runtime.
 
-### 4.2 四步安装与热重载时序图
+### 4.2 Four-step install and hot-reload sequence diagram
 
 ```mermaid
 sequenceDiagram
@@ -331,89 +330,89 @@ sequenceDiagram
     participant Linker as linker
     participant FS as EditorFileSystem / ProjectSettings
 
-    Caller->>Inst: 请求安装或升级包 (pkg, version)
-    Note over Inst,Reg: 步骤 1: 沙箱下载、校验与 CAS 入库
-    Inst->>Inst: 确保 .godot_pm/.gdignore 存在并创建临时目录
-    Inst->>Reg: HTTPRequest(TLSOptions) 拉取归档并校验 SHA-256
-    Reg->>Reg: ZIPReader 防路径穿越 + 剥离外层目录与 subfolder
-    Reg->>Reg: 原生 SHA-256 入库同卷 CAS 并在 staging 预物化
-    Reg-->>Inst: 返回文件哈希清单与审阅列表
+    Caller->>Inst: Request install or upgrade (pkg, version)
+    Note over Inst,Reg: Step 1: Sandbox download, verify, and CAS ingest
+    Inst->>Inst: Ensure .godot_pm/.gdignore exists and create temp dir
+    Inst->>Reg: HTTPRequest(TLSOptions) fetch archive and verify SHA-256
+    Reg->>Reg: ZIPReader path traversal guard + strip root and subfolder
+    Reg->>Reg: Native SHA-256 ingest to same-volume CAS and materialize staging
+    Reg-->>Inst: Return file hash manifest and review list
 
-    Note over Inst,Bridge: 步骤 2: 安全停用、is_link() 守卫与 Staging+Swap 原子切换
-    Inst->>Bridge: 检查 Engine.is_editor_hint() 并禁止热升级 gdpm 自身
-    alt 处于编辑器模式且旧插件已启用
+    Note over Inst,Bridge: Step 2: Safe disable, is_link() guard, and Staging+Swap
+    Inst->>Bridge: Check Engine.is_editor_hint() and block self-upgrade of gdpm
+    alt Editor mode and old plugin enabled
         Bridge->>FS: set_plugin_enabled(pkg, false)
     end
-    Inst->>Linker: 检查 DirAccess.is_link(res://addons/pkg)
-    alt 旧目录为符号链接或 Windows 目录联接
-        Linker->>Linker: 仅卸载重解析点 (remove_absolute / cmd rmdir)
-    else 旧目录为实体目录
-        Linker->>Linker: 原子 rename 至 .godot_pm/backup 备用回滚
+    Inst->>Linker: Check DirAccess.is_link(res://addons/pkg)
+    alt Existing path is symlink or Windows junction
+        Linker->>Linker: Remove reparse point only (remove_absolute / cmd rmdir)
+    else Existing path is a real directory
+        Linker->>Linker: Atomic rename to .godot_pm/backup for rollback
     end
 
-    Note over Inst,Linker: 步骤 3: 原子切入新版或建立本地联调链接
-    alt 受管第三方包 (import_method = auto)
-        Inst->>Linker: 将 staging 原子 rename 至 res://addons/pkg（失败则回滚 backup）
-    else 本地联调 (link: true) 或 virtual_link
-        Inst->>Linker: Windows mklink /J 或 POSIX DirAccess.create_link()
+    Note over Inst,Linker: Step 3: Atomic swap in or create local dev link
+    alt Managed third-party package (import_method = auto)
+        Inst->>Linker: Atomic rename staging to res://addons/pkg (rollback backup on error)
+    else Local dev link (link: true) or virtual_link
+        Inst->>Linker: Windows mklink /J or POSIX DirAccess.create_link()
     end
 
-    Note over Inst,FS: 步骤 4: 重扫缓存与 project.godot 安全持久化
-    alt 处于编辑器模式 (Engine.is_editor_hint() == true)
-        Inst->>Bridge: 触发热重载同步
-        loop 直到 not fs.is_scanning()
+    Note over Inst,FS: Step 4: Rescan cache and persist project.godot safely
+    alt Editor mode (Engine.is_editor_hint() == true)
+        Inst->>Bridge: Trigger hot-reload sync
+        loop Until not fs.is_scanning()
             Bridge->>FS: await fs.filesystem_changed
         end
-        Bridge->>FS: fs.scan() → await fs.filesystem_changed
-        opt 原有已启用或用户确认启用
+        Bridge->>FS: fs.scan() -> await fs.filesystem_changed
+        opt Previously enabled or confirmed by user
             Bridge->>FS: set_plugin_enabled(pkg, true)
         end
-    else 无头 CLI 模式
-        Inst->>Bridge: 检查项目根目录是否存在 .godot/
-        alt 存在 .godot/ 且允许启用
-            Bridge->>FS: 读取并合并 [editor_plugins] enabled 后 ProjectSettings.save()
-        else 全新项目无 .godot/
-            Bridge-->>Inst: 跳过写入 [editor_plugins] 避免 is_cmdline_mode 崩溃
+    else Headless CLI mode
+        Inst->>Bridge: Check whether .godot/ exists in project root
+        alt .godot/ exists and auto-enable allowed
+            Bridge->>FS: Merge [editor_plugins] enabled and ProjectSettings.save()
+        else Fresh project without .godot/
+            Bridge-->>Inst: Skip [editor_plugins] write to avoid is_cmdline_mode crash
         end
     end
-    Inst-->>Caller: 返回安装结果与待确认清单
+    Inst-->>Caller: Return install result and pending review list
 ```
 
 ---
 
-## 5. Godot 4.7.2 运行时不变式与已知 Issue 规避矩阵
+## 5. Godot 4.7.2 runtime invariants and known issue workarounds
 
-### 5.1 核心运行时不变式（Engine Invariants）
+### 5.1 Core runtime invariants
 
-所有模块设计与代码实现必须遵守以下 7 条 Godot 4.7.2 底层不变式：
+All modules and implementations must uphold these 7 Godot 4.7.2 invariants:
 
-1. **全局单命名空间不变式**：`class_name` 统一写入 `.godot/global_script_class_cache.cfg`，`Autoload` 共享全局根节点；同包多版本嵌套必然触发 `Class "..." hides a global script class`，因此依赖树必须单版本扁平化收敛至 `res://addons/<pkg>/`。
-2. **编辑器判定不变式**：永远以 `Engine.is_editor_hint()` 判定是否处于编辑器进程，不得以 `Engine.has_singleton("EditorInterface")` 作为判据。
-3. **项目伴生文件隔离不变式**：每个项目必须在 `res://addons/<pkg>/` 拥有独立的实体目录树以隔离 `.import` 与 `.uid` 伴生文件；不可将 `res://addons/<pkg>` 直接软链到全局共享包目录，同时避免 `file_access_unix.cpp` 安全备份保存穿透符号链接污染全局缓存。
-4. **配置持久化不变式**：对 `ProjectSettings` 的修改必须显式调用 `ProjectSettings.save()`；不得通过 `override.cfg` 覆盖编辑器插件配置（编辑器会忽略 `override.cfg`）；不得向不存在 `.godot/` 的未打开项目写入 `[editor_plugins]`。
-5. **跨机器资源引用不变式**：`ResourceLoader.get_resource_uid()` 在导出包运行时可能返回 `-1`，且未随包分发 `.uid` 的历史仓库在各机器会生成不同随机 UID；因此 `gdpm pack` 建议随包附带 `.uid`/`.import`（消费侧对缺失脚本执行确定性 `.uid` 合成），业务代码优先以稳定 `res://` 路径引用第三方脚本。
-6. **官方商店 Beta 状态不变式**：Godot 4.7.2 虽将默认商店端点切至 `https://store.godotengine.org/api/v1` 并清除了旧版 `asset_library/available_urls`，但新商店仍处于 Beta（Keycloak OIDC + HTMX SSR、无公开 JSON API 文档与包间依赖声明、4.7.2 存在返回 `500` 的确认案例），架构上不得强依赖新商店作为唯一后端。
-7. **Godot 4.x JSON 数值类型强转不变式**：`JSON.parse_string()` 会将所有 JSON 数值解析为 `float`（导致整数 `1` 重序列化为 `1.0`）；纯 GDScript 兜底内核在写出 `godot-lock.json`、`--json` 信封及 CAS 索引前，必须依据 Schema 对所有整型字段执行显式 `int()` 强转，确保与 C++20 原生核心 100% 逐字节一致。
+1. **Global single-namespace invariant**: `class_name` entries share `.godot/global_script_class_cache.cfg`, and `Autoload` entries share the global root node. Two versions of one package inevitably trigger `Class "..." hides a global script class`, so dependency graphs must flatten to one version per package at `res://addons/<pkg>/`.
+2. **Editor detection invariant**: Always check `Engine.is_editor_hint()` to detect an editor process. Never trust `Engine.has_singleton("EditorInterface")`.
+3. **Sidecar isolation invariant**: Every project must keep a real directory tree under `res://addons/<pkg>/` to isolate `.import` and `.uid` sidecars. Never symlink `res://addons/<pkg>` straight to a shared global package directory, or `file_access_unix.cpp` safe-backup writes can corrupt the global cache.
+4. **Config persistence invariant**: Always call `ProjectSettings.save()` after changing `ProjectSettings`. Do not rely on `override.cfg` for editor plugin settings (the editor ignores it). Do not write `[editor_plugins]` into an unopened project lacking `.godot/`.
+5. **Cross-machine resource reference invariant**: `ResourceLoader.get_resource_uid()` can return `-1` in exported builds, and legacy repositories lacking `.uid` files generate different random UIDs per machine. `gdpm pack` recommends shipping `.uid` and `.import` files (consumers synthesize deterministic `.uid` files for missing scripts), and application code should reference third-party scripts by stable `res://` paths.
+6. **Official store beta invariant**: Godot 4.7.2 switches the default store endpoint to `https://store.godotengine.org/api/v1` and removes legacy `asset_library/available_urls`, but the new store remains in Beta (Keycloak OIDC plus HTMX SSR, no public JSON API docs or dependency declarations, and confirmed `500` responses on 4.7.2). Do not depend on it as the sole backend.
+7. **Godot 4.x JSON integer coercion invariant**: `JSON.parse_string()` parses all JSON numbers as `float`, turning integer `1` into `1.0` on re-serialization. Before writing `godot-lock.json`, `--json` envelopes, or CAS indexes, the pure GDScript core must coerce every integer field explicitly with `int()` to stay byte-for-byte identical to the C++20 core.
 
-### 5.2 已知 Issue 规避矩阵
+### 5.2 Known issue workaround matrix
 
-| Issue 编号 / 来源 | 问题现象与根因 | 受影响子系统 | `gdpm & gdx` 强制规避措施 |
+| Issue ID / source | Symptom and root cause | Affected subsystems | Mandatory `gdpm & gdx` workaround |
 | --- | --- | --- | --- |
-| **GH-121759** | Godot 4.7.2 已修复的 `mbedTLS` 熵源获取问题（旧版本内置 HTTPS TLS 握手存在异常风险） | `registry`、`installer` | 将最低基线锁定在 **Godot 4.7.2**，直接使用内置 `HTTPRequest` + `TLSOptions` 完成 HTTPS 索引与归档拉取，免除外部下载器依赖 |
-| **GH-121315** | Godot 4.7.2 已修复 `DirAccess::create_temp` 空前缀参数失败缺陷；但该方法仍仅在三大桌面平台实现 | `installer`、`gdx_runner` | 桌面端统一调用带显式前缀且 `keep = true` 的 `DirAccess.create_temp("gdpm_", true)` / `DirAccess.create_temp("gdx_", true)`；Android 编辑器等非桌面平台自动回退至 `user://.gdpm_tmp/` |
-| **godot-ai #83** | 新增含 `class_name` 的插件文件后直接调用 `set_plugin_enabled(..., true)`，因 `.godot/global_script_class_cache.cfg` 未刷新导致静默加载失败（`_enable_plugin()` 不执行） | `editor_bridge`、`installer` | 先等待 `not fs.is_scanning()`，执行 `fs.scan()` 并 `await fs.filesystem_changed`（按需 `update_file()`/`reimport_files()`），确认扫描结束后再启用插件 |
-| **godot-ai #185** | 常规递归删除逻辑会穿透 Windows NTFS 目录联接或 Unix 符号链接，将全局存储或本地源插件仓库清空 | `linker`、`installer` | 删除或覆盖任何目录/文件前**强制调用 `DirAccess.is_link(path)`**；返回 `true` 时严禁遍历，POSIX 用 `DirAccess.remove_absolute()`、Windows Junction 用 `cmd /c rmdir` 仅卸除重解析点 |
-| **Godot #109075** | macOS 导出 `.app` 应用包时，`.gdextension` 框架符号链接未能被正确复制，导致导出产物缺失动态库 | `linker`、`installer` | 受管第三方包通过文件级 Reflink/Hardlink 物化（对导出器表现为普通实体文件）；若项目使用 `virtual_link` 或 `local` 联接，导出前提供 `gdpm export-prepare` 检查并临时解引用 |
-| **Godot #119526** | 符号链接路径与目标目录仅存在大小写差异时，跨平台导出会触发 `Case mismatch` 警告 | `linker`、`installer` | 受管依赖默认采用实体目录树物化规避目录软链；`gdpm export-prepare` 在导出前审计所有软链/联接路径大小写一致性并按需解引用 |
-| **Godot #123343** | 同时传入 `--headless --editor --script` 时，引擎在退出阶段存在内存泄漏 | `cli`、`gdx_runner` | CI/CD 强制拆分为两步独立命令（先 `--headless --script ... -- ci-install`，再 `godot --headless --import`）；`gdx` 仅在工具显式声明 `"requires_editor": true` 时启用短生命周期无头编辑器模式并用毕即退 |
-| **Godot #80319** | 无头 `--script` 运行项目外绝对路径脚本时，静态引用同包内未注册进项目缓存的 `class_name` 或相对脚本容易加载失败 | `gdx_runner` | 强制 `gdx` 的 `"bin"` 入口继承 `SceneTree`，在其 `_init()`/`_initialize()` 中基于入口脚本物理路径动态调用 `load()` 挂载同包模块，结束时调用 `quit(exit_code)` |
-| **Godot #96298** | 使用 `ProjectSettings.load_resource_pack()` 挂载动态资源包后，枚举宿主目录存在引擎边界限制 | `gdx_runner` | 动态资源包挂载模式须在 `_init()` 早期以 `replace_files = false` 调用 `load_resource_pack(pck_or_zip, false)` 防止覆写宿主文件，枚举宿主目录改用 `FileAccess` 或物理路径遍历 |
-| **Godot #114461** | `OS.get_cmdline_args()` 会吞掉 `--headless`、`--fullscreen` 等引擎保留标志，导致工具参数丢失 | `cli`、`gdx_runner` | 所有 `gdpm` CLI 与 `gdx` 工具参数一律置于 `--` 分隔符之后，入口脚本统一通过 `OS.get_cmdline_user_args()` 解析用户参数 |
+| **GH-121759** | Fixed `mbedTLS` entropy bug in Godot 4.7.2 (older builds had HTTPS TLS handshake risks) | `registry`, `installer` | Pin minimum engine baseline to **Godot 4.7.2** and use built-in `HTTPRequest` + `TLSOptions` directly, removing external downloader dependencies |
+| **GH-121315** | Fixed empty-prefix failure in `DirAccess::create_temp` in Godot 4.7.2; still desktop-only | `installer`, `gdx_runner` | On desktop, call `DirAccess.create_temp("gdpm_", true)` or `DirAccess.create_temp("gdx_", true)` with an explicit prefix and `keep = true`; on Android and non-desktop targets, fall back to `user://.gdpm_tmp/` |
+| **godot-ai #83** | Calling `set_plugin_enabled(..., true)` right after adding scripts with `class_name` fails silently because `.godot/global_script_class_cache.cfg` is stale (`_enable_plugin()` never runs) | `editor_bridge`, `installer` | Wait for `not fs.is_scanning()`, run `fs.scan()`, and `await fs.filesystem_changed` (or `update_file()`/`reimport_files()` when eligible) before enabling the plugin |
+| **godot-ai #185** | Naive recursive delete follows Windows NTFS directory junctions or Unix symlinks and wipes global storage or local source repos | `linker`, `installer` | **Call `DirAccess.is_link(path)` before deleting or overwriting any path**. When `true`, never recurse; use `DirAccess.remove_absolute()` on POSIX or `cmd /c rmdir` on Windows junctions |
+| **Godot #109075** | macOS `.app` exports fail to copy `.gdextension` framework symlinks, leaving exported apps without native libraries | `linker`, `installer` | Materialize managed packages via file-level reflinks or hardlinks so exporters see real files; for `virtual_link` or `local` links, run `gdpm export-prepare` to dereference before export |
+| **Godot #119526** | Cross-platform exports emit `Case mismatch` warnings when symlink names differ from targets only by case | `linker`, `installer` | Default to real directory trees instead of directory symlinks; `gdpm export-prepare` audits link path casing before export and dereferences as needed |
+| **Godot #123343** | Passing `--headless --editor --script` together triggers memory leaks on engine exit | `cli`, `gdx_runner` | Split CI/CD into two commands (`--headless --script ... -- ci-install`, then `godot --headless --import`); `gdx` uses short-lived headless editor mode only when `"requires_editor": true` is explicitly declared |
+| **Godot #80319** | Running an external absolute path via headless `--script` fails to resolve unregistered `class_name` or sibling relative scripts | `gdx_runner` | Require `gdx` `"bin"` entry scripts to extend `SceneTree`, load sibling modules dynamically from the script's physical directory in `_init()` or `_initialize()`, and call `quit(exit_code)` on exit |
+| **Godot #96298** | Host directory enumeration hits engine limits after calling `ProjectSettings.load_resource_pack()` | `gdx_runner` | In resource-pack mount mode, call `load_resource_pack(pck_or_zip, false)` early in `_init()` to avoid overwriting host files, and use `FileAccess` or physical path traversal to enumerate host directories |
+| **Godot #114461** | `OS.get_cmdline_args()` swallows reserved engine flags such as `--headless` and `--fullscreen`, dropping tool flags | `cli`, `gdx_runner` | Place all `gdpm` CLI and `gdx` tool arguments after `--` and parse them via `OS.get_cmdline_user_args()` |
 
 ---
 
-## 下一步阅读
+## Next reading
 
-- 了解 `godot.json` 与 `godot-lock.json` 字段定义及扁平化 SemVer 冲突求解算法：前往 [清单规范与依赖解析](./manifests-and-resolution.md)
-- 深入了解文件级 SHA-256 CAS、跨进程锁、跨平台链接原语及 Reflink GC 设计：前往 [内容寻址存储与链接引擎](./storage-and-linking.md)
-- 了解 `gdx` 的三种隔离执行模式与管道通信规范：前往 [临时工具运行器 `gdx` 设计](./gdx-runner.md)
+- `godot.json` and `godot-lock.json` field definitions and the flat SemVer conflict solver: [Manifests and Resolution](./manifests-and-resolution.md)
+- File-level SHA-256 CAS, cross-process locks, cross-platform link APIs, and reflink GC: [Storage and Linking](./storage-and-linking.md)
+- Three isolated execution modes and pipe communication for `gdx`: [`gdx` Runner](./gdx-runner.md)

@@ -15,6 +15,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 import _audit_common  # noqa: E402
 import generate_docs  # noqa: E402
+import sync_i18n_docs  # noqa: E402
 
 H1_OPTIONAL_FILES = {
     "CLAUDE.md",
@@ -486,6 +487,33 @@ def check_navigation_graph(repo_root: Path) -> list[str]:
             if adr_path.resolve() not in hub_links:
                 violations.append(f"docs/README.md: orphan ADR not linked: adr/{adr_path.name}")
 
+    zh_docs_dir = docs_dir / "zh-CN"
+    zh_hub_path = (zh_docs_dir / "README.md").resolve()
+    zh_readme_path = (repo_root / "README.zh-CN.md").resolve()
+    if zh_hub_path.is_file():
+        zh_readme_links = collect_local_links(zh_readme_path, repo_root)
+        zh_hub_links = collect_local_links(zh_hub_path, repo_root)
+        if zh_hub_path not in zh_readme_links:
+            violations.append("README.zh-CN.md: missing link to docs/zh-CN/README.md")
+        for doc_path in sorted(zh_docs_dir.glob("*.md")):
+            resolved_doc = doc_path.resolve()
+            if resolved_doc == zh_hub_path or doc_path.name in sync_i18n_docs.ROOT_GOVERNANCE_DOCS:
+                continue
+            if resolved_doc not in zh_hub_links:
+                violations.append(f"docs/zh-CN/README.md: orphan spec not linked: {doc_path.name}")
+            if resolved_doc not in zh_readme_links:
+                violations.append(f"README.zh-CN.md: spec not linked: docs/zh-CN/{doc_path.name}")
+            doc_links = collect_local_links(resolved_doc, repo_root)
+            if zh_readme_path not in doc_links:
+                violations.append(f"docs/zh-CN/{doc_path.name}: missing back-link to ../../README.zh-CN.md")
+            if zh_hub_path not in doc_links:
+                violations.append(f"docs/zh-CN/{doc_path.name}: missing back-link to ./README.md")
+        zh_adr_dir = zh_docs_dir / "adr"
+        if zh_adr_dir.is_dir():
+            for adr_path in sorted(zh_adr_dir.glob("[0-9]*.md")):
+                if adr_path.resolve() not in zh_hub_links:
+                    violations.append(f"docs/zh-CN/README.md: orphan ADR not linked: adr/{adr_path.name}")
+
     return violations
 
 
@@ -564,6 +592,7 @@ def check_ssot_drift(repo_root: Path) -> list[str]:
     full_range_targets = (
         "AGENTS.md",
         "README.md",
+        "README.zh-CN.md",
         "CONTRIBUTING.md",
         ".github/PULL_REQUEST_TEMPLATE.md",
         ".claude/commands/verify.md",
@@ -576,6 +605,15 @@ def check_ssot_drift(repo_root: Path) -> list[str]:
         "docs/registries.md",
         "docs/security-and-roadmap.md",
         "docs/testing-and-verification.md",
+        "docs/zh-CN/AGENTS.md",
+        "docs/zh-CN/README.md",
+        "docs/zh-CN/CONTRIBUTING.md",
+        "docs/zh-CN/adr/0001-single-core-eleven-entrypoints.md",
+        "docs/zh-CN/manifests-and-resolution.md",
+        "docs/zh-CN/module-contracts.md",
+        "docs/zh-CN/registries.md",
+        "docs/zh-CN/security-and-roadmap.md",
+        "docs/zh-CN/testing-and-verification.md",
     )
     range_pattern = re.compile(r"\bT1[–-]T(\d+)\b")
     for rel in full_range_targets:
@@ -588,6 +626,9 @@ def check_ssot_drift(repo_root: Path) -> list[str]:
                 violations.append(
                     f"{rel}: stale verification range '{match.group(0)}' (expected T1-T{total_tests})"
                 )
+
+    if (repo_root / "docs" / "zh-CN").is_dir():
+        violations.extend(sync_i18n_docs.audit_repository(repo_root))
 
     violations.extend(generate_docs.check_up_to_date(repo_root))
     return violations
@@ -639,10 +680,12 @@ def audit_repository(
             )
         )
 
-    llms_path = repo_root / "llms.txt"
-    if not llms_path.is_file():
-        violations.append("missing llms.txt at repository root")
-    else:
+    for llms_name in ("llms.txt", "llms-zh.txt"):
+        llms_path = repo_root / llms_name
+        if not llms_path.is_file():
+            if llms_name == "llms.txt" or (repo_root / "docs" / "zh-CN").is_dir():
+                violations.append(f"missing {llms_name} at repository root")
+            continue
         llms_text = llms_path.read_text(encoding="utf-8")
         for index, line in enumerate(llms_text.splitlines(), 1):
             clean = re.sub(r"`[^`]*`", "", line)
@@ -655,14 +698,14 @@ def audit_repository(
                 decoded_frag = urllib.parse.unquote(fragment)
                 target_path = (llms_path.parent / path_part).resolve()
                 if not target_path.exists():
-                    violations.append(f"llms.txt:{index}: broken link target '{raw_target}'")
+                    violations.append(f"{llms_name}:{index}: broken link target '{raw_target}'")
                 elif decoded_frag and target_path.is_file() and target_path.suffix == ".md":
                     if target_path not in slug_cache:
                         slug_cache[target_path] = extract_heading_slugs(
                             target_path.read_text(encoding="utf-8")
                         )
                     if decoded_frag not in slug_cache[target_path]:
-                        violations.append(f"llms.txt:{index}: broken anchor '#{decoded_frag}' in {path_part}")
+                        violations.append(f"{llms_name}:{index}: broken anchor '#{decoded_frag}' in {path_part}")
 
     missing_schema_examples = [
         target for target in EXPECTED_SCHEMA_TARGETS if target not in schema_targets_seen

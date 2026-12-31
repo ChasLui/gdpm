@@ -1,4 +1,6 @@
-# gdpm & gdx — Godot 4.7.2 多入口原生包管理器与临时工具运行器
+# gdpm & gdx: Multi-Entrypoint Native Package Manager and Ephemeral Tool Runner for Godot 4.7.2
+
+> **English** · [简体中文](./README.zh-CN.md)
 
 [![CI](https://github.com/ChasLui/gdpm/actions/workflows/ci.yml/badge.svg)](https://github.com/ChasLui/gdpm/actions/workflows/ci.yml)
 [![Security](https://github.com/ChasLui/gdpm/actions/workflows/security.yml/badge.svg)](https://github.com/ChasLui/gdpm/actions/workflows/security.yml)
@@ -7,85 +9,85 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 > [!NOTE]
-> **当前状态：一核十一端核心实现已落地并通过自动化测试验证（Implemented & Verified）**
+> **Current status: One-core, eleven-entrypoint implementation is landed and verified by automated tests.**
 >
-> - 文档与门户：设计文档（`docs/`）、文档中心与 ADR（`docs/README.md`、`docs/adr/`）、SSOT 参考矩阵（`docs/reference-matrix.md`）、`llms.txt`，以及零依赖 GitHub Pages 双语门户和浏览器端 WASM/OPFS 演练场（`scripts/build_pages_site.py`、`scripts/pages/`、`web/`、`.github/workflows/pages.yml`）。
-> - 核心与绑定：7 份 Draft 2020-12 JSON Schema（`schemas/v1/`）、C++20 核心（`core_cpp/`：零 vendored 第三方依赖，仅链接系统 `zlib`、`libcurl` 与 `dl`）、纯 GDScript 兜底插件（`addons/gdpm/`）、五语言绑定（`bindings/`：Python / Node.js / C# .NET / Rust / Go）与 Docker OCI 定义（`docker/`）。
-> - Agent 与测试：`skills/gdpm/`、8 套 Agent Harness 环境配置（7/8 默认启用 `--read-only` MCP，`.devcontainer` 不含 MCP），以及全量端到端与硬化回归测试套件（`tests/`，`T1–T93`）。
+> - Documentation and portal: technical specifications (`docs/`), Documentation Hub and ADRs (`docs/README.md`, `docs/adr/`), SSOT reference matrix (`docs/reference-matrix.md`), `llms.txt`, and the zero-dependency GitHub Pages bilingual portal with the browser WASM/OPFS Playground (`scripts/build_pages_site.py`, `scripts/pages/`, `web/`, `.github/workflows/pages.yml`).
+> - Core and bindings: 7 Draft 2020-12 JSON Schemas (`schemas/v1/`), C++20 core (`core_cpp/`: zero vendored third-party dependencies, linking only system `zlib`, `libcurl`, and `dl`), pure GDScript fallback plugin (`addons/gdpm/`), 5 language bindings (`bindings/`: Python, Node.js, C# .NET, Rust, Go), and Docker OCI definitions (`docker/`).
+> - Agent and tests: `skills/gdpm/`, 8 agent harness configs (7/8 enable `--read-only` MCP by default; `.devcontainer` omits MCP), and end-to-end plus hardening regression suites (`tests/`, `T1–T93`).
 >
-> **一键初始化本地 Git 钩子与工程配置**：
+> **Install local Git hooks and repository defaults:**
 >
 > ```bash
 > python3 scripts/install_git_hooks.py
 > ```
 >
-> **快速构建与全量验证（静态/文档/Agent/Pages/Git-GitHub 门禁 + Release 93 组测试 + ASan/UBSan 93 组测试）**：
+> **Run the full local build and verification gate (static, docs, agent, Pages, and Git/GitHub checks, plus 93 Release tests and 93 ASan/UBSan tests):**
 >
 > ```bash
 > python3 scripts/verify_local.py
 > ```
 >
-> **检查多 Agent 开发环境就绪度（支持 `--portable --json`）**：
+> **Check multi-agent development environment readiness (supports `--portable --json`):**
 >
 > ```bash
 > python3 scripts/doctor_agents.py --portable --json
 > ```
 
-`gdpm`（Godot Package Manager）与配套工具 `gdx`（Godot Execute，别名 `gdpm exec` / `gdpm dlx`）面向 **Godot 4.7.2** 提供类 npm / pnpm / npx 的包管理与临时工具执行能力。仓库采用**一核十一端**架构，以 C++20 内核（`libgdpm_core` + C ABI `gdpm_c_api.h`，零 vendored 第三方依赖，仅链接系统 `zlib`、`libcurl` 与 `dl`）与纯 GDScript 兜底插件为底座，覆盖原生 CLI、Rust、Node.js、Python、Go、C# `Godot_mono`、GDExtension、`libgodot` 探测桥接、WASM、Docker OCI 与纯 GDScript 十一类入口。
+`gdpm` (Godot Package Manager) and `gdx` (Godot Execute, aliased as `gdpm exec` and `gdpm dlx`) bring npm, pnpm, and npx-style package management and ephemeral tool execution to **Godot 4.7.2**. The repository uses a **one-core, eleven-entrypoint** design: a C++20 core (`libgdpm_core` plus C ABI `gdpm_c_api.h`, with zero vendored third-party dependencies, linking only system `zlib`, `libcurl`, and `dl`) and a pure GDScript fallback plugin serve native CLI, Rust, Node.js, Python, Go, C# `Godot_mono`, GDExtension, `libgodot` host probing, WASM, Docker OCI, and pure GDScript entrypoints.
 
 ---
 
-## 核心能力概览
+## Core Capabilities
 
-1. **多入口纯引擎内核架构（一核十一端，零重复实现）**
-   - **无运行时原生 C++ 二进制（`gdpm` / `gdx` CLI）**：零外部运行时、无需预装 Godot 即可在终端与 CI Step 1 毫秒级执行依赖求解与 CAS 物化，直调 OS 系统调用（`clonefile()` / `FICLONE` / `CreateHardLinkW` / Junction）。
-   - **Godot (C++) GDExtension & `libgodot` 嵌入式引擎**：通过 `godot-cpp` 零开销注入标准版 Godot 4.7.2 编辑器；同时支持在独立宿主进程中按需动态加载 **`libgodot`**（嵌入式引擎库），实现进程内直接预导入与运行 `gdx`，消除额外 Godot 子进程冷启动。
-   - **C#（`Godot_mono` / .NET）**：提供 C# `EditorPlugin` 与 `Gdpm.Bindings`（优先绑定 GDExtension，独立进程走 C ABI P/Invoke），原生支持 `engine_flavor: "mono"` 过滤与 `.csproj` 协同。
-   - **多语言 SDK 绑定（Rust / Node.js / Python / Go）**：基于同一份 C ABI（`gdpm_c_api.h`）或原生 CLI 提供 **Rust crate（`bindings/rust/` 手工 C ABI 封装）**、**Node.js ESM 封装（`bindings/nodejs/` CLI 桥接）**、**Python 包（`bindings/python/` `ctypes` 封装）** 与 **Go module（`bindings/go/` `cgo` 与 `!cgo` 存根双模）**。
-   - **WebAssembly（WASM）与 Docker OCI 容器**：同源内核支持编译为 `gdpm.wasm`（驱动浏览器 OPFS 演练场），并提供非 root 多阶段 Docker 镜像定义（`docker/slim.Dockerfile` 基于 `debian:bookworm-slim`，`docker/godot-ci.Dockerfile` 安装 Godot 4.7.2 无头二进制）。
-   - **纯 GDScript 零编译兜底**：保留完整纯 GDScript 内核，在无预编译二进制平台（如 Android 编辑器或纯脚本零信任审计）无缝接管，100% 协议字节级一致。
-2. **声明式清单、JSON Schema 校验与单版本扁平化 SemVer 解析**
-   - 项目根目录维护 `godot.json`（对标 `package.json`，支持 `$schema`/`dependencies`/`dev_dependencies`/`exclude`/`engine_flavor`/`runtime`，与插件原生 `plugin.cfg` 协同）和确定性锁文件 `godot-lock.json`（`lockfile_version: 1`，记录精确版本、归档 SHA-256 与文件级 SHA-256 索引），并内置 7 份权威 **JSON Schema（Draft 2020-12）** 供 IDE 补全、离线 `gdpm validate` 与 Agent `gdpm schema` 类型派生（详见 [JSON Schema 规范](./docs/json-schema.md)）。
-   - 针对 Godot 全局 `class_name` 缓存（`.godot/global_script_class_cache.cfg`）与全局 `Autoload` 命名空间约束，强制将所有传递依赖收敛为唯一版本并扁平化安装至 `res://addons/<pkg>/`，支持来源一致性与引擎形态校验，冲突时终止安装并输出冲突链路，支持主项目通过 `overrides` 显式裁决。
-3. **多注册表统一适配（`RegistryAdapter`）**
-   - **GitHub 静态 JSON 索引源**（主力推荐）：单次 HTTPS GET 获取多版本元数据、SHA-256 与传递依赖，适合团队私服或社区源。
-   - **GitHub 仓库直连源**（默认零配置）：直接引用 `owner/repo` 的 Releases / Tags 并预读 `godot.json`。
-   - **旧版官方 Asset Library**（存量兼容）：对接 `https://godotengine.org/asset-library/api` 检索尚未迁移的 4.x 存量插件。
-   - **新版官方 Asset Store**（实验预留）：对接 `https://store.godotengine.org/api/v1`；鉴于其仍处于 Beta 且缺乏公开 JSON API 规范与包间依赖声明，当前通过 GitHub 静态索引桥接，待 API 稳定后开启原生拉取。
-4. **pnpm 式文件级 CAS 与混合链接引擎**
-   - 按单个文件内容 **SHA-256** 哈希（内置流式 SHA-256 / Godot 原生 `HashingContext.HASH_SHA256`）全局去重并按磁盘卷自动分库，配备按项目分片索引、跨进程锁与原子替换。
-   - 支持 `install-state.json` 热安装 O(1) 短路、**CAS 全命中零下载** 与 C++ 直调 OS Syscall（`clonefile`/`FICLONE`/`CreateHardLinkW`），CI `T20` 强制门禁校验 `BM-01 <= 50 ms`、`BM-02 <= 80 ms`（详见 [高性能架构与热路径优化规范](./docs/performance.md)）。
-   - 受管依赖在 `res://addons/<pkg>/` 下建立项目独立的真实目录树（隔离 `.import` 与 `.uid` 伴生文件），按 `import_method`（`auto` | `clone` | `hardlink` | `copy` | `virtual_link`）自动执行 **CoW Reflink → File Hardlink → Copy** 三级降级物化；本地联调（`link: true`）在 Windows 采用无需管理员/开发者模式的 **NTFS 目录联接（`mklink /J`）**，在 macOS / Linux 采用 POSIX 符号链接。
-5. **零污染临时工具运行器 `gdx`**
-   - 对标 `npx`，提供“本地项目优先 → 全局临时缓存与 CAS 复用 → 远程按需拉取”三层解析链。
-   - 支持**项目外独立脚本模式**（默认）、**动态资源包挂载模式**（`load_resource_pack(..., false)`）、**短生命周期无头编辑器模式**（仅当 `"requires_editor": true`）以及可选 **`libgodot` 进程内托管加速**，不污染 `godot.json` 与 `res://addons/` 命名空间。
-6. **纵深安全边界**
-   - 默认 `auto_enable: false` 并展示安装文件清单供确认，防范恶意 `@tool` / `EditorPlugin` 自动执行；远程首次运行 `gdx` 需交互确认（CI 通过 `--yes` 显式放行）并高亮 `requires_editor` 风险。
-   - 强制校验归档 SHA-256 与文件级 SHA-256、严格拦截 ZIP 路径穿越/Zip Bomb/大小写冲突、跨域名重定向剥离 `Authorization` 头、删除前强制执行 `DirAccess.is_link()` 重解析点守卫，并禁用任意 `postinstall` 脚本（仅保留受限 `executable_paths` 白名单补全可执行权限）。
-7. **原生 AI Agent 友好（CLI / MCP / Skill / Code Mode）**
-   - **Agent-First CLI**：非 TTY 零挂起、`--json` 单对象信封、`--fields`/`--limit` 上下文裁剪、全命令 `--dry-run` 与结构化 `remediation` 自修复建议。
-   - **内建 MCP Server（`gdpm mcp`）**：原生 C++20 二进制直接提供 stdio JSON-RPC 2.0 MCP 服务，采用 10 个工具（`--read-only` 暴露 5 个）+ 5 个 Resources + 4 个 Prompts + `plan_hash` 两阶段提交。
-   - **标准 Agent Skill & Code Mode**：随仓库分发渐进式 `skills/gdpm/SKILL.md`，并提供 `gdpm schema --format jsonschema|ts|pyi` 导出强类型定义供 Python/Node.js/Rust/Go 脚本编排（详见 [AI Agent 友好架构规范](./docs/agent-integration.md)）。
+1. **Multi-entrypoint core with zero duplicated logic**
+   - **Runtime-free native C++ binaries (`gdpm` and `gdx` CLI)**: Run dependency resolution and CAS materialization in milliseconds in terminals and CI Step 1 without Godot installed. Call OS syscalls directly (`clonefile()`, `FICLONE`, `CreateHardLinkW`, and NTFS junctions).
+   - **Godot C++ GDExtension and `libgodot` embedded host**: Load into the standard Godot 4.7.2 editor through `godot-cpp`. Optionally probe and load **`libgodot`** dynamically in host processes to run pre-imports and `gdx` in-process without cold-starting a separate Godot subprocess.
+   - **C# (`Godot_mono` / .NET)**: Ship a C# `EditorPlugin` and `Gdpm.Bindings` (preferring GDExtension and falling back to C ABI P/Invoke in standalone processes), with native `engine_flavor: "mono"` filtering and `.csproj` integration.
+   - **Multi-language SDK bindings (Rust, Node.js, Python, Go)**: Wrap the same C ABI (`gdpm_c_api.h`) or native CLI with a **Rust crate (`bindings/rust/` manual C ABI wrapper)**, a **Node.js ESM package (`bindings/nodejs/` CLI bridge)**, a **Python package (`bindings/python/` `ctypes` wrapper)**, and a **Go module (`bindings/go/` dual `cgo` and `!cgo` stub modes)**.
+   - **WebAssembly (WASM) and Docker OCI containers**: Compile the same core to `gdpm.wasm` for the browser OPFS Playground. Provide non-root multi-stage Docker definitions (`docker/slim.Dockerfile` on `debian:bookworm-slim` and `docker/godot-ci.Dockerfile` with headless Godot 4.7.2).
+   - **Pure GDScript fallback**: Keep a full pure GDScript implementation for platforms without prebuilt native binaries (such as the Android editor or script-only audits), matching the wire protocol byte for byte.
+2. **Declarative manifests, JSON Schema validation, and flat single-version SemVer**
+   - Maintain `godot.json` at the project root (analogous to `package.json`, supporting `$schema`, `dependencies`, `dev_dependencies`, `exclude`, `engine_flavor`, and `runtime` alongside `plugin.cfg`) and a deterministic `godot-lock.json` (`lockfile_version: 1`, storing exact versions, archive SHA-256 digests, and per-file SHA-256 indexes). Ship 7 authoritative **JSON Schemas (Draft 2020-12)** for IDE completion, offline `gdpm validate`, and Agent `gdpm schema` type generation (see [JSON Schema specification](./docs/json-schema.md)).
+   - Because Godot shares a single global `class_name` cache (`.godot/global_script_class_cache.cfg`) and `Autoload` namespace, `gdpm` resolves all transitive dependencies to one flat version under `res://addons/<pkg>/`. It validates source consistency and engine flavor, stops with a conflict chain on mismatch, and lets the root project resolve conflicts explicitly through `overrides`.
+3. **Unified multi-registry adapters (`RegistryAdapter`)**
+   - **GitHub static JSON index** (recommended default): Fetch multi-version metadata, SHA-256 digests, and transitive dependencies in a single HTTPS GET. Suitable for team private feeds and community indexes.
+   - **Direct GitHub repository** (zero-config): Reference `owner/repo` Releases and Tags directly and read `godot.json` metadata.
+   - **Legacy official Asset Library** (compatibility): Query `https://godotengine.org/asset-library/api` for older 4.x plugins not yet migrated.
+   - **New official Asset Store** (experimental): Target `https://store.godotengine.org/api/v1`. Because it remains in Beta without a public JSON API spec or inter-package dependency metadata, `gdpm` bridges it through the GitHub static index until the API stabilizes.
+4. **pnpm-style file-level CAS and hybrid linker**
+   - Deduplicate files globally by **SHA-256** content hash (streaming SHA-256 in C++ or `HashingContext.HASH_SHA256` in GDScript), shard stores per disk volume, and guard updates with per-project reference shards, cross-process locks, and atomic swaps.
+   - Short-circuit hot installs in O(1) via `install-state.json`, skip downloads on full CAS hits, and call OS syscalls directly (`clonefile`, `FICLONE`, `CreateHardLinkW`). Test `T20` enforces `BM-01 <= 50 ms` and `BM-02 <= 80 ms` (see [Performance Engineering](./docs/performance.md)).
+   - Materialize managed dependencies as real per-project directory trees under `res://addons/<pkg>/` so `.import` and `.uid` sidecar files stay isolated. When `import_method` is `auto` (also supports `clone`, `hardlink`, `copy`, and `virtual_link`), fall back in order: **CoW Reflink, File Hardlink, Copy**. Local development links (`link: true`) use **NTFS directory junctions (`mklink /J`)** on Windows without requiring administrator privileges or Developer Mode, and POSIX symlinks on macOS and Linux.
+5. **Zero-pollution ephemeral runner (`gdx`)**
+   - Analogous to `npx`, `gdx` resolves tools across three tiers: local project first, global temporary cache with CAS reuse second, and remote fetch on demand third.
+   - Support **standalone out-of-project script mode** (default), **dynamic pack mount mode** (`load_resource_pack(..., false)`), **short-lived headless editor mode** (only when `"requires_editor": true`), and optional **in-process `libgodot` hosting** without modifying `godot.json` or `res://addons/`.
+6. **Defense-in-depth security**
+   - Default to `auto_enable: false` and display file manifests before enabling addons to prevent unreviewed `@tool` or `EditorPlugin` execution. Require interactive confirmation for first-time remote `gdx` runs (CI passes `--yes` explicitly) and highlight `requires_editor` risk.
+   - Verify archive and per-file SHA-256 digests, block ZIP path traversal, Zip Bombs, and case collisions, strip `Authorization` headers on cross-origin redirects, run `DirAccess.is_link()` reparse-point guards before every delete, and forbid arbitrary `postinstall` scripts (only allowlisted `executable_paths` may gain execute permissions).
+7. **Native AI Agent support (CLI, MCP, Skill, and Code Mode)**
+   - **Agent-First CLI**: Zero hangs in non-TTY shells, single-object `--json` envelopes, `--fields` and `--limit` context trimming, `--dry-run` across mutating commands, and structured `remediation` entries.
+   - **Built-in MCP Server (`gdpm mcp`)**: Serve stdio JSON-RPC 2.0 MCP directly from the native C++20 binary with 10 tools (5 exposed under `--read-only`), 5 resources, 4 prompts, and two-phase `plan_hash` commits.
+   - **Agent Skill and Code Mode**: Distribute the progressive `skills/gdpm/SKILL.md` workflow and export strongly typed definitions via `gdpm schema --format jsonschema|ts|pyi` for Python, Node.js, Rust, and Go automation (see [Agent Integration](./docs/agent-integration.md)).
 
 ---
 
-## 社区生态方案对比
+## Ecosystem Comparison
 
-| 对比维度 | `gdpm & gdx`（本方案） | `GodotEnv` | `gd-plug` | 旧版官方 AssetLib | 新版官方 Asset Store（Beta） |
+| Dimension | `gdpm & gdx` (this project) | `GodotEnv` | `gd-plug` | Legacy AssetLib | New Asset Store (Beta) |
 | --- | --- | --- | --- | --- | --- |
-| **实现载体与运行时依赖** | 一核十一端：无运行时 C++ 二进制 + GDExtension + `libgodot` + `Godot_mono` C# + Rust/Node.js/Python/Go 绑定 + WASM + Docker OCI + 纯 GDScript 兜底（零强制外部运行时） | 外部 C# / .NET CLI 工具 | 纯 GDScript（基于 `plug.gd`） | 编辑器内置客户端 + 公开 JSON REST API | 编辑器内置商店 + Web（Keycloak OIDC / HTMX SSR） |
-| **配置与锁定形态** | 声明式 `godot.json` + 确定性 `godot-lock.json`（含归档与文件级 SHA-256） | 声明式 `addons.json` / `addons.jsonc` | 命令式 `plug()` 脚本（按分支/标签/提交） | 交互式下载，无声明式清单与锁文件 | 交互式多版本安装，无声明式锁文件 |
-| **存储去重与链接机制** | 按卷分库文件级 CAS + `clone`/`hardlink`/`copy` 物化 + Windows Junction / POSIX Symlink 本地联调 | 项目内 `.addons/` 缓存拷贝 + 本地源码 symlink | 直接下载或拷贝至项目目录 | 直接解压至项目目录 | 直接下载安装（单版本支持最大 1 GB） |
-| **传递依赖与冲突治理** | 单版本扁平化 SemVer 求解 + 冲突链路诊断 + `overrides` | 递归读取子插件 `addons.json`（部分 symlink 场景存在嵌套遗漏） | 公开文档以单层清单与更新钩子为主 | 不支持包间依赖声明 | 官方文档尚未记载包间依赖声明机制 |
-| **临时工具执行（类 npx）** | 内置 `gdx`（`gdpm exec` / `gdpm dlx`）三种零污染隔离模式 | 无内置对应机制 | 依赖手动下载或项目级配置 | 无 | 无 |
-| **注册表与生态覆盖** | GitHub 静态索引 / 直连 + 旧版 AssetLib + 预留新版 Asset Store 桥接 | 本地路径、远程 Git 仓库与符号链接 | GitHub 仓库（`owner/repo`）及 Git 地址 | `godotengine.org/asset-library/api`（趋于只读，缺 4.7 新包） | `store.godotengine.org/api/v1`（Beta，缺公开 JSON API，4.7.2 曾出现 500 报错） |
-| **编辑器热同步与无头 CI** | 原生调度 `EditorFileSystem.scan()` 热重载；两步无头 CI（`ci-install` + `--import`） | 外部执行，与编辑器扫描/启停解耦，CI 需另行导入 | 支持 CLI 脚本调用与更新钩子 | 仅面向编辑器交互使用 | 仅面向编辑器/Web 交互使用 |
+| **Runtime and delivery** | One core, eleven entrypoints: runtime-free C++ binary, GDExtension, `libgodot`, `Godot_mono` C#, Rust/Node.js/Python/Go bindings, WASM, Docker OCI, and pure GDScript fallback (no required external runtime) | External C# / .NET CLI tool | Pure GDScript (`plug.gd`) | Built-in editor client + public JSON REST API | Built-in editor store + Web (Keycloak OIDC / HTMX SSR) |
+| **Manifest and lockfile** | Declarative `godot.json` + deterministic `godot-lock.json` (archive and file SHA-256) | Declarative `addons.json` / `addons.jsonc` | Imperative `plug()` script (branch, tag, or commit) | Interactive download; no manifest or lockfile | Interactive multi-version install; no declarative lockfile |
+| **Storage and linking** | Volume-sharded file-level CAS + `clone`/`hardlink`/`copy` materialization + Windows junction or POSIX symlink local links | Project-local `.addons/` cache copy + local source symlink | Direct download or copy into project directory | Direct extraction into project directory | Direct download and install (up to 1 GB per version) |
+| **Transitive dependencies** | Flat single-version SemVer solver + conflict chain diagnostics + `overrides` | Recursive sub-plugin `addons.json` reads (some symlink cases omit nesting) | Single-layer manifest and update hooks in public docs | No inter-package dependency declarations | No documented inter-package dependency mechanism |
+| **Ephemeral runner (`npx`-style)** | Built-in `gdx` (`gdpm exec` / `gdpm dlx`) with three isolated modes | No built-in equivalent | Manual download or project-level setup | None | None |
+| **Registry coverage** | GitHub static index / direct repo + legacy AssetLib + experimental Asset Store bridge | Local paths, remote Git repos, and symlinks | GitHub repos (`owner/repo`) and Git URLs | `godotengine.org/asset-library/api` (mostly read-only; lacks new 4.7 packages) | `store.godotengine.org/api/v1` (Beta; no public JSON API; observed 500 errors on 4.7.2) |
+| **Editor reload and headless CI** | Native `EditorFileSystem.scan()` reload; two-step headless CI (`ci-install` then `--import`) | External execution decoupled from editor scan; CI runs import separately | CLI script execution and update hooks | Interactive editor use only | Interactive editor and Web use only |
 
 ---
 
-## 快速上手与典型用法
+## Quick Start and Common Usage
 
-### 1. 项目清单 `godot.json` 示例
+### 1. Project manifest `godot.json` example
 
 <!-- gdpm:schema=godot -->
 
@@ -125,73 +127,73 @@
 }
 ```
 
-### 2. 典型 `gdpm` 与 `gdx` 命令示例
+### 2. Common `gdpm` and `gdx` commands
 
 ```bash
-# 1. 无运行时 C++ 原生 CLI（默认接入 ChasLui/gdpm-registry 社区索引）+ 引擎无头预导入
+# 1. Runtime-free native C++ CLI (defaults to ChasLui/gdpm-registry) plus headless pre-import
 gdpm init
 gdpm search --tag 3d --source asset_store
 gdpm add beehave
 gdpm ci-install
 godot --headless --import
 
-#    （无原生二进制平台兜底等效调用：纯 GDScript / GDExtension）
+#    (Pure GDScript fallback when native binaries are unavailable)
 godot --headless --script res://addons/gdpm/cli.gd -- ci-install
 
-# 2. 存储状态查询、完整性巡检与孤立文件回收（对标 pnpm store）
+# 2. Store status, integrity verification, and orphan cleanup (pnpm store equivalent)
 gdpm store status --json
 gdpm store verify
 gdpm store prune --dry-run
 
-# 3. 解除硬链接以本地修改调试，或在跨平台导出前校验 .gdextension 并解引用软链/联接
+# 3. Eject hardlinks for local edits, or validate .gdextension files and dereference links before export
 gdpm eject dialogue_manager
 gdpm export-prepare --platform macos
 
-# 4. JSON Schema 离线校验、Agent 类型导出与内建 MCP Server
+# 4. Offline JSON Schema validation, Agent type export, and built-in MCP server
 gdpm validate godot.json godot-lock.json --json
 gdpm schema --target all --format ts --out .godot_pm/types/gdpm.d.ts
 gdpm mcp --project . --read-only
 
-# 5. 类 npx 临时工具执行（薄壳自动透传 <tool> 后的参数并在底层补 --，gdx 自身标志置于 <tool> 之前；亦兼容显式 --）
+# 5. Ephemeral tool execution (wrapper forwards args after <tool> with -- automatically; place gdx flags first)
 gdx --yes scene-migrator@1.3.0 --dry-run
 
-# 6. 无头底层等效调用（工具参数必须置于 -- 之后，避免被引擎标志解析吞掉 #114461）
+# 6. Equivalent headless Godot invocation (tool flags must follow -- so the engine does not consume them, #114461)
 godot --headless --path /path/to/project --script /path/to/cache/bin/migrator_cli.gd -- --dry-run
 ```
 
-> 完整的 CLI 命令参考（含 `init`/`add`/`remove`/`update`/`list`/`outdated`/`override`/`validate`/`schema`/`mcp` 契约、退出码与 Docker 容器化 CI 模板）请参阅 [CLI、CI/CD 与编辑器 UX 规范](./docs/cli-and-ci.md)。
+> See [CLI, CI/CD, and Editor UX](./docs/cli-and-ci.md) for the full command reference (`init`, `add`, `remove`, `update`, `list`, `outdated`, `override`, `validate`, `schema`, and `mcp`), exit codes, and Docker CI templates.
 
 ---
 
-## 文档索引
+## Documentation Index
 
-本仓库的文档体系由 [文档中心（`docs/README.md`）](./docs/README.md) 统一导航，包含 12 份核心规范、机器生成的 [SSOT 参考矩阵](./docs/reference-matrix.md)、架构决策记录（`docs/adr/`）以及面向 LLM 的 [`llms.txt`](./llms.txt)（由 `scripts/generate_docs.py` 生成并经 `scripts/check_docs_engineering.py` 校验）：
+Start at the [Documentation Hub (`docs/README.md`)](./docs/README.md). It indexes 12 core specifications, the generated [SSOT Reference Matrix](./docs/reference-matrix.md), Architecture Decision Records (`docs/adr/`), and [`llms.txt`](./llms.txt), all generated by `scripts/generate_docs.py` and checked by `scripts/check_docs_engineering.py`:
 
-| 文档 | 核心内容 |
+| Document | Core Contents |
 | --- | --- |
-| [文档中心（`docs/README.md`）](./docs/README.md) | 按角色划分的阅读路径、文档工程流水线图、实时不变式摘要与 ADR 索引 |
-| [SSOT 自动生成参考矩阵](./docs/reference-matrix.md) | 由源码与 Schema 自动生成的 7 Schema / 7 C ABI / 23 错误码 / 10+5+4 MCP / CLI / 测试套件对照表 |
-| [系统架构与引擎协同](./docs/architecture.md) | 多入口纯引擎内核架构（一核十一端：C++ 无运行时二进制 / Rust / Node.js / Python / Golang / `Godot_mono` C# / Godot C++ GDExtension / `libgodot` / WASM / Docker / 纯 GDScript）、目录布局、四步流水线与 Godot 4.7.2 不变式 |
-| [清单规范与依赖解析](./docs/manifests-and-resolution.md) | `godot.json`（含 `$schema`/`engine_flavor`/`runtime`/`dev_dependencies`/`exclude`）与 `godot-lock.json`（v1）规范、C#/GDExtension/WASM/UID 协同、单版本扁平化 SemVer 与来源冲突求解 |
-| [JSON Schema 规范与校验契约](./docs/json-schema.md) | 7 份权威 JSON Schema（Draft 2020-12）、`$schema` 与 `manifest_hash` 隔离规则、C++20/GDScript 离线双端校验、RFC 6901 诊断以及 `gdpm validate` / `gdpm schema` 集成 |
-| [内容寻址存储与链接引擎](./docs/storage-and-linking.md) | 文件级 SHA-256 CAS 与按卷分库、C++ 原生 Syscall 与 GDScript 批处理双路径物化、WASM 虚拟 FS 降级、并发锁、四项安全守卫与 Reflink GC |
-| [多注册表适配器设计](./docs/registries.md) | `RegistryAdapter` 统一契约、GitHub 静态 JSON 索引 Schema 与直连模式、Tag Archive 漂移验证、旧版 AssetLib 兼容、新版 Asset Store Beta 过渡桥接、鉴权/重定向剥离与限流重试策略 |
-| [临时工具运行器 `gdx` 设计](./docs/gdx-runner.md) | `gdx`（`gdpm exec` / `gdpm dlx`）三层解析链、三种零污染隔离执行模式（含 `libgodot` 进程内托管扩展）、工具包编写与依赖隔离契约、参数透传与实时管道通信 |
-| [CLI、CI/CD 与编辑器 UX 规范](./docs/cli-and-ci.md) | 无运行时 C++ 二进制、多语言与 Docker 容器引导接入、`gdpm`/`gdx` 命令与 `--json` 信封参考、`.gitignore`/`.gitattributes` 模板、两步无头与容器化 CI/CD 及多端 `EditorPlugin` UX |
-| [安全边界与分阶段路线图](./docs/security-and-roadmap.md) | 威胁模型、四项强制安全约束（含 WASM/FFI/原生二进制/Docker 与 `libgodot` 边界）、三阶段多端实施路线与已确认 RFC-01 ~ RFC-08 |
-| [高性能架构与热路径优化规范](./docs/performance.md) | 性能预算、`T20` 强制门禁（`BM-01 <= 50 ms`、`BM-02 <= 80 ms`）、当前 C++20/GDScript 实现机制与后续演进方向 |
-| [核心模块接口契约与错误码](./docs/module-contracts.md) | 10 个核心模块契约、`GdpmResult`、全局错误码/退出码映射，以及 C ABI（`gdpm_c_api.h`）与十一端语言/容器绑定规范 |
-| [测试策略与性能基准矩阵](./docs/testing-and-verification.md) | L1–L4 四层测试体系、十一端跨运行时一致性套件（Conformance）、14 项强制安全门禁与双轨性能回归基准 |
-| [AI Agent 友好架构规范](./docs/agent-integration.md) | Agent-First CLI（`--dry-run`/`--fields`/`remediation`）、内建 MCP Server（`gdpm mcp` + `plan_hash`）、标准 `SKILL.md` 与 Code Mode（`gdpm schema` + WASM/Docker 沙箱） |
+| [Documentation Hub (`docs/README.md`)](./docs/README.md) | Role-based reading paths, documentation pipeline diagram, live invariant summary, and ADR index |
+| [SSOT Reference Matrix](./docs/reference-matrix.md) | Generated catalog of 7 Schemas, 7 C ABI exports, 23 error codes, 10+5+4 MCP entries, CLI commands, and test suites |
+| [System Architecture](./docs/architecture.md) | One-core, eleven-entrypoint design (native C++ CLI, Rust, Node.js, Python, Go, `Godot_mono` C#, GDExtension, `libgodot`, WASM, Docker, pure GDScript), layout, pipeline, and Godot 4.7.2 invariants |
+| [Manifests and Resolution](./docs/manifests-and-resolution.md) | `godot.json` (`$schema`, `engine_flavor`, `runtime`, `dev_dependencies`, `exclude`) and `godot-lock.json` (v1), C#/GDExtension/WASM/UID alignment, flat SemVer, and source conflict solving |
+| [JSON Schema Specification](./docs/json-schema.md) | 7 Draft 2020-12 JSON Schemas, `$schema` and `manifest_hash` isolation, offline C++20/GDScript validators, RFC 6901 diagnostics, and `gdpm validate` / `gdpm schema` |
+| [Storage and Linking](./docs/storage-and-linking.md) | File-level SHA-256 CAS with volume sharding, native C++ syscall and GDScript batch materialization, WASM virtual FS fallback, locking, four security guards, and reflink GC |
+| [Registries](./docs/registries.md) | `RegistryAdapter` contract, GitHub static JSON index and direct repo mode, tag drift verification, legacy AssetLib, Asset Store Beta bridge, auth/redirect stripping, and retry backoff |
+| [`gdx` Runner](./docs/gdx-runner.md) | Three-tier resolution for `gdx` (`gdpm exec` / `gdpm dlx`), three isolated execution modes (plus `libgodot` hosting), tool packaging contract, argument forwarding, and live pipes |
+| [CLI, CI/CD, and Editor UX](./docs/cli-and-ci.md) | Native CLI, multi-language and Docker onboarding, command and `--json` envelope reference, `.gitignore`/`.gitattributes` templates, two-step headless and Docker CI, and editor plugin UX |
+| [Security and Roadmap](./docs/security-and-roadmap.md) | Threat model, four mandatory security rules (covering WASM, FFI, native binaries, Docker, and `libgodot`), three-phase roadmap, and confirmed RFC-01 through RFC-08 |
+| [Performance Engineering](./docs/performance.md) | Performance budgets, mandatory `T20` gates (`BM-01 <= 50 ms`, `BM-02 <= 80 ms`), current C++20/GDScript mechanisms, and planned optimizations |
+| [Module Contracts](./docs/module-contracts.md) | 10 core module contracts, `GdpmResult`, error and exit code mapping, C ABI (`gdpm_c_api.h`), and eleven-entrypoint binding specs |
+| [Testing and Verification](./docs/testing-and-verification.md) | Four-layer L1–L4 testing strategy, eleven-entrypoint conformance suite, 14 mandatory security gates, and dual-track performance benchmarks |
+| [Agent Integration](./docs/agent-integration.md) | Agent-First CLI (`--dry-run`, `--fields`, `remediation`), built-in MCP server (`gdpm mcp` with `plan_hash`), progressive `SKILL.md`, and Code Mode (`gdpm schema` plus WASM/Docker sandboxes) |
 
 ---
 
-## 三阶段实施路线概览
+## Three-Phase Implementation Roadmap
 
-| 阶段 | 目标定位 | 核心交付物 |
+| Phase | Goal | Core Deliverables |
 | --- | --- | --- |
-| **第一阶段（协议定型、GDScript MVP 与 C++ 无运行时内核基座）** | 跑通端到端声明式安装、安全热重载与无运行时 CLI 闭环 | `godot.json` / `godot-lock.json`（v1）共享规范；纯 GDScript MVP（`HTTPRequest` + `DirAccess.create_temp("gdpm_", true)` + `ZIPReader` + Staging+Swap + `EditorFileSystem` 热重载）；`libgdpm_core`（C++20）与 `gdpm_c_api.h`、无运行时单文件 `gdpm` CLI 二进制雏形 |
-| **第二阶段（GDExtension、`Godot_mono` C#、CAS、求解器与 `gdx`）** | 实现零磁盘冗余、多端原生绑定与临时执行 | 单版本扁平化 SemVer + 来源/Flavor 冲突求解器、GitHub 静态索引、文件级 SHA-256 CAS（C++ 直调 `clonefile`/`FICLONE`/`CreateHardLinkW` + GDScript 批处理回退）、`godot-cpp` GDExtension、`Godot_mono` C# 绑定、`gdx` 运行器与 `gdpm pack` |
-| **第三阶段（Rust/Node.js/Python/Go、`libgodot`、WASM、Docker 与官方商店桥接）** | 补齐全语言与容器生态、Web 演练场与官方商店桥接 | Rust 手工 FFI / Node.js CLI 桥接 / Python `ctypes` / Go `cgo`+`!cgo` 绑定；`libgodot` 符号探测；`gdpm.wasm`（Web OPFS 演练场）；`debian:bookworm-slim` 与 Godot 4.7.2 无头 Docker 镜像；十一端契约与官方商店静态桥接 |
+| **Phase 1 (Protocol, GDScript MVP, and C++ Core Foundation)** | Close the end-to-end declarative install, safe reload, and runtime-free CLI loop | Shared `godot.json` / `godot-lock.json` (v1) specs; pure GDScript MVP (`HTTPRequest`, `DirAccess.create_temp("gdpm_", true)`, `ZIPReader`, staging and swap, `EditorFileSystem` reload); `libgdpm_core` (C++20), `gdpm_c_api.h`, and initial runtime-free `gdpm` CLI |
+| **Phase 2 (GDExtension, `Godot_mono` C#, CAS, Solver, and `gdx`)** | Deliver zero-duplication storage, native bindings, and ephemeral execution | Flat single-version SemVer plus source and flavor conflict solver, GitHub static index, file-level SHA-256 CAS (C++ `clonefile`/`FICLONE`/`CreateHardLinkW` with GDScript batch fallback), `godot-cpp` GDExtension, `Godot_mono` C# binding, `gdx` runner, and `gdpm pack` |
+| **Phase 3 (Rust/Node.js/Python/Go, `libgodot`, WASM, Docker, and Store Bridge)** | Complete language and container ecosystems, browser Playground, and official store bridge | Rust manual FFI, Node.js CLI bridge, Python `ctypes`, and Go `cgo`+`!cgo` bindings; `libgodot` symbol probing; `gdpm.wasm` (OPFS Playground); `debian:bookworm-slim` and headless Godot 4.7.2 Docker images; eleven-entrypoint conformance and static Asset Store bridge |
 
-详细的阶段交付物、模块映射与验收标准请查阅 [安全边界与分阶段路线图](./docs/security-and-roadmap.md)。
+See [Security and Roadmap](./docs/security-and-roadmap.md) for detailed phase deliverables, module mappings, and acceptance criteria.

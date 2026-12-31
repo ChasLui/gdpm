@@ -1,126 +1,126 @@
-# JSON Schema 规范与跨运行时校验契约（Draft 2020-12）
+# JSON Schema specification and cross-runtime validation contract (Draft 2020-12)
 
-> 本文档属于 **`gdpm` & `gdx`（Godot 4.7.2 多入口包管理方案）** 架构设计文档集。返回总览：[README.md](../README.md) · [文档中心](./README.md)。
-> 相关文档：[清单规范与依赖解析](./manifests-and-resolution.md) · [多注册表适配器](./registries.md) · [存储与链接引擎](./storage-and-linking.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [核心模块接口契约](./module-contracts.md) · [AI Agent 友好架构](./agent-integration.md) · [测试与验收矩阵](./testing-and-verification.md)
+> This document is part of the **`gdpm` and `gdx` (Godot 4.7.2 multi-entry package manager)** design documentation set. Navigation: [Repository Overview](../README.md) · [Documentation Hub](./README.md) · [简体中文](./zh-CN/json-schema.md).
+> Related documents: [Manifests and Resolution](./manifests-and-resolution.md) · [Multi-Registry Adapters](./registries.md) · [Storage and Linking Engine](./storage-and-linking.md) · [CLI and CI/CD](./cli-and-ci.md) · [Module Contracts](./module-contracts.md) · [AI Agent Integration](./agent-integration.md) · [Testing and Verification Matrix](./testing-and-verification.md)
 
-本文定义 `gdpm` & `gdx` 生态的权威 **JSON Schema（Draft 2020-12）** 体系，覆盖清单文件、锁文件、注册表协议、CLI `--json` 信封、MCP 规划结果与 CAS 索引等 7 份核心数据契约。通过单一权威 Schema 源（Single Source of Truth），同时服务于 **IDE 智能补全与实时校验**、**C++20 与纯 GDScript 双内核离线校验**、**CI 静态门禁（`gdpm validate`）** 以及 **AI Agent / Code Mode 强类型推导（`gdpm schema`）**。
-
----
-
-## 1. 标准选型与全局设计原则
-
-1. **统一标准版本**：全部 Schema 采用 **JSON Schema Draft 2020-12**（`$schema: "https://json-schema.org/draft/2020-12/schema"`），利用 `$defs`、`$dynamicRef`、`if/then/else` 条件分支与 `unevaluatedProperties` 精确表达按 `source` 区分的依赖描述符约束。
-2. **离线零网络依赖（Bundled First）**：
-   - 全部 7 份 Schema 在构建期随 `libgdpm_core` 二进制（只读静态字节数组）与纯 GDScript 包内资源一同内置打包。
-   - 运行 `gdpm validate`、安装前静态校验或 IDE 本地校验时**绝不发起任何外部 HTTP 请求**，保证离线内网环境、air-gapped CI 与 WASI 沙箱 100% 可用。
-3. **IDE 生态零配置接入**：
-   - 在项目 `godot.json` 顶部支持可选 `"$schema"` 字段，可指向远程发布 URI（例如 `https://raw.githubusercontent.com/<org>/gdpm/main/schemas/v1/godot.schema.json`）或本地导出路径（例如 `./.godot_pm/schemas/godot.schema.json`）。
-   - 规划向社区 [SchemaStore.org](https://www.schemastore.org/) 注册 `godot.json` 与 `godot-lock.json` 文件名自动匹配规则，使 VS Code、Cursor、JetBrains Rider、Neovim 与 Godot 外部编辑器开箱即得悬停文档、枚举补全与错误波浪线。
-4. **`$schema` 严格排除出 `manifest_hash` 计算**：
-   - 为避免团队成员在本地相对路径 Schema 与远程 Schema URI 之间切换时引发无意义的锁文件漂移，`$schema` 字段**绝不参与** `godot-lock.json` 的 `manifest_hash` 摘要计算（仅在编辑器提示与外部校验器定位 Schema 时生效）。
-5. **严格边界与扩展槽分离**：
-   - 对确定性协议对象（`godot.json` 顶层、`DepSpec`、`godot-lock.json`）默认启用 `additionalProperties: false`，第一时间拦截拼写错误（例如把 `auto_enable` 误写为 `autoEnable`）。
-   - 若插件或工具确需承载自定义元数据，统一预留 `"x_metadata"` 扩展对象槽位，避免破坏主契约严格性。
+This document defines the canonical **JSON Schema (Draft 2020-12)** suite for `gdpm` and `gdx`. It covers 7 core data contracts: manifests, lockfiles, registry protocols, the CLI `--json` envelope, MCP plan payloads, and CAS project reference indexes. One single source of truth serves **IDE autocompletion and live validation**, **offline validation in both C++20 and pure GDScript**, **CI static gates (`gdpm validate`)**, and **typed code generation for AI agents and Code Mode (`gdpm schema`)**.
 
 ---
 
-## 2. 权威 Schema 目录（7 份核心契约）
+## 1. Standard selection and global design principles
 
-所有 Schema 按主协议版本分目录管理（`schemas/v1/<name>.schema.json`），与各领域规范文档一一对应：
+1. **Unified Draft 2020-12 version.** All 7 schemas declare `$schema: "https://json-schema.org/draft/2020-12/schema"`. They use `$defs`, `$dynamicRef`, `if/then/else` branches, and `unevaluatedProperties` to express source-specific dependency constraints cleanly.
+2. **Offline with zero network calls (bundled first).**
+   - Build-time embedding packs all 7 schemas into `libgdpm_core` (read-only static byte arrays) and into the pure GDScript package resources.
+   - Running `gdpm validate`, pre-install static checks, or local IDE validation never issues an HTTP request. Air-gapped networks, offline CI runners, and WASI sandboxes work at 100%.
+3. **Zero-config IDE integration.**
+   - Project `godot.json` files accept an optional `"$schema"` field pointing to a published URI (such as `https://raw.githubusercontent.com/<org>/gdpm/main/schemas/v1/godot.schema.json`) or a local exported file (such as `./.godot_pm/schemas/godot.schema.json`).
+   - Planned registration on [SchemaStore.org](https://www.schemastore.org/) will match `godot.json` and `godot-lock.json` automatically so VS Code, Cursor, JetBrains Rider, Neovim, and external Godot editors show hover docs, enum completions, and diagnostics out of the box.
+4. **Strict exclusion of `$schema` from `manifest_hash`.**
+   - Switching between a local relative schema path and a remote URI must not cause spurious lockfile drift. The `$schema` field never enters the `godot-lock.json` `manifest_hash` digest.
+5. **Strict boundaries with explicit extension slots.**
+   - Deterministic protocol objects (top-level `godot.json`, `DepSpec`, and `godot-lock.json`) set `additionalProperties: false` to catch typos immediately (for example, `autoEnable` instead of `auto_enable`).
+   - Plugins or tools that need custom metadata use the dedicated `"x_metadata"` object slot instead of loosening the core contract.
 
-| Schema 标识（`--target`） | 规范文件名 | 校验目标 | 严格度策略 | 关联规范文档 |
+---
+
+## 2. Canonical schema catalog (7 core contracts)
+
+Schemas are versioned by major protocol directory (`schemas/v1/<name>.schema.json`) and map one-to-one to their domain specifications:
+
+| Schema ID (`--target`) | Canonical filename | Validated target | Strictness policy | Related specification |
 | --- | --- | --- | --- | --- |
-| `godot` | `godot.schema.json` | 项目与插件清单 `godot.json` | `additionalProperties: false` + 按 `source` 条件分支 | [清单规范与依赖解析](./manifests-and-resolution.md) §1 |
-| `lock` | `godot-lock.schema.json` | 确定性锁文件 `godot-lock.json`（v1） | `additionalProperties: false` + 双层 SHA-256 格式 | [清单规范与依赖解析](./manifests-and-resolution.md) §2 |
-| `registry-index` | `registry-index.schema.json` | GitHub 静态注册表总索引 `index.json` | 允许向前兼容扩展字段（`x_*`），强校验包索引结构 | [多注册表适配器](./registries.md) §2 |
-| `registry-package` | `registry-package.schema.json` | 单包多版本元数据 `packages/<pkg>.json` | 强校验 SemVer、归档 SHA-256、下载 URL 与 `yanked` | [多注册表适配器](./registries.md) §2 |
-| `cli-envelope` | `cli-envelope.schema.json` | 所有 `gdpm ... --json` 输出信封 | `oneOf` 严格区分 `ok: true` 成功体与 `ok: false` 错误体 | [CLI 与 CI/CD 规范](./cli-and-ci.md) §2 |
-| `mcp-plan` | `mcp-plan.schema.json` | `gdpm --dry-run --json` 与 MCP `gdpm_plan` 响应 | 强校验 `plan_hash`、变更列表与风险文件分类 | [AI Agent 友好架构](./agent-integration.md) §3 |
-| `cas-project-refs` | `cas-project-refs.schema.json` | CAS 分片引用清单 `projects/<hash>.json` | 强校验项目路径哈希、引用树摘要与活跃时间戳 | [存储与链接引擎](./storage-and-linking.md) §2 |
+| `godot` | `godot.schema.json` | Project and plugin manifest `godot.json` | `additionalProperties: false` + `source` conditionals | [Manifests and Resolution](./manifests-and-resolution.md) §1 |
+| `lock` | `godot-lock.schema.json` | Deterministic lockfile `godot-lock.json` (v1) | `additionalProperties: false` + two-layer SHA-256 format | [Manifests and Resolution](./manifests-and-resolution.md) §2 |
+| `registry-index` | `registry-index.schema.json` | GitHub static registry index `index.json` | Allows forward-compatible `x_*` fields; strictly checks index shape | [Multi-Registry Adapters](./registries.md) §2 |
+| `registry-package` | `registry-package.schema.json` | Per-package multi-version metadata `packages/<pkg>.json` | Strict SemVer, archive SHA-256, download URL, and `yanked` | [Multi-Registry Adapters](./registries.md) §2 |
+| `cli-envelope` | `cli-envelope.schema.json` | All `gdpm ... --json` output envelopes | `oneOf` separates `ok: true` payloads from `ok: false` errors | [CLI and CI/CD](./cli-and-ci.md) §2 |
+| `mcp-plan` | `mcp-plan.schema.json` | `gdpm --dry-run --json` and MCP `gdpm_plan` responses | Strict `plan_hash`, operation list, and risk file classification | [AI Agent Integration](./agent-integration.md) §3 |
+| `cas-project-refs` | `cas-project-refs.schema.json` | Sharded CAS reference manifest `projects/<hash>.json` | Strict project-path hash, tree digests, and active timestamp | [Storage and Linking Engine](./storage-and-linking.md) §2 |
 
 ---
 
-## 3. 核心 Schema 结构约束要点
+## 3. Key structural constraints of core schemas
 
-以下约定对应已落地于 `schemas/v1/*.schema.json` 并逐字节嵌入 `core_cpp/src/embedded_schemas.hpp` 的权威 Draft 2020-12 契约：
+The rules below describe the live Draft 2020-12 contracts in `schemas/v1/*.schema.json`, verbatim-embedded in `core_cpp/src/embedded_schemas.hpp`:
 
-### 3.1 `godot.schema.json`（项目与插件清单）
+### 3.1 `godot.schema.json` (project and plugin manifest)
 
-- **顶层必填字段**：`name`、`version`。
-- **标识符与版本格式**：
-  - `name` 与 `dependencies` / `dev_dependencies` / `overrides` 的键名匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`（全小写，规避跨平台导出大小写冲突 `#119526`）。
-  - `version` 遵循 SemVer 2.0.0 正则；`godot_version` 遵循多段 SemVer 区间表达式正则。
-- **枚举白名单**：
-  - `engine_flavor`：`["any", "standard", "mono"]`（默认 `"any"`）。
-  - `runtime`：`["gdscript", "csharp", "cpp", "wasm", "hybrid"]`（默认 `"gdscript"`）。
-  - `import_method`：`["auto", "clone", "hardlink", "copy", "virtual_link"]`（默认 `"auto"`）。
-- **路径沙箱与安全模式约束**：
-  - `install_root` 必须以 `res://` 开头，且正则禁止父目录跳转片段与反斜杠。
-  - `subfolder`、`exclude[*]`、`bin.*`、`executable_paths[*]`、`resource_pack` 仅允许规范化相对路径，禁止前导斜杠、反斜杠与父目录越界片段。
-  - `registries.*` 必须为 `https://`（或显式标注的本地开发地址），且格式校验拒绝 URL 内嵌用户名密码或明文 Token 凭据。
-- **`dependencies` / `dev_dependencies` 与 `overrides` 规则**：
-  - `dev_dependencies` 复用与 `dependencies` 完全一致的 `$defs/DepSpec`。
-  - `overrides.<pkg>` 采用 `oneOf`：支持 SemVer 区间字符串简写，或完整 Fork 替换对象（复用 `$defs/DepSpec` 约束）。
-- **`DepSpec` 按 `source` 的 `if / then` 条件校验**：
-  - `source == "github"`：必填 `repo`（匹配 `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`）与 `version`；禁止 `path`、`registry`、`asset_id`、`store_url`。
-  - `source == "registry"`（或省略 `source`）：必填 `version`，可选 `registry`（默认 `"default"`）；禁止 `repo`、`path`、`asset_id`、`store_url`。
-  - `source == "local"`：必填 `path`，可选 `link`（布尔）；禁止 `repo`、`registry`、`version`、`asset_id`、`store_url`、`subfolder`、`exclude`。
-  - `source == "assetlib"`：必填 `asset_id`（数字字符串）与 `version`；禁止 `repo`、`registry`、`path`、`store_url`。
-  - `source == "asset_store"`：必填 `store_url`（匹配官方商店资产路径前缀）与 `version`；禁止 `repo`、`registry`、`path`、`asset_id`。
+- **Required top-level fields:** `name` and `version`.
+- **Identifier and version formats:**
+  - `name` and keys in `dependencies`, `dev_dependencies`, and `overrides` match `^[a-z0-9][a-z0-9_-]{0,63}$` (lowercase only, preventing cross-platform case collisions #119526).
+  - `version` matches SemVer 2.0.0; `godot_version` matches multi-clause SemVer range expressions.
+- **Enum allowlists:**
+  - `engine_flavor`: `["any", "standard", "mono"]` (default `"any"`).
+  - `runtime`: `["gdscript", "csharp", "cpp", "wasm", "hybrid"]` (default `"gdscript"`).
+  - `import_method`: `["auto", "clone", "hardlink", "copy", "virtual_link"]` (default `"auto"`).
+- **Path sandbox and security patterns:**
+  - `install_root` must start with `res://`. Its regex rejects parent-directory traversal segments and backslashes.
+  - `subfolder`, `exclude[*]`, `bin.*`, `executable_paths[*]`, and `resource_pack` allow normalized relative paths only. Leading slashes, backslashes, and parent-directory escapes are rejected.
+  - `registries.*` must use `https://` (or explicitly labeled local development URLs). Format validation rejects URLs with embedded usernames, passwords, or plaintext tokens.
+- **`dependencies`, `dev_dependencies`, and `overrides`:**
+  - `dev_dependencies` reuses the exact same `$defs/DepSpec` definition as `dependencies`.
+  - `overrides.<pkg>` uses `oneOf`: either a SemVer range string shorthand or a full fork replacement object reusing `$defs/DepSpec`.
+- **Conditional `if / then` validation on `DepSpec` by `source`:**
+  - `source == "github"`: requires `repo` (matching `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`) and `version`. Forbids `path`, `registry`, `asset_id`, and `store_url`.
+  - `source == "registry"` (or omitted `source`): requires `version` and allows optional `registry` (default `"default"`). Forbids `repo`, `path`, `asset_id`, and `store_url`.
+  - `source == "local"`: requires `path` and allows optional boolean `link`. Forbids `repo`, `registry`, `version`, `asset_id`, `store_url`, `subfolder`, and `exclude`.
+  - `source == "assetlib"`: requires numeric string `asset_id` and `version`. Forbids `repo`, `registry`, `path`, and `store_url`.
+  - `source == "asset_store"`: requires `store_url` (matching the official store asset path prefix) and `version`. Forbids `repo`, `registry`, `path`, and `asset_id`.
 
-### 3.2 `godot-lock.schema.json`（确定性锁文件 v1）
+### 3.2 `godot-lock.schema.json` (deterministic lockfile v1)
 
-- **版本钉死**：`lockfile_version` 必须为常量 `1`（`const: 1`），未知主版本在校验入口直接以退出码 `2` 拒绝。
-- **摘要格式统一**：
-  - `manifest_hash` 匹配 `^sha256:[0-9a-f]{64}$`。
-  - `packages.<pkg>.download.archive_sha256` 与 `packages.<pkg>.files.<rel_path>.sha256` 统一匹配 64 位小写十六进制 `^[0-9a-f]{64}$`。
-- **`local` 与远程包分支区分**：
-  - `source == "local"` 要求 `local_path` 与 `link`，不要求 `download` 与 `files`。
-  - 远程包要求 `download`、`extraction`、`resolved_from` 与 `files`（每个文件条目含 `sha256`、`size >= 0`、`executable` 布尔值）。
+- **Pinned version:** `lockfile_version` must equal constant `1` (`const: 1`). Unknown major versions fail immediately with exit code `2`.
+- **Unified digest formats:**
+  - `manifest_hash` matches `^sha256:[0-9a-f]{64}$`.
+  - `packages.<pkg>.download.archive_sha256` and `packages.<pkg>.files.<rel_path>.sha256` match lowercase 64-char hex `^[0-9a-f]{64}$`.
+- **`local` versus remote package branches:**
+  - `source == "local"` requires `local_path` and `link`. It does not require `download` or `files`.
+  - Remote packages require `download`, `extraction`, `resolved_from`, and `files` (each file entry carries `sha256`, `size >= 0`, and boolean `executable`).
 
-### 3.3 `cli-envelope.schema.json` 与 `mcp-plan.schema.json`
+### 3.3 `cli-envelope.schema.json` and `mcp-plan.schema.json`
 
-- **`cli-envelope`**：
-  - 顶层固定字段：`schema_version`（`const: 1`）、`command`、`gdpm_version`、`ok`、`exit_code`（整数 `0..7` 或 `130`）、`duration_ms`（非负整数）、`data`、`warnings`（数组）、`error`。
-  - `ok: true` 分支中 `data` 非空且 `error: null`；`ok: false` 分支中 `data: null` 且 `error` 必须包含对象（`code` 属于 23 个稳定 `ERR_*` 枚举之一、`message`、`context`、`remediation` 数组）。
-- **`mcp-plan`**：
-  - 必填 `plan_hash`（`^sha256:[0-9a-f]{64}$`）、`manifest_hash`、`operations`（`add` / `upgrade` / `downgrade` / `remove` / `keep`）、`risk_summary`（分类列出 `@tool`、`EditorPlugin`、`.gdextension`、`executable_paths` 与 `requires_editor` 风险项）。
+- **`cli-envelope`:**
+  - Fixed top-level fields: `schema_version` (`const: 1`), `command`, `gdpm_version`, `ok`, `exit_code` (integer `0..7` or `130`), `duration_ms` (non-negative integer), `data`, `warnings` (array), and `error`.
+  - When `ok: true`, `data` is non-null and `error` is `null`. When `ok: false`, `data` is `null` and `error` must be an object containing `code` (one of the 23 canonical `ERR_*` codes), `message`, `context`, and the `remediation` array.
+- **`mcp-plan`:**
+  - Requires `plan_hash` (`^sha256:[0-9a-f]{64}$`), `manifest_hash`, `operations` (`add`, `upgrade`, `downgrade`, `remove`, or `keep`), and `risk_summary` (classifying `@tool`, `EditorPlugin`, `.gdextension`, `executable_paths`, and `requires_editor` risk items).
 
 ---
 
-## 4. Schema 生命周期、校验与代码派生架构
+## 4. Schema lifecycle, validation, and code generation architecture
 
 ```mermaid
 flowchart TD
-    Source["权威 JSON Schema 集合 (Draft 2020-12 / schemas/v1/*.schema.json)"] --> BuildEmbed["构建期嵌入 (C++20 静态字节数组 + GDScript 资源)"]
-    Source --> SchemaStore["社区发布 (GitHub Raw URI + SchemaStore.org 自动匹配)"]
-    Source --> GenTypes["gdpm schema 派生输出 (JSON Schema / TypeScript .d.ts / Python .pyi)"]
+    Source["Canonical JSON Schema set (Draft 2020-12 / schemas/v1/*.schema.json)"] --> BuildEmbed["Build-time embedding (C++20 static byte arrays + GDScript resources)"]
+    Source --> SchemaStore["Community publishing (GitHub Raw URI + SchemaStore.org auto-match)"]
+    Source --> GenTypes["gdpm schema code generation (JSON Schema / TypeScript .d.ts / Python .pyi)"]
 
-    BuildEmbed --> CoreVal["libgdpm_core 离线校验引擎 (严格 RFC 8259 + Draft 2020-12 规则)"]
-    BuildEmbed --> GdVal["纯 GDScript 兜底校验器 (100% 规则对等)"]
+    BuildEmbed --> CoreVal["libgdpm_core offline validator (strict RFC 8259 + Draft 2020-12 rules)"]
+    BuildEmbed --> GdVal["Pure GDScript fallback validator (100% rule parity)"]
 
-    SchemaStore --> IDE["IDE 实时补全与悬停文档 (VS Code / Cursor / Rider / Neovim)"]
-    GenTypes --> Agent["AI Agent / Code Mode / CI 静态类型检查"]
+    SchemaStore --> IDE["IDE live completion and hover docs (VS Code / Cursor / Rider / Neovim)"]
+    GenTypes --> Agent["AI agent / Code Mode / CI static type checks"]
 
-    CoreVal --> Diag["统一诊断输出 (ERR_MANIFEST_INVALID / 退出码 2 / RFC 6901 JSON Pointer)"]
+    CoreVal --> Diag["Unified diagnostic output (ERR_MANIFEST_INVALID / exit code 2 / RFC 6901 JSON Pointer)"]
     GdVal --> Diag
 ```
 
 ---
 
-## 5. 跨运行时离线校验与 RFC 6901 诊断规范
+## 5. Cross-runtime offline validation and RFC 6901 diagnostics
 
-为遵守一核十一端架构的**字节级行为一致性**红线，校验器按双路径实现并受一致性套件约束：
+To uphold **byte-level behavioral parity** across the 1-core, 11-target architecture, validation runs on two parity-checked paths:
 
-1. **C++20 主路径（`libgdpm_core`）**：
-   - 复用自研严格 RFC 8259 JSON 解析器（`json_util.hpp`）与内置校验引擎（`schema_validator.hpp`），执行 7 份 Draft 2020-12 Schema（全部 `additionalProperties: false`）与交叉字段规则校验。
-   - 通过 `gdpm_c_api.h` 暴露给无运行时二进制 CLI、GDExtension、`libgodot`、`Godot_mono` C#、Rust、Node.js、Python、Golang、Docker 容器与 WASM。
-2. **纯 GDScript 兜底路径**：
-   - 鉴于 Godot 4.7.2 原生不内置通用 JSON Schema 引擎，纯 GDScript 兜底内核实现与上述 7 份 Schema **100% 规则语义对等**的结构化校验器（覆盖必填键、类型、枚举、正则、`additionalProperties` 与 `source` 条件分支），确保无原生二进制平台（如 Android 编辑器）输出完全一致的错误码与字段路径。
-3. **语义补充校验（Schema 之上的运行时规则）**：
-   - JSON Schema 负责结构、类型、格式与条件字段完整性；涉及跨字段与文件系统状态的约束（如 `registries` 别名引用存在性、同一项目内仅大小写不同的包名冲突、`godot-lock.json` 的 `manifest_hash` 一致性、`local` 路径存在性）由解析器在 Schema 校验通过后立即执行，共用同一诊断结构返回。
-4. **RFC 6901 JSON Pointer 诊断格式**：
-   - 校验失败统一返回错误码 `ERR_MANIFEST_INVALID`（退出码 `2`），并在 `error.context.violations` 中附带标准 **RFC 6901 JSON Pointer** 定位与修复建议，便于人类、IDE 与 AI Agent 精准定位单行缺陷：
+1. **C++20 primary path (`libgdpm_core`).**
+   - Uses the custom strict RFC 8259 JSON parser (`json_util.hpp`) and built-in validator (`schema_validator.hpp`) to enforce all 7 Draft 2020-12 schemas (all with `additionalProperties: false`) plus cross-field rules.
+   - Exposed through `gdpm_c_api.h` to the runtime-free CLI, GDExtension, `libgodot`, `Godot_mono` C#, Rust, Node.js, Python, Golang, Docker images, and WASM.
+2. **Pure GDScript fallback path.**
+   - Godot 4.7.2 has no built-in JSON Schema engine. The pure GDScript fallback implements a structured validator with **100% rule parity** across all 7 schemas (required keys, types, enums, regexes, `additionalProperties`, and `source` conditionals) so platforms without native binaries (such as the Android editor) emit identical error codes and field paths.
+3. **Runtime semantic checks (above schema validation).**
+   - JSON Schema covers structure, types, formats, and conditional fields. Cross-field and filesystem checks (`registries` alias existence, case-insensitive package ID collisions, `godot-lock.json` `manifest_hash` match, and `local` path existence) run right after schema validation and return through the same diagnostic structure.
+4. **RFC 6901 JSON Pointer diagnostics.**
+   - Failures return `ERR_MANIFEST_INVALID` (exit code `2`) and populate `error.context.violations` with standard **RFC 6901 JSON Pointer** locations and remediation steps so humans, IDEs, and AI agents can pinpoint each line-level defect:
 
      <!-- gdpm:schema=cli-envelope -->
 
@@ -166,46 +166,46 @@ flowchart TD
 
 ---
 
-## 6. CLI、IDE 与 AI Agent 集成工作流
+## 6. CLI, IDE, and AI agent integration workflows
 
-### 6.1 命令行静态校验（`gdpm validate`）
+### 6.1 Command-line static validation (`gdpm validate`)
 
 ```bash
-# 默认校验当前项目根目录的 godot.json 与 godot-lock.json（若存在）
+# Validate godot.json and godot-lock.json (if present) in the project root
 gdpm validate
 
-# 在 CI 门禁或注册表 PR 检查中校验指定文件并输出机器可读 JSON 诊断
+# Validate explicit files in CI gates or registry PR checks with JSON output
 gdpm validate godot.json godot-lock.json --json
 gdpm validate --schema registry-index index.json --json
 ```
 
-### 6.2 离线导出 Schema 与派生类型（`gdpm schema`）
+### 6.2 Offline schema export and derived types (`gdpm schema`)
 
 ```bash
-# 导出全部 7 份 JSON Schema 到项目本地目录供离线 IDE 或外部工具引用
+# Export all 7 JSON Schemas to a local directory for offline IDEs or external tools
 gdpm schema --target all --format jsonschema --out .godot_pm/schemas
 
-# 按需向 stdout 输出单个 Schema（供 Agent 或编辑器插件即时读取）
+# Print a single schema to stdout for agents or editor plugins
 gdpm schema --target godot --format jsonschema
 
-# 为 Code Mode 派生 TypeScript (.d.ts) 或 Python (.pyi) 强类型存根
+# Generate TypeScript (.d.ts) or Python (.pyi) type stubs for Code Mode
 gdpm schema --target all --format ts --out .godot_pm/types/gdpm.d.ts
 gdpm schema --target all --format pyi --out .godot_pm/types/gdpm.pyi
 ```
 
-### 6.3 与 `gdpm init` 及 MCP Server 的联动
+### 6.3 Integration with `gdpm init` and the MCP server
 
-- **`gdpm init`**：默认生成带 `"$schema"` 字段的 `godot.json`（可通过 `--template` 与 `--write-git-config` 定制初始模板与 `.gitignore`/`.gitattributes`）。
-- **MCP Server**：Agent 可通过 `gdpm schema --target <name> --format jsonschema` 或读取只读资源快速获取精确结构定义；MCP 工具自身入参（Tool Input Schema）亦复用本体系的 Draft 2020-12 `$defs` 子集，消除 CLI 与 MCP 字段命名漂移。
+- **`gdpm init`:** Writes a `godot.json` containing `"$schema"` by default. Use `--template` and `--write-git-config` to customize starter files, `.gitignore`, and `.gitattributes`.
+- **MCP server:** Agents fetch exact definitions via `gdpm schema --target <name> --format jsonschema` or read-only resources. MCP tool input schemas also reuse the same Draft 2020-12 `$defs` subset to prevent CLI-to-MCP field drift.
 
 ---
 
-## 7. 版本演进策略与一致性验收要求
+## 7. Version evolution policy and conformance acceptance
 
-1. **向后兼容演进（`v1` 内小改动）**：
-   - 在 `schemas/v1/` 内仅允许**增量追加可选字段**或**放宽已有枚举**，绝不删除必填字段、收紧已有合法格式或变更字段类型。
-2. **不兼容升级（`v2` 主版本）**：
-   - 仅当 `godot-lock.json` 的 `lockfile_version` 或 CLI `schema_version` 升级至 `2` 时开辟 `schemas/v2/` 目录，并保留 `v1` Schema 供旧项目校验与迁移诊断。
-3. **跨运行时一致性与回归门禁**（纳入 [测试与验收矩阵](./testing-and-verification.md)）：
-   - **正反用例集（Schema Conformance Fixtures）**：为 7 份 Schema 维护合法样本与边界非法样本（拼写错误、缺必填字段、非法 `source` 组合、越界路径、非 64 位 SHA-256），要求 C++20 校验器、纯 GDScript 校验器与外部标准 Draft 2020-12 校验器（如 Python `jsonschema` / Node `ajv`）给出**完全一致的通过/拒绝判定与 JSON Pointer 路径**。
-   - **CI 文档与自举校验**：所有示例 `godot.json`、`godot-lock.json`、注册表样例与 `--json` 集成测试输出均自动通过对应 Schema 校验，确保规范文档与实现零漂移。
+1. **Backward-compatible changes (minor updates inside `v1`).**
+   - Inside `schemas/v1/`, only additive optional fields and widened enums are allowed. Never delete required fields, tighten valid formats, or change field types.
+2. **Breaking upgrades (`v2` major version).**
+   - Create `schemas/v2/` only when `godot-lock.json` `lockfile_version` or CLI `schema_version` increments to `2`. Keep `v1` schemas around for legacy project validation and migration diagnostics.
+3. **Cross-runtime conformance and regression gates** (tracked in [Testing and Verification Matrix](./testing-and-verification.md)):
+   - **Conformance fixtures:** Maintain valid and boundary-invalid fixtures for all 7 schemas (typos, missing required fields, invalid `source` combinations, path escapes, and non-64-char SHA-256 digests). Require the C++20 validator, pure GDScript validator, and external Draft 2020-12 validators (such as Python `jsonschema` or Node `ajv`) to return identical accept/reject decisions and JSON Pointer paths.
+   - **CI docs and self-hosting checks:** All example `godot.json`, `godot-lock.json`, registry fixtures, and `--json` integration outputs are automatically validated against their matching schemas so documentation and code stay aligned.

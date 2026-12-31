@@ -42,6 +42,7 @@ def test_t79_build_and_verify_pages_site():
             "robots.txt",
             "sitemap.xml",
             "llms.txt",
+            "llms-zh.txt",
             "search-index.json",
             "api/ssot.json",
             "errors/index.html",
@@ -58,6 +59,8 @@ def test_t79_build_and_verify_pages_site():
             "zh-CN/search-index.json",
             "docs/index.html",
             "docs/architecture.html",
+            "zh-CN/docs/architecture.html",
+            "zh-CN/overview.html",
             "skills/gdpm/index.html",
             "assets/site.css",
             "assets/site.js",
@@ -88,13 +91,20 @@ def test_t79_build_and_verify_pages_site():
         assert 'id="read-progress"' in doc_html
         assert 'class="pager"' in doc_html
         assert 'class="heading-anchor"' in doc_html
+        assert 'class="source-lang-notice"' not in doc_html
+        html_files = list(out_dir.rglob("*.html"))
+        assert len(html_files) >= 70, f"T79 expected at least 70 HTML pages, got {len(html_files)}"
+        for html_file in html_files:
+            assert 'class="source-lang-notice"' not in html_file.read_text(encoding="utf-8"), (
+                f"T79 unexpected source-lang-notice element in {html_file}"
+            )
 
         css_text = (out_dir / "assets" / "site.css").read_text(encoding="utf-8")
         for token in ("::selection", "tabular-nums", "prefers-reduced-motion"):
             assert token in css_text, f"T79 missing craft CSS token: {token}"
         assert "border-left: 4px" not in css_text, "T79 forbidden thick border-left found in site.css"
 
-    print("[PASS] T79: GitHub Pages build & live integrity verification (33 HTML pages, 7 verbatim schemas)")
+    print(f"[PASS] T79: GitHub Pages build & live integrity verification ({len(html_files)} HTML pages, 7 verbatim schemas)")
 
 
 def test_t80_pages_verifier_negative_fixtures():
@@ -143,6 +153,15 @@ def test_t80_pages_verifier_negative_fixtures():
         )
         errors = build_pages_site.verify_built_site(leaked_path_dir, REPO)
         assert any("personal path leaked" in item for item in errors), f"T80 missed personal path: {errors}"
+
+        fallback_banner_dir = Path(tmp) / "fallback_banner"
+        shutil.copytree(base_dir, fallback_banner_dir)
+        (fallback_banner_dir / "index.html").write_text(
+            index_html + '\n<div class="source-lang-notice">fallback</div>\n',
+            encoding="utf-8",
+        )
+        errors = build_pages_site.verify_built_site(fallback_banner_dir, REPO)
+        assert any("source-lang-notice" in item for item in errors), f"T80 missed source-lang-notice: {errors}"
 
     print("[PASS] T80: GitHub Pages verifier negative fixtures (links/anchors/.nojekyll/schemas/privacy)")
 
@@ -221,6 +240,10 @@ def test_t82_pages_determinism_and_ssot_parity():
         assert invariants["tests"] == expected_tests, (
             f"T82 expected {expected_tests} tests in api/ssot.json, got {invariants['tests']}"
         )
+        assert ssot.get("bilingual_pair_count") == 30, (
+            f"T82 expected 30 bilingual pairs in api/ssot.json, got {ssot.get('bilingual_pair_count')}"
+        )
+        assert len(ssot.get("bilingual_pairs", [])) == 30
 
     print(f"[PASS] T82: GitHub Pages build determinism & SSOT API parity ({expected_tests} tests, 8 harnesses)")
 
@@ -322,6 +345,15 @@ def test_t84_pages_i18n_en_and_zh_cn():
         assert '<html lang="en">' in en_index and 'href="zh-CN/index.html"' in en_index
         assert '<html lang="zh-CN">' in zh_index and 'href="../index.html"' in zh_index
         assert "一核十一端，统一入口" in zh_index
+
+        en_arch = (out_dir / "docs" / "architecture.html").read_text(encoding="utf-8")
+        zh_arch = (out_dir / "zh-CN" / "docs" / "architecture.html").read_text(encoding="utf-8")
+        zh_overview = (out_dir / "zh-CN" / "overview.html").read_text(encoding="utf-8")
+        assert 'class="source-lang-notice"' not in en_arch and 'class="source-lang-notice"' not in zh_arch
+        assert "blob/main/docs/architecture.md" in en_arch
+        assert "blob/main/docs/zh-CN/architecture.md" in zh_arch
+        assert "系统架构" in zh_arch
+        assert "快速开始" in zh_overview or "核心特性" in zh_overview or "gdpm" in zh_overview
 
         zh_pg = (out_dir / "zh-CN" / "playground" / "index.html").read_text(encoding="utf-8")
         assert 'data-worker-url="../../playground/worker.js"' in zh_pg

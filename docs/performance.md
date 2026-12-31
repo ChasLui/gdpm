@@ -1,146 +1,146 @@
-# 高性能架构与热路径优化规范（Performance Engineering）
+# Performance engineering and hot-path optimization
 
-> 本文档属于 **`gdpm` & `gdx`（Godot 4.7.2 包管理方案）** 架构设计文档集。返回总览：[README.md](../README.md) · [文档中心](./README.md)。
-> 相关文档：[总体架构](./architecture.md) · [清单与依赖解析](./manifests-and-resolution.md) · [CAS 存储与链接引擎](./storage-and-linking.md) · [多注册表适配器](./registries.md) · [临时工具运行器 `gdx`](./gdx-runner.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [安全边界与实施路线](./security-and-roadmap.md)
+> This document belongs to the **`gdpm` & `gdx` (Godot 4.7.2 package manager)** architecture design docs. Back to overview: [Repository Overview](../README.md) · [Documentation Hub](./README.md) · [简体中文](./zh-CN/performance.md)
+> Related docs: [System Architecture](./architecture.md) · [Manifests and Resolution](./manifests-and-resolution.md) · [Storage and Linking](./storage-and-linking.md) · [Multi-Registry Adapters](./registries.md) · [`gdx` Runner](./gdx-runner.md) · [CLI and CI/CD](./cli-and-ci.md) · [Security and Roadmap](./security-and-roadmap.md)
 
-本文定义 `gdpm` 与 `gdx` 在 **一核十一端（C++20 原生内核 + 纯 Godot 4.7.2 GDScript 兜底）双轨架构下** 的热路径性能设计与工程预算。所有优化均以**不破坏安全红线与确定性不变式**（双层 SHA-256 校验、ZIP 防穿越、`DirAccess.is_link()` 守卫、跨进程锁、`godot-ai` #83 类缓存刷新）为前提。
+This document defines hot-path performance design and engineering budgets for `gdpm` and `gdx` across the **one-core, eleven-target dual track (C++20 native core plus pure Godot 4.7.2 GDScript fallback)**. Every optimization preserves security boundaries and determinism invariants: two-layer SHA-256 verification, ZIP traversal guards, `DirAccess.is_link()` guards, cross-process locking, and `godot-ai` #83 class-cache refresh ordering.
 
 ---
 
-## 1. 端到端性能预算与已落地门禁
+## 1. End-to-end performance budgets and enforced gates
 
-当前 CI 通过 `T20` 强制门禁校验核心热路径预算：`BM-01` 热安装 `<= 50 ms`，`BM-02` CAS 树克隆 `<= 80 ms`。其余场景为典型中型 Godot 4.7.2 项目（15 个依赖、~2,500 文件、~180 MB 资产）的设计目标预算，而非未实测倍率承诺：
+CI enforces the core hot-path budgets through `T20`: `BM-01` hot install `<= 50 ms` and `BM-02` CAS tree clone `<= 80 ms`. The remaining rows represent design targets for a medium Godot 4.7.2 project (15 dependencies, ~2,500 files, ~180 MB of assets), not guaranteed speedup ratios:
 
-| 典型场景 | 串行基线参考 | 纯 GDScript 兜底目标 | C++20 原生核心目标 / 门禁 | 核心优化机制 |
+| Scenario | Serial baseline | Pure GDScript target | C++20 native target / gate | Key optimization |
 | --- | --- | --- | --- | --- |
-| **热安装 / 二次 `install`（无变更）** | 秒级 | 数十毫秒级 | **`BM-01 <= 50 ms`（`T20` 强制）** | `install-state.json` 状态戳 + O(1) stat 短路，C++ 二进制零 Godot 冷启动 |
-| **温缓存全量物化（CI 命中 CAS）** | 数十秒级 | 亚秒级 | **`BM-02 <= 80 ms`（`T20` 强制）** | **CAS 全命中零下载** + C++ 直调 `clonefile()`/`FICLONE`/`CreateHardLinkW`（零子进程） |
-| **冷安装（解压 + 哈希 + CAS 入库）** | 数十秒级 | 秒级以内（视 CPU） | 亚秒级（不含网络带宽） | 流式 `zlib` 解压与 `sha256` 校验，批量权限合并 |
-| **静态索引与 CAS 元数据加载** | 亚秒至秒级 | 数十毫秒级 | 毫秒级 | 按项目分片 `projects/<hash>.json` 减少锁持有与全量重写 |
-| **多包编辑器热重载** | 数十秒级 | 取决于项目资源规模 | 取决于项目资源规模 | 多包合并为**单次 `EditorFileSystem.scan()`**；纯资源更新走定向 `update_file()` + `reimport_files()` |
-| **`store verify`（大仓库）** | 数十秒级 | `--fast` 仅查元数据 | `--fast` 仅查存在性/`size`/权限 | `--fast` 元数据巡检；全量模式逐文件流式校验 SHA-256 |
-| **`gdx` 热缓存启动** | 双重进程启动 | 单进程直达目标脚本 | 单进程直达目标脚本 | 薄壳 `fast_index.tsv` 跳过外层 `cli.gd` 进程派生 |
+| **Hot install / repeat `install` (no changes)** | Seconds | Tens of ms | **`BM-01 <= 50 ms` (`T20` enforced)** | `install-state.json` stamp + O(1) stat short-circuit; no Godot cold start for C++ binary |
+| **Warm full materialization (CI CAS hit)** | Tens of seconds | Sub-second | **`BM-02 <= 80 ms` (`T20` enforced)** | **Zero-download CAS hit** + direct C++ `clonefile()`, `FICLONE`, or `CreateHardLinkW` (no child processes) |
+| **Cold install (extract + hash + CAS ingest)** | Tens of seconds | Under 1 s (CPU-bound) | Sub-second (excluding network) | Streaming `zlib` extraction and `sha256` hashing; batched permission updates |
+| **Static index and CAS metadata load** | Sub-second to seconds | Tens of ms | Milliseconds | Per-project `projects/<hash>.json` shards cut lock hold time and avoid full rewrites |
+| **Multi-package editor hot reload** | Tens of seconds | Depends on project assets | Depends on project assets | Coalesce multiple packages into **one `EditorFileSystem.scan()`**; asset-only edits use `update_file()` + `reimport_files()` |
+| **`store verify` (large store)** | Tens of seconds | `--fast` checks metadata only | `--fast` checks existence, `size`, permissions | `--fast` metadata audit; full mode streams SHA-256 per file |
+| **`gdx` warm cache launch** | Double process launch | Single process to target script | Single process to target script | Thin-shell `fast_index.tsv` skips outer `cli.gd` spawn |
 
 ---
 
-## 2. 八大热路径优化规范
+## 2. Eight hot-path optimization specifications
 
-### 2.1 状态戳短路：热安装 O(1) 跳过（`install-state.json`）
+### 2.1 State-stamp short-circuit: O(1) hot-install skip (`install-state.json`)
 
-在本地研发频繁执行 `gdpm install`（如切分支、启动脚本预检）时，绝大部分依赖包并未发生变化。
+During repeated local `gdpm install` runs (branch switches, pre-flight checks), most dependencies have not changed.
 
-- **状态记录**：每次成功物化并在 `EditorFileSystem` 同步完成后，内核写入项目本地状态文件 `.godot_pm/install-state.json`（被 Git 忽略），记录：
-  - `lockfile_manifest_hash` 与 `lockfile_sha256`；
-  - 每个已物化包的 `version`、`import_method`、`extraction_digest`、`file_count`、`total_bytes`，以及包内文件的轻量 `(size, mtime_ns, file_id)` 摘要表（C++ 核心记录纳秒级 `mtime_ns` 与 POSIX `st_ino`/Windows FileIndex，GDScript 兜底记录微秒/秒级 `mtime`，彻底避免粗粒度时间戳同秒修改撞车）。
-- **短路判定**：再次执行 `install` 时，先核对以下四项前提：① 目标包不在 `.godot_pm/ejected.json` 中（若已弹出则显式输出 `SKIP (ejected)`，绝不静默覆盖开发者修改）；② **实际生效的 `import_method`**（含 CLI `--import-method` 覆盖值）与状态戳一致；③ 非 `source: "local"` 依赖（本地依赖需额外校验其目录内 `godot.json` 的 `mtime`/`sha256` 以感知新增传递依赖）；④ `res://addons/<pkg>/` 存在且全部受管文件的 `size` 与 `mtime_sec` 与 `install-state.json` 一致。四项全满足则**直接跳过网络、解压、CAS 入库、物化与扫描**，耗时压缩至毫秒级。
-- **正确性护栏**：
-  - 任一文件缺失、`size`/`mtime_sec` 变更、生效 `import_method` 改变、锁文件变化，或传入 `--force` / `--verify`，立即对该包回退至完整 SHA-256 校验与 Staging+Swap 重建。
-  - 在 `ci-install` 模式下，仅当工作区已存在完整 `addons/`（如复用缓存的 Self-Hosted Runner）且通过状态核验时启用跳过；全新 CI 工作区进入 §2.2 的零下载快速路径。
+- **Recorded state**: After materialization and `EditorFileSystem` sync succeed, write Git-ignored `.godot_pm/install-state.json` containing:
+  - `lockfile_manifest_hash` and `lockfile_sha256`;
+  - each materialized package's `version`, `import_method`, `extraction_digest`, `file_count`, `total_bytes`, and per-file `(size, mtime_ns, file_id)` entries (C++ records nanosecond `mtime_ns` and POSIX `st_ino` or Windows FileIndex; GDScript records microsecond/second `mtime` to reduce same-second timestamp collisions).
+- **Short-circuit conditions**: On the next `install`, check four preconditions: (1) the package is absent from `.godot_pm/ejected.json` (if ejected, log `SKIP (ejected)` and never overwrite local edits); (2) the **effective `import_method`** (including CLI `--import-method`) matches the stamp; (3) the dependency is not `source: "local"` (local packages also check `godot.json` `mtime`/`sha256` to catch new transitive deps); (4) `res://addons/<pkg>/` exists and every managed file matches `size` and `mtime_sec` in `install-state.json`. When all four pass, **skip network, extraction, CAS ingestion, materialization, and scanning**.
+- **Correctness guards:**
+  - Any missing file, changed `size`/`mtime_sec`, changed `import_method`, changed lockfile, or `--force`/`--verify` flag falls back to full SHA-256 verification and Staging plus Swap.
+  - `ci-install` enables skipping only on reused runners that already contain a verified `addons/` tree; clean CI workspaces take the Section 2.2 zero-download path.
 
-### 2.2 CAS 全命中零下载与多核并行入库（`WorkerThreadPool`）
+### 2.2 Zero-download full CAS hits and parallel ingestion (`WorkerThreadPool`)
 
-1. **CAS 全命中零下载短路（Zero-Download Fast Path）**：
-   - 当 `godot-lock.json` 已锁定目标包及其完整的 `files.*.sha256` 映射表时，安装器在发起任何归档 HTTPS 下载前，先并发核验该包全部文件的 `sha256` 是否均已存在于同卷 `<store>/files/<h[0:2]>/<h[2:]>` 且文件大小一致。
-   - **若 100% 命中，完全跳过 HTTPS 下载与 ZIP 解压**，直接进入批量物化阶段。在 CI 命中 CAS 缓存或开发者切换已有历史分支时，可将数十秒下载解压降至 0 ms。
-2. **多实例 `ZIPReader` 并行解压与原生 C++ 哈希**：
-   - `ZIPReader` 单个实例非线程安全，但**多个工作线程各自独立 `open()` 同一只读 ZIP 归档完全安全**。
-   - 对未命中 CAS 的新下载归档，主线程先快速读取文件清单并完成路径防穿越、Zip Bomb、大小写冲突与 `exclude` 过滤；随后按文件体积均衡切分为 **`min(OS.get_processor_count(), 8)` 个粗粒度工作分片**（避免每文件提交一个任务饥饿编辑器主线程或引发上下文切换风暴），通过 `WorkerThreadPool.add_group_task()` 派发并在阶段结束或退出前强制 `wait_for_group_task_completion()` 回收：
-     - 各线程独立打开只读 `ZIPReader` 解压分配到的分片、调用引擎原生 C++ `HashingContext.HASH_SHA256`（mbedTLS）、写入 `<store>/tmp/<nonce>` 并原子 `rename` 入 `files/`；
-     - 超过 `16 MiB` 的大文件采用分块 `HashingContext.update()` 流式处理，控制峰值内存。
-3. **批量权限合并（消除 N 次 `chmod`/`attrib` 派生）**：
-   - 严禁对每个新入库的 CAS 文件单独调用 `OS.execute("chmod", ...)` 或 `OS.execute("attrib", ...)`。
-   - 收集本批次所有新入库文件路径，在入库收尾阶段合并为**单次批量系统调用**（POSIX 单次 `chmod 0444` 经参数分片或 `xargs`；Windows 合并入下方 PowerShell 批处理），将 500 次进程派生降为 **1 次**。
+1. **Zero-download fast path**:
+   - When `godot-lock.json` contains a complete `files.*.sha256` map for a package, verify concurrently that every file already exists at `<store>/files/<h[0:2]>/<h[2:]>` with matching size before opening any HTTPS download.
+   - **On a 100% hit, skip HTTPS download and ZIP extraction completely** and jump straight to batch materialization. CI cache hits and branch switches drop tens of seconds of transfer and unpack to 0 ms.
+2. **Multi-instance `ZIPReader` parallel extraction and native C++ hashing**:
+   - One `ZIPReader` instance is not thread-safe, but **independent `ZIPReader` handles opened per worker thread on the same read-only archive are safe**.
+   - On cache misses, the main thread reads the entry list and runs traversal, Zip Bomb, case-collision, and `exclude` checks. It then splits entries by balanced byte size across **`min(OS.get_processor_count(), 8)` coarse shards** (avoiding one-task-per-file scheduling overhead), runs `WorkerThreadPool.add_group_task()`, and calls `wait_for_group_task_completion()` before exiting the phase:
+     - Each worker extracts its shard through its own read-only `ZIPReader`, hashes with native C++ `HashingContext.HASH_SHA256` (mbedTLS), writes `<store>/tmp/<nonce>`, and atomically renames into `files/`.
+     - Files over `16 MiB` stream through chunked `HashingContext.update()` calls to bound peak memory.
+3. **Batched permission updates (eliminate N `chmod`/`attrib` spawns)**:
+   - Never invoke `OS.execute("chmod", ...)` or `OS.execute("attrib", ...)` per CAS file.
+   - Collect all newly ingested file paths and apply permissions in **one batched call** (chunked `chmod 0444` or `xargs` on POSIX; folded into the PowerShell batch on Windows), cutting 500 spawns down to **1**.
 
-### 2.3 零进程爆炸的跨平台批量物化引擎
+### 2.3 Cross-platform batch materialization without process storms
 
-在 2,000 个文件的中型项目上，逐文件派生子进程是 Windows/macOS 安装最严重的性能黑洞。物化引擎强制采用以下跨平台批处理协议，并结合 `WorkerThreadPool` 对多个独立包的 Staging 目录并行执行：
+On a 2,000-file project, per-file subprocess spawning is the largest install bottleneck on Windows and macOS. The materializer enforces cross-platform batching and runs independent package staging directories in parallel on `WorkerThreadPool`:
 
-| 平台与文件系统 | 批量物化协议（零逐文件进程派生） | 安全与边界保证 |
+| Platform and filesystem | Batch protocol (zero per-file spawns) | Safety and boundary guarantees |
 | --- | --- | --- |
-| **macOS APFS** | **首选目录级树克隆**：对含 `>= 32` 文件的包，先在 `<store>/tmp/tree_<nonce>/` 原子装配再 `rename` 为 `<store>/trees/<tree_sha256>/`（绝不暴露半装配目录给并发进程），物化时**单次 `cp -c -R`** 在内核态毫秒级克隆整棵目录树；其余场景通过单次 `/bin/sh` 读取临时响应文件批量执行 `cp -c` | `trees/<tree_sha256>/` 仅含不可变包源文件，绝不含 `.import`/`.uid`；`projects/<hash>.json` 同步登记 `referenced_trees` 供 `store prune` 回收，杜绝孤儿树泄漏 |
-| **Linux Btrfs / XFS** | 优先同卷原子树克隆 `cp --reflink=always -r`，其余场景单次 `/bin/sh` 读取响应文件批量 `cp --reflink=always` | 同上；跨子卷探针失败时自动切至批量 `ln` 或 `copy` |
-| **Linux ext4 / POSIX 硬链接** | 先在 GDScript 中对唯一父目录去重并预创建，再由单次 `/bin/sh` 读取响应文件批量执行 `ln` | 响应文件使用 NUL 或严格单引号转义，杜绝文件名空格/Shell 注入 |
-| **Windows NTFS 硬链接** | **严禁逐文件调用 `cmd /c mklink /H`**。先在 GDScript 去重预创建唯一父目录，将 `(src, dst)` 映射写入 UTF-8 响应文件，通过单次 `powershell.exe -NoProfile -NonInteractive -EncodedCommand <base64>` 内联脚本调用 `[IO.File]::ReadAllLines($f, [Text.Encoding]::UTF8)`（规避 PowerShell 5.1 默认 ANSI/GBK 乱码与 `.ps1` 执行策略限制），循环执行 `New-Item -ItemType HardLink` 并同步对新 CAS 实体设 `ReadOnly`；若企业策略禁用 PowerShell 则回退分片 `cmd /c`（每片 `< 6000` 字符） | 无需管理员权限或开发者模式；完整支持 UTF-8 中文与空格路径；突破 `cmd.exe` 8191 字符限制；单文件触发 NTFS 1024 链接上限时在同进程内 `catch` 并降级为 `[IO.File]::Copy()`，不中断整批物化 |
+| **macOS APFS** | **Tree clone first**: for packages with `>= 32` files, assemble `<store>/tmp/tree_<nonce>/` and atomically rename to `<store>/trees/<tree_sha256>/` (never exposing partial trees to readers), then clone with **one `cp -c -R`** call. Smaller packages batch `cp -c` via one `/bin/sh` response file | `trees/<tree_sha256>/` holds immutable source files only, never `.import` or `.uid`; `projects/<hash>.json` records `referenced_trees` so `store prune` collects orphans |
+| **Linux Btrfs / XFS** | Prefer atomic same-volume `cp --reflink=always -r`; otherwise run one `/bin/sh` response file calling `cp --reflink=always` | Same isolation; failed cross-subvolume probes fall back to batched `ln` or `copy` |
+| **Linux ext4 / POSIX hardlinks** | Pre-create deduplicated parent directories in GDScript, then run one `/bin/sh` reading a response file to invoke `ln` | NUL-delimited or strictly single-quoted response files prevent space and shell-injection bugs |
+| **Windows NTFS hardlinks** | **Never call `cmd /c mklink /H` per file.** Pre-create parent directories in GDScript, write `(src, dst)` pairs to a UTF-8 response file, and invoke one `powershell.exe -NoProfile -NonInteractive -EncodedCommand <base64>` using `[IO.File]::ReadAllLines($f, [Text.Encoding]::UTF8)` (avoids PowerShell 5.1 ANSI/GBK garbling and `.ps1` execution policy blocks) to run `New-Item -ItemType HardLink` and mark new CAS files `ReadOnly`. If policy blocks PowerShell, fall back to chunked `cmd /c` (`< 6000` chars per batch) | No admin or Developer Mode required; handles UTF-8 non-ASCII and spaced paths; bypasses the 8191-char `cmd.exe` limit; catches NTFS 1024-link overflow per file and falls back to `[IO.File]::Copy()` without aborting the batch |
 
-### 2.4 CAS 索引冷热分离与 `store_var(..., false)` 二进制缓存
+### 2.4 CAS index hot/cold separation and `store_var(..., false)` binary cache
 
-当全局 CAS 积累数万个对象与数十个项目时，每次安装都全量解析并重写单个庞大的 `index.json` 会成为 I/O 与 JSON 解析瓶颈。
+Once a global CAS reaches tens of thousands of objects and dozens of projects, parsing and rewriting one monolithic `index.json` on every install becomes a bottleneck.
 
-1. **项目引用按项目分片（Eliminate Global Write Contention）**：
-   - 将原全局 `index.json` 中的 `projects` 拆分为独立目录 `<store>/projects/<project_root_sha256>.json`（每项目仅数 KB）。
-   - 常规 `install` / `ci-install` / `add` 只需原子写入当前项目自己的 1 个小文件（`<hash>.json.<pid>.tmp` → `rename`），**不再全量反序列化或重写全局对象表**，大幅缩短 `<store>/.lock` 持有时间至毫秒级。
-   - `store prune` 与 `store status` 在持锁后聚合 `<store>/projects/*.json` 计算全局可达集合。
-2. **Godot 原生 C++ 二进制只读缓存镜像（`FileAccess.store_var`）**：
-   - 对高频读取的静态注册表索引缓存（`.godot_pm/cache/registry/*.json`）与 CAS 对象元数据摘要，保留 JSON 作为人类可读、可审计的权威真值，同时在同级维护二进制加速镜像（`*.bin`）。
-   - 写入调用 `file.store_var(payload, false)`，读取调用 `file.get_var(false)`——**强制 `allow_objects = false`**，仅允许纯数据基础类型（`Dictionary`/`Array`/`String`/`int`/`float`/`bool`/`PackedByteArray`），彻底杜绝对象反序列化安全风险，同时获得比 `JSON.parse_string()` 快 **10x–30x** 的原生 C++ 加载速度。
-   - 每个 `.bin` 镜像头部嵌入 `cache_schema_version`、`godot_engine_version` 与源 JSON 的 `source_sha256`；任一字段不匹配或校验失败时静默丢弃并从源 JSON 自动重建，保证 100% 向前/向后兼容。
+1. **Per-project reference shards (no global write contention):**
+   - Split `projects` out of `index.json` into `<store>/projects/<project_root_sha256>.json` (a few KB per project).
+   - Normal `install`, `ci-install`, and `add` runs atomically write only the current project's file (`<hash>.json.<pid>.tmp` -> `rename`), **skipping full global index parse/rewrite** and shrinking `<store>/.lock` hold time to milliseconds.
+   - `store prune` and `store status` aggregate `<store>/projects/*.json` under the lock to compute reachability.
+2. **Godot native C++ binary read-only cache (`FileAccess.store_var`):**
+   - Keep JSON as the readable source of truth for registry metadata caches (`.godot_pm/cache/registry/*.json`) and CAS summaries, paired with sibling `*.bin` mirrors.
+   - Write with `file.store_var(payload, false)` and read with `file.get_var(false)`, **forcing `allow_objects = false`**. Restricting payloads to plain data (`Dictionary`, `Array`, `String`, `int`, `float`, `bool`, `PackedByteArray`) eliminates object-deserialization attacks and loads **10x to 30x faster** than `JSON.parse_string()`.
+   - Each `.bin` header embeds `cache_schema_version`, `godot_engine_version`, and `source_sha256`. Any mismatch discards the mirror and rebuilds from JSON automatically.
 
-### 2.5 网络层并发解耦、Singleflight 去重与惰性求解
+### 2.5 Network concurrency decoupling, singleflight deduplication, and lazy solving
 
-1. **双队列 `HTTPRequest` 并发池（默认 8 连接）**：
-   - 元数据小请求（JSON 索引、GitHub API、Raw `godot.json`）与大体积 ZIP 归档下载分池调度（例如元数据 6 路 + 下载 4 路，受 `.gdpmrc` `max_concurrency` 约束），避免一个 200 MB 美术包阻塞整个依赖图的元数据探测。
-2. **请求合并（In-Flight Singleflight）**：
-   - 单次求解会话内，对同一规范化 URL 的并发元数据请求自动挂载到同一个在途 Promise/Signal，零重复网络往返。
-3. **惰性清单拉取 + 高效求解器（受 PubGrub / uv 启发）**：
-   - **整数化 SemVer**：版本字符串仅在入队时解析一次，区间求交退化为 O(1) 整数比较。
-   - **Top-1 惰性预读**：求解器先依据 `list_versions` 与宿主 `godot_version` 筛出满足约束的最高候选版本，**仅拉取该 Top-1 版本的 `godot.json`**，绝不预读历史版本；仅当发生冲突回溯时才按需拉取次优候选。
-   - **MRV 启发式与冲突记忆化**：优先展开候选空间最小的包（Minimum Remaining Values），并缓存已证实不可行的 `(pkg_a@v1, pkg_b@v2)` 冲突对，杜绝菱形依赖下的指数级重复回溯。
+1. **Dual-queue `HTTPRequest` pool (8 connections default):**
+   - Schedule small metadata requests (JSON indexes, GitHub API, raw `godot.json`) separately from large ZIP downloads (for example 6 metadata slots plus 4 download slots, governed by `max_concurrency` in `.gdpmrc`) so one 200 MB asset pack never blocks graph discovery.
+2. **In-flight singleflight deduplication:**
+   - Within one resolution session, concurrent metadata requests for the same canonical URL attach to one in-flight promise or signal with zero duplicate round trips.
+3. **Lazy manifest fetching and PubGrub/uv-inspired solver:**
+   - **Integer-encoded SemVer**: Parse version strings once on enqueue so interval intersection runs as O(1) integer comparisons.
+   - **Top-1 lazy prefetch**: Filter `list_versions` by host `godot_version` and fetch `godot.json` **only for the top-ranked candidate**. Fetch older candidates only when backtracking from a conflict.
+   - **MRV heuristic and conflict memoization**: Expand packages with the fewest remaining values first and cache proven-infeasible `(pkg_a@v1, pkg_b@v2)` pairs to prevent exponential backtracking on diamond graphs.
 
-### 2.6 编辑器热重载合并与增量定向刷新
+### 2.6 Coalesced editor hot reload and targeted refresh
 
-大型 Godot 项目中全量 `EditorFileSystem.scan()` 动辄耗时 10–30 秒。
+Full `EditorFileSystem.scan()` runs on large Godot projects can take 10 to 30 seconds.
 
-- **全批次合并单次扫描（Coalesced Scan）**：无论是 `install` 20 个包还是批量 `update`，所有包均在完成 Staging + Swap 原子切换之后，**统一仅触发一次** `not fs.is_scanning()` → `fs.scan()` → `await fs.filesystem_changed`（保持严格规避 `godot-ai` #83 的类缓存刷新时序）。
-- **纯资产微更新定向刷新**：当检测到本次变更仅修改已有非脚本资源（未增删目录、未引入或改动 `.gd` 中的 `class_name` 与 `plugin.cfg`）时，仅对受影响路径调用 `fs.update_file(path)` 与 `fs.reimport_files(paths)`，跳过全树扫描。
+- **Coalesced single scan**: Whether installing 20 packages or running a batch `update`, execute **one** `not fs.is_scanning()` -> `fs.scan()` -> `await fs.filesystem_changed` cycle after all Staging plus Swap steps finish (preserving the `godot-ai` #83 ordering).
+- **Targeted asset-only refresh**: When changes touch only existing non-script assets (no added/removed directories and no `.gd` `class_name` or `plugin.cfg` changes), call `fs.update_file(path)` and `fs.reimport_files(paths)` instead of a full tree scan.
 
-### 2.7 `gdx` 热缓存单进程直达（消除双重引擎冷启动）
+### 2.7 `gdx` warm-cache single-process launch (skipping double cold starts)
 
-当通过 `gdx` 薄壳执行工具时，若每次都先起一个 Godot 进程运行 `cli.gd`、再由 `cli.gd` 派生第二个 Godot 进程运行目标工具，会付出双倍引擎冷启动开销。
+Running a `gdx` tool through a shell wrapper that starts Godot for `cli.gd` and then spawns a second Godot process for the tool pays double engine startup cost.
 
-- **快速路由表（`gdpm_dlx/fast_index.tsv`）**：`gdx` 成功装配并校验远程工具后，在缓存根目录通过 `.tmp.<pid>` 原子 `rename` 更新轻量制表符索引（记录 `<tool>@<ver> \t <abs_entry.gd> \t <tool_root> \t <deps_dir> \t <mode> \t <expires_epoch> \t <requires_editor>`）。
-- **薄壳单进程直达（严格保留 Tier 1 本地优先与环境变量契约）**：再次运行 `gdx <tool>@<ver> <args>` 时，仅在同时满足以下条件时走直达路径：① 未传 `--no-cache`；② 若未显式指定 `@ver`（或非 `dlx`），确认当前项目 `addons/` 下无本地同名 `bin`（不破坏 Tier 1 本地优先）；③ 命中 `fast_index.tsv` 中未过期、`requires_editor == false`、`<abs_entry.gd>` 物理存在且（若声明了 `deps_dir`）`<deps_dir>` 目录物理存在的条目。满足后薄壳先导出 `GDPM_TOOL_ROOT` 与 `GDPM_TOOL_DEPS_DIR`，直接执行：
+- **Fast route table (`gdpm_dlx/fast_index.tsv`)**: After materializing and verifying a remote tool, atomically update `fast_index.tsv` via `.tmp.<pid>` + `rename` with `<tool>@<ver> \t <abs_entry.gd> \t <tool_root> \t <deps_dir> \t <mode> \t <expires_epoch> \t <requires_editor>`.
+- **Single-process fast launch (preserving Tier 1 local priority and env vars)**: Re-running `gdx <tool>@<ver> <args>` takes the direct path only when: (1) `--no-cache` is absent; (2) when `@ver` is omitted (non-`dlx`), no local `bin` with the same name exists under `addons/` (preserving Tier 1 local priority); (3) `fast_index.tsv` has an unexpired entry with `requires_editor == false`, `<abs_entry.gd>` exists, and any declared `<deps_dir>` exists. The wrapper exports `GDPM_TOOL_ROOT` and `GDPM_TOOL_DEPS_DIR` and invokes:
 
   ```bash
   GDPM_TOOL_ROOT=<tool_root> GDPM_TOOL_DEPS_DIR=<deps_dir> godot --headless --path <cwd> --script <abs_entry.gd> -- <args>
   ```
 
-  直接省去外层 `cli.gd` 进程启动；其余任意情况无缝回退至 `cli.gd` 完整三层解析流程。
+  This skips the outer `cli.gd` launch completely. All other cases fall back to `cli.gd`'s full three-tier resolution.
 
-### 2.8 多核并行 `store verify` 与 `--fast` 巡检
+### 2.8 Parallel `store verify` and `--fast` audit
 
-- **`store verify --fast`**：仅验证 CAS 文件存在性、`size` 一致性及目录/文件权限位，50,000 对象可在数十至数百毫秒内完成日常健康检查。
-- **`store verify`（全量校验）**：当前 C++ 核心使用零额外第三方依赖的内置流式 SHA-256 实现逐文件校验（`--fast` 仅校验存在性与 `size`）；硬件 SHA-NI / 多线程调度属于后续可选演进项，未在当前源码启用。
+- **`store verify --fast`**: Checks only file existence, `size`, and permission bits, scanning 50,000 objects in tens to hundreds of milliseconds.
+- **`store verify` (full check)**: The current C++ core uses its zero-dependency built-in streaming SHA-256 implementation for per-file verification (`--fast` checks existence and `size` only). Hardware SHA-NI and multi-threaded scheduling are optional future work not enabled in the current source.
 
-### 2.9 C++20 原生核心（`libgdpm_core`）当前实现与后续演进
+### 2.9 C++20 native core (`libgdpm_core`) current implementation and future work
 
-当前 `core_cpp/` 保持零 vendored 第三方依赖，仅链接系统 `zlib`、`libcurl` 与 `dl`，优先保证安全边界、确定性与可维护性：
+`core_cpp/` keeps zero vendored third-party dependencies, linking only system `zlib`, `libcurl`, and `dl` to preserve small security boundaries, determinism, and maintainability:
 
-1. **当前已落地能力**：
-   - 使用自研严格 RFC 8259 JSON 解析器（`json_util.hpp`）、内置流式 SHA-256（`sha256.hpp`）、流式 64 KiB `zlib` 解压与 Zip Bomb 防护（`zip_guard.hpp`）、`libcurl` 连接复用及退避重试（`http_client.hpp`），以及 POSIX `clonefile`/`FICLONE`/硬链接与 Windows `CreateHardLinkW` 直调（`cas_linker.hpp`）。
-   - `CMakeLists.txt` 采用单遍编译隐藏符号可见性的 `OBJECT` 库（`gdpm_core_obj`），避免目标间重复编译。
-2. **后续可选演进方向（当前未启用）**：
-   - 接入 `simdjson`、`libdeflate`、硬件 SHA-NI、HTTP Range 局部 ZIP 中央目录预读与不可变 `mmap` 二进制索引前，必须先通过同等安全 Fuzzing 与基准对比验证。
+1. **Currently implemented:**
+   - Strict RFC 8259 JSON parser (`json_util.hpp`), built-in streaming SHA-256 (`sha256.hpp`), streaming 64 KiB `zlib` extraction with Zip Bomb guards (`zip_guard.hpp`), `libcurl` connection reuse and retry backoff (`http_client.hpp`), and direct POSIX `clonefile`/`FICLONE`/hardlink plus Windows `CreateHardLinkW` calls (`cas_linker.hpp`).
+   - `CMakeLists.txt` compiles one hidden-visibility `OBJECT` library (`gdpm_core_obj`) to avoid recompiling sources per target.
+2. **Optional future work (not yet enabled):**
+   - Adopting `simdjson`, `libdeflate`, hardware SHA-NI, HTTP Range central-directory prefetch, or immutable `mmap` binary indexes requires equivalent fuzzing and benchmark validation first.
 
-### 2.10 `libgodot` 进程内托管、WASM（OPFS）、Golang 与 Docker 容器专属加速
+### 2.10 `libgodot` in-process hosting, WASM (OPFS), Go, and Docker optimizations
 
-- **`libgodot` 进程内托管**：独立 C++/Rust/Go/Python/Node.js/C# 宿主按需动态加载 `libgodot` 执行资源预导入与模式一 `gdx` 脚本，消除外部进程派生。**严格单次生命周期约束**：同一 OS 进程生命周期内仅允许 1 次 `libgodot` 创建-执行-销毁闭环（避免引擎 C++ 全局静态状态跨轮残留）；多项目或 `requires_editor: true` 模式三仍强制走外部短生命周期子进程隔离。
-- **WASM（Web 编辑器 / WASI）与 Golang（`cgo`/`wazero`）优化**：浏览器端强制运行于 Dedicated Web Worker，启用 WASM SIMD128 与 `WebAssembly.instantiateStreaming` 流式编译；文件落盘优先使用 **OPFS 同步访问句柄（`FileSystemSyncAccessHandle`）**（比 IndexedDB 异步逐文件事务快 50x–100x），不支持 OPFS 的环境自动回退 IndexedDB 单事务批量写入。Golang `cgo` 路径与 C++ 同速，零 CGO 模式通过 `wazero` 编译缓存复用 `gdpm.wasm` 实例以消除重复 JIT 开销（物化走安全 `copy`）。
-- **Docker / OCI 容器卷优化**：在 BuildKit / Kubernetes CI 中将 CAS 缓存卷与工作区挂载在同一底层文件系统时直接命中硬链接/Reflink；跨挂载点或触发 OverlayFS copy-up 边界时自动降级为原生多线程 `copy`，避免容器内隐式跨层写放大。
+- **`libgodot` in-process hosting**: C++, Rust, Go, Python, Node.js, and C# hosts dynamically load `libgodot` to run asset pre-import and Mode 1 `gdx` scripts with zero child processes. **Strict single-cycle limit**: allow only one `libgodot` create-run-destroy cycle per OS process lifetime to avoid leaking global C++ static state. Multi-project runs and `requires_editor: true` Mode 3 tools still use isolated short-lived subprocesses.
+- **WASM (Web editor / WASI) and Go (`cgo`/`wazero`)**: Browsers run strictly inside a Dedicated Web Worker with WASM SIMD128 and `WebAssembly.instantiateStreaming`. File writes prefer **OPFS `FileSystemSyncAccessHandle`** (50x to 100x faster than per-file async IndexedDB transactions), falling back to single-transaction batched IndexedDB writes when OPFS is absent. Go `cgo` matches C++ speed; non-CGO builds cache compiled `gdpm.wasm` modules in `wazero` to skip repeated JIT compilation (using safe `copy`).
+- **Docker / OCI container volumes**: In BuildKit or Kubernetes CI, mounting the CAS volume and workspace on the same backing filesystem hits hardlinks or reflinks directly. Across mount points or OverlayFS copy-up boundaries, `gdpm` falls back to multi-threaded `copy` to prevent implicit cross-layer write amplification.
 
 ---
 
-## 3. 性能与正确性红线对照表（Zero-Compromise Checklist）
+## 3. Performance and correctness guardrails (zero-compromise checklist)
 
-以下红线确保任何性能优化**绝不引入竞态、安全降级或跨平台缺陷**：
+These guardrails ensure no optimization introduces races, weakened security, or cross-platform bugs:
 
-| 优化手段 | 潜在风险 | 强制正确性护栏 |
+| Optimization | Potential risk | Mandatory correctness guard |
 | --- | --- | --- |
-| `install-state.json` 热短路 | 本地篡改、`eject` 被覆写、`--import-method` 切换被忽略、`local` 新增传递依赖 | 先查 `ejected.json`、比对生效 `import_method`、校验 `local` 包 `godot.json` 摘要及全量文件 `size`+`mtime_sec`；提供 `--verify` / `--force` 强制全量校验 |
-| CAS 全命中零下载 | 共享存储中某文件被外部程序损坏 | 核对 CAS 实体存在与 `size`；CAS 目录严格 `0700` + 文件 `0444`/只读；不可信共享 Runner 可传 `ci-install --verify-store` 强制全量重算 SHA-256 |
-| `WorkerThreadPool` 并行解压 | `ZIPReader` 非线程安全、饥饿编辑器线程或退出泄漏 | 按 `min(CPU, 8)` 粗粒度分片 + 每线程独立只读 `ZIPReader` + 强制 `wait_for_group_task_completion()`；禁止工作线程访问 `EditorInterface` |
-| `store_var` / `mmap` 二进制缓存 | 反序列化对象漏洞、`mmap` 文件被原地截断触发 `SIGBUS` 或跨版本不兼容 | `store_var` 强制 `allow_objects = false`；`*.mmap` 仅允许写临时文件后原子 `rename` 替换（绝不原地截断已映射 inode）；头部校验版本与 `source_sha256`，异常自动回退 JSON 重建 |
-| HTTP Range ZIP 局部预读 | 上游不支持 Range、仅预读跳过校验或 Split-View 投毒 | 仅在 `206 Partial Content` 时走局部预读（`200 OK` 直接复用完整流）；正式下载解压后必须二次比对实际 `godot.json` 与预读摘要一致，且不跳过完整归档与文件级 SHA-256 校验 |
-| APFS `clonefile` / `cp -c -R` 树克隆 | 并发读到半装配树、`.import`/`.uid` 污染或 `trees/` 孤儿泄漏 | `tmp/tree_<nonce>` 装配完原子 `rename` 入 `trees/`；绝不含 `.import`/`.uid`；`projects/<hash>.json` 登记 `referenced_trees` 供 `store prune` 回收 |
-| Windows 批量硬链接 & 延迟清理 | PowerShell 5.1 乱码、NTFS 1024 上限、CLI 退出残留后台线程 | C++ 路径直调 `CreateHardLinkW`；GDScript 路径走 `-EncodedCommand` + UTF-8 读清单（超 1024 降级 `Copy`）；CLI 退出前必须回收清理线程，仅编辑器长驻进程异步后台清理 |
-| `libgodot` 进程内托管 & WASM OPFS | 引擎 C++ 全局静态状态跨轮残留或主线程不可用 `createSyncAccessHandle` | `libgodot` 严格单进程单次创建-执行-销毁闭环，多轮/`requires_editor: true` 走外部进程；WASM 强制运行于 Dedicated Web Worker，不支持 OPFS 时回退 IndexedDB 批量事务 |
-| `gdx` 薄壳单进程直达 | 并发写损坏 `fast_index.tsv`、绕过安全确认或缺失 `deps_dir` | `fast_index.tsv` 须 `.tmp.<pid>` 原子 `rename` 写入；核对无本地冲突、入口与 `deps_dir` 物理存在、未过期且 `requires_editor == false`；直达前导出 `GDPM_TOOL_ROOT` 与 `GDPM_TOOL_DEPS_DIR` |
+| `install-state.json` hot short-circuit | Local tampering, overwritten `eject`, ignored `--import-method` switch, new `local` transitive deps | Check `ejected.json`, effective `import_method`, `local` `godot.json` digest, and every file's `size` + `mtime_sec`; `--verify` / `--force` always force full check |
+| Zero-download full CAS hit | Shared store file corrupted externally | Check existence and `size`; keep CAS `0700` and files `0444`/read-only; untrusted shared runners can pass `ci-install --verify-store` to re-hash everything |
+| `WorkerThreadPool` parallel extract | Non-thread-safe `ZIPReader`, starved editor thread, or leaked tasks | Shard by `min(CPU, 8)` with one read-only `ZIPReader` per worker and mandatory `wait_for_group_task_completion()`; workers never touch `EditorInterface` |
+| `store_var` / `mmap` binary cache | Object deserialization exploit, `SIGBUS` from in-place truncation, or version drift | `store_var` enforces `allow_objects = false`; `*.mmap` writes to a temp file and atomically renames (never truncates mapped inodes); verify version and `source_sha256`, rebuilding from JSON on mismatch |
+| HTTP Range ZIP prefetch | Missing Range support, skipped verification, or split-view poisoning | Use prefetch only on `206 Partial Content` (reuse full stream on `200 OK`); after full download, verify extracted `godot.json` matches prefetched digest and never skip archive or file SHA-256 checks |
+| APFS `clonefile` / `cp -c -R` tree clone | Reading half-built trees, `.import`/`.uid` leaks, or orphaned `trees/` | Build in `tmp/tree_<nonce>` and atomically rename into `trees/`; exclude `.import`/`.uid`; record `referenced_trees` in `projects/<hash>.json` for `store prune` |
+| Windows batch hardlinks and async cleanup | PowerShell 5.1 encoding bugs, NTFS 1024-link cap, lingering CLI threads | C++ calls `CreateHardLinkW`; GDScript uses `-EncodedCommand` with UTF-8 reads (falling back to `Copy` past 1024 links); CLI joins cleanup threads before exit, and only the long-lived editor deletes asynchronously |
+| `libgodot` host and WASM OPFS | Residual global C++ state across runs, or calling `createSyncAccessHandle` on main thread | Limit `libgodot` to one create-run-destroy cycle per process (multi-run and `requires_editor: true` use subprocesses); run WASM inside a Dedicated Web Worker with batched IndexedDB fallback |
+| `gdx` direct single-process launch | Corrupted `fast_index.tsv`, skipped security prompts, or missing `deps_dir` | Update `fast_index.tsv` via `.tmp.<pid>` atomic rename; verify no local collision, entry and `deps_dir` exist, entry is unexpired, and `requires_editor == false`; export `GDPM_TOOL_ROOT` and `GDPM_TOOL_DEPS_DIR` first |

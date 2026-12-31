@@ -42,3 +42,5 @@ Read only the reference needed for the current step:
 - [CLI JSON envelope, pagination & MCP surface](references/cli-json-schema.md)
 - [All 23 `ERR_*` codes & remediation playbook](references/error-remediation.md)
 - [Python & Node.js Code Mode recipes](references/codemode-recipes.md)
+
+Keep bilingual documentation synchronized: after editing any canonical English doc and its `zh-CN` mirror under `docs/zh-CN/**`, run `python3 scripts/sync_i18n_docs.py --stamp <path>` and verify with `python3 scripts/sync_i18n_docs.py --check`.

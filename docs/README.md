@@ -1,6 +1,6 @@
 # gdpm Documentation Hub
 
-> Return to [Repository Overview](../README.md) · Online portal: [GitHub Pages](https://chaslui.github.io/gdpm/) ([简体中文](https://chaslui.github.io/gdpm/zh-CN/)) · Live sandbox: [VFS + OPFS + WASM Playground](https://chaslui.github.io/gdpm/playground/) · Auto-generated SSOT details: [Reference Matrix](./reference-matrix.md) · LLM index: [llms.txt](../llms.txt).
+> **English** · [简体中文](./zh-CN/README.md) · Return to [Repository Overview](../README.md) · Online portal: [GitHub Pages](https://chaslui.github.io/gdpm/) ([简体中文](https://chaslui.github.io/gdpm/zh-CN/)) · Live sandbox: [VFS + OPFS + WASM Playground](https://chaslui.github.io/gdpm/playground/) · Auto-generated SSOT details: [Reference Matrix](./reference-matrix.md) · LLM index: [llms.txt](../llms.txt).
 
 This hub organizes all specifications, Architecture Decision Records (ADRs), and machine-generated reference matrices for `gdpm` & `gdx` (Godot 4.7.2).
 
@@ -51,18 +51,18 @@ flowchart LR
 <!-- BEGIN:GDPM_GENERATED:DOC_CATALOG -->
 | Document | Title | Mermaid Diagrams | Tagged JSON Examples |
 | --- | --- | :---: | :---: |
-| [agent-integration.md](./agent-integration.md) | AI Agent 友好架构规范（CLI / MCP / Skill / Code Mode） | `1` | `2` |
-| [architecture.md](./architecture.md) | 系统架构与 Godot 4.7.2 多入口引擎协同设计 | `2` | `0` |
-| [cli-and-ci.md](./cli-and-ci.md) | CLI 规范、CI/CD 流水线与编辑器 UX 设计 | `1` | `1` |
-| [gdx-runner.md](./gdx-runner.md) | 临时工具执行器与脚手架机制（`gdx` Runner） | `2` | `1` |
-| [json-schema.md](./json-schema.md) | JSON Schema 规范与跨运行时校验契约（Draft 2020-12） | `1` | `1` |
-| [manifests-and-resolution.md](./manifests-and-resolution.md) | 清单规范、确定性锁文件与扁平化依赖解析 | `1` | `3` |
-| [module-contracts.md](./module-contracts.md) | 核心模块接口契约与错误码规范（Module Contracts） | `0` | `0` |
-| [performance.md](./performance.md) | 高性能架构与热路径优化规范（Performance Engineering） | `0` | `0` |
-| [registries.md](./registries.md) | 多注册表适配器与网络可靠性设计 | `1` | `3` |
-| [security-and-roadmap.md](./security-and-roadmap.md) | 安全边界、威胁模型与分阶段实施路线 | `1` | `0` |
-| [storage-and-linking.md](./storage-and-linking.md) | 存储引擎与混合链接机制（Storage & Linking） | `3` | `1` |
-| [testing-and-verification.md](./testing-and-verification.md) | 测试策略、跨平台验证与性能基准矩阵（Testing & Verification） | `0` | `0` |
+| [agent-integration.md](./agent-integration.md) | AI agent integration specification (CLI, MCP, Skill, and Code Mode) | `1` | `2` |
+| [architecture.md](./architecture.md) | System architecture and Godot 4.7.2 multi-target engine design | `2` | `0` |
+| [cli-and-ci.md](./cli-and-ci.md) | CLI Specification, CI/CD Pipelines, and Editor UX Design | `1` | `1` |
+| [gdx-runner.md](./gdx-runner.md) | Ephemeral Tool Runner and Scaffolding (`gdx` Runner) | `2` | `1` |
+| [json-schema.md](./json-schema.md) | JSON Schema specification and cross-runtime validation contract (Draft 2020-12) | `1` | `1` |
+| [manifests-and-resolution.md](./manifests-and-resolution.md) | Manifest specification, deterministic lockfile, and flat dependency resolution | `1` | `3` |
+| [module-contracts.md](./module-contracts.md) | Core module interface contracts and error code specification | `0` | `0` |
+| [performance.md](./performance.md) | Performance engineering and hot-path optimization | `0` | `0` |
+| [registries.md](./registries.md) | Multi-Registry Adapters and Network Reliability Design | `1` | `3` |
+| [security-and-roadmap.md](./security-and-roadmap.md) | Security boundaries, threat model, and phased roadmap | `1` | `0` |
+| [storage-and-linking.md](./storage-and-linking.md) | Storage engine and hybrid linking (Storage & Linking) | `3` | `1` |
+| [testing-and-verification.md](./testing-and-verification.md) | Testing Strategy, Cross-Platform Verification, and Performance Benchmark Matrix | `0` | `0` |
 | [reference-matrix.md](./reference-matrix.md) | SSOT Auto-Generated Reference Matrix | `0` | `0` |
 <!-- END:GDPM_GENERATED:DOC_CATALOG -->
 
@@ -75,4 +75,5 @@ flowchart LR
 | [0001-single-core-eleven-entrypoints.md](./adr/0001-single-core-eleven-entrypoints.md) | ADR-0001: Single C++20 Core, 7-Function C ABI, and Eleven Entrypoints | Accepted |
 | [0002-flat-semver-and-volume-sharded-cas.md](./adr/0002-flat-semver-and-volume-sharded-cas.md) | ADR-0002: Flat Single-Version SemVer and Volume-Sharded SHA-256 CAS | Accepted |
 | [0003-agent-first-mcp-and-schema-ssot.md](./adr/0003-agent-first-mcp-and-schema-ssot.md) | ADR-0003: Agent-First MCP, Verbatim-Embedded Schemas, and Documentation SSOT | Accepted |
+| [0004-bilingual-documentation-ssot-and-anti-split-brain.md](./adr/0004-bilingual-documentation-ssot-and-anti-split-brain.md) | ADR-0004: Bilingual Documentation SSOT and Anti-Split-Brain Gates | Accepted |
 <!-- END:GDPM_GENERATED:ADR_INDEX -->

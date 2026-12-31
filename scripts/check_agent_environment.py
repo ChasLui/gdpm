@@ -103,7 +103,25 @@ ALLOWED_CODEX_SANDBOX_MODES = {"read-only", "workspace-write"}
 ALLOWED_CODEX_APPROVAL_POLICIES = {"on-request", "never"}
 ALLOWED_PI_EXPOSURES = {"codemode", "deferred", "direct", "hidden"}
 HARNESS_SCAN_DIRS = (".agents", ".claude", ".codex", ".gemini", ".omp", ".pi", ".dsh", ".devcontainer")
-PASEO_ALLOWED_ACTIONS = {"py", "test-wasm", "lint", "docs-sync", "pages-preview"}
+PASEO_ALLOWED_ACTIONS = {"py", "test-wasm", "lint", "docs-sync", "i18n-check", "pages-preview"}
+DOC_I18N_PARITY_FILES = (
+    ".agents/rules/docs-and-schemas.md",
+    ".claude/rules/schemas-and-docs.md",
+    ".claude/commands/sync-docs.md",
+    ".gemini/commands/sync-docs.toml",
+    ".pi/prompts/sync-docs.md",
+)
+
+
+def audit_doc_i18n_harness_parity(repo_root: Path) -> list[str]:
+    violations: list[str] = []
+    for rel in DOC_I18N_PARITY_FILES:
+        path = repo_root / rel
+        if path.is_file():
+            content = path.read_text(encoding="utf-8")
+            if "sync_i18n_docs.py" not in content:
+                violations.append(f"{rel}: missing bilingual SSOT gate reference 'sync_i18n_docs.py'")
+    return violations
 
 
 def audit_paseo_config(repo_root: Path) -> list[str]:
@@ -786,6 +804,8 @@ def audit_repository(repo_root: Path) -> list[str]:
 
     if (repo_root / "paseo.json").is_file():
         violations.extend(audit_paseo_config(repo_root))
+
+    violations.extend(audit_doc_i18n_harness_parity(repo_root))
 
     gitignore_path = repo_root / ".gitignore"
     if gitignore_path.is_file():

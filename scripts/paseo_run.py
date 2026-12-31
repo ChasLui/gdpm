@@ -119,7 +119,7 @@ def run_sequence(commands: List[List[str]], env: Dict[str, str], cwd: Path = REP
 
 def main() -> int:
     if len(sys.argv) < 2:
-        sys.stderr.write("Usage: paseo_run.py <py|test-wasm|lint|docs-sync|pages-preview> [args...]\n")
+        sys.stderr.write("Usage: paseo_run.py <py|test-wasm|lint|docs-sync|i18n-check|pages-preview> [args...]\n")
         return 2
     env = build_enriched_env()
     action = sys.argv[1]
@@ -155,7 +155,14 @@ def main() -> int:
             [
                 [py_bin, str(REPO_ROOT / "scripts/sync_embedded_schemas.py"), "--write"],
                 [py_bin, str(REPO_ROOT / "scripts/generate_docs.py"), "--write"],
+                [py_bin, str(REPO_ROOT / "scripts/sync_i18n_docs.py"), "--check"],
             ],
+            env,
+        )
+    if action == "i18n-check":
+        py_bin = resolve_python311(env)
+        return run_sequence(
+            [[py_bin, str(REPO_ROOT / "scripts/sync_i18n_docs.py"), "--check"]],
             env,
         )
     if action == "pages-preview":

@@ -30,6 +30,9 @@
     "docs:sync": {
       "command": "python3 scripts/paseo_run.py docs-sync"
     },
+    "docs:i18n": {
+      "command": "python3 scripts/paseo_run.py py scripts/sync_i18n_docs.py --status --json"
+    },
     "doctor": {
       "command": "python3 scripts/paseo_run.py py scripts/doctor_agents.py --portable --json"
     },

@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import html
 import json
-import posixpath
 import shutil
 import sys
 from pathlib import Path
@@ -16,6 +15,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import doctor_agents  # noqa: E402
 import generate_docs  # noqa: E402
 import pages_i18n  # noqa: E402
+import sync_i18n_docs  # noqa: E402
 from pages.markdown import (  # noqa: E402
     GITHUB_REPO_URL,
     STATIC_COPY_FILES,
@@ -39,10 +39,6 @@ from pages.verifier import REQUIRED_SITE_FILES, verify_built_site  # noqa: E402
 DEFAULT_BASE_URL = "https://chaslui.github.io/gdpm"
 PLAYGROUND_STATIC_FILES = ("playground.css", "playground.js", "opfs-vfs.js", "worker.js")
 SITE_STATIC_FILES = ("favicon.svg", "site.css", "site.js")
-
-
-def _doc_is_primarily_chinese(raw_markdown: str) -> bool:
-    return sum(1 for ch in raw_markdown if "\u4e00" <= ch <= "\u9fff") >= 100
 
 
 def build_repo_to_site_map(repo_root: Path) -> list[tuple[str, str, str]]:
@@ -82,11 +78,21 @@ def build_ssot_payload(repo_root: Path, base_url: str) -> dict[str, object]:
     test_suites = generate_docs.extract_test_suites(repo_root)
     total_tests = sum(int(suite["count"]) for suite in test_suites)
     harnesses = sorted(doctor_agents.HARNESS_SPECS.keys())
+    bilingual_pairs = sync_i18n_docs.discover_bilingual_pairs(repo_root)
     return {
         "project": "gdpm",
         "base_url": base_url.rstrip("/"),
         "repository": GITHUB_REPO_URL,
         "locales": list(pages_i18n.LOCALES),
+        "bilingual_pair_count": len(bilingual_pairs),
+        "bilingual_pairs": [
+            {
+                "canonical": pair["canonical"],
+                "zh_mirror": pair["zh_mirror"],
+                "auto_generated": pair["auto_generated"],
+            }
+            for pair in bilingual_pairs
+        ],
         "invariants": {
             "schemas": len(schemas),
             "c_abi_exports": len(c_exports),
@@ -235,18 +241,32 @@ def build_site(
     sitemap_base_paths = ["index.html", "playground/index.html", "errors/index.html", "schemas/index.html"] + [
         base_site_rel for _repo_rel, base_site_rel, _category in map_entries
     ]
-    raw_docs_cache = {
-        repo_rel: (repo_root / repo_rel).read_text(encoding="utf-8")
-        for repo_rel, _base_site_rel, _category in map_entries
-    }
+    raw_docs_cache: dict[tuple[str, str], str] = {}
+    for repo_rel, _base_site_rel, _category in map_entries:
+        raw_docs_cache[("en", repo_rel)] = (repo_root / repo_rel).read_text(encoding="utf-8")
+        zh_rel = sync_i18n_docs.zh_mirror_path(repo_rel)
+        zh_candidate = repo_root / zh_rel
+        if not zh_candidate.is_file():
+            raise FileNotFoundError(f"Missing zh-CN mirror '{zh_rel}' for canonical '{repo_rel}'")
+        try:
+            zh_candidate.resolve().relative_to(repo_root)
+        except ValueError as err:
+            raise ValueError(f"zh-CN mirror escapes repo root via symlink: {zh_rel}") from err
+        raw_docs_cache[("zh-CN", repo_rel)] = zh_candidate.read_text(encoding="utf-8")
+
+    bilingual_repo_to_site: dict[str, str] = {}
+    for repo_rel, base_site_rel, _category in map_entries:
+        bilingual_repo_to_site[repo_rel] = locale_site_path(base_site_rel, "en")
+        bilingual_repo_to_site[sync_i18n_docs.zh_mirror_path(repo_rel)] = locale_site_path(base_site_rel, "zh-CN")
 
     for locale in pages_i18n.LOCALES:
-        repo_to_site = {
-            repo_rel: locale_site_path(base_site_rel, locale)
-            for repo_rel, base_site_rel, _category in map_entries
-        }
+        repo_to_site = dict(bilingual_repo_to_site)
         display_titles = {
-            base_site_rel: pages_i18n.doc_title(locale, repo_rel, extract_display_title(raw_docs_cache[repo_rel], Path(repo_rel).stem))
+            base_site_rel: pages_i18n.doc_title(
+                locale,
+                repo_rel,
+                extract_display_title(raw_docs_cache[(locale, repo_rel)], Path(repo_rel).stem),
+            )
             for repo_rel, base_site_rel, _category in map_entries
         }
         search_entries = _base_search_entries(locale)
@@ -335,28 +355,12 @@ def build_site(
         )
 
         for idx, (repo_rel, base_site_rel, category) in enumerate(map_entries):
-            raw_md = raw_docs_cache[repo_rel]
+            actual_repo_rel = repo_rel if locale == "en" else sync_i18n_docs.zh_mirror_path(repo_rel)
+            raw_md = raw_docs_cache[(locale, repo_rel)]
             loc_site_rel = locale_site_path(base_site_rel, locale)
             title, content_html, toc, summary = convert_markdown_to_html(
-                raw_md, repo_root / repo_rel, loc_site_rel, repo_root, repo_to_site, locale
+                raw_md, repo_root / actual_repo_rel, loc_site_rel, repo_root, repo_to_site, locale
             )
-            source_is_zh = _doc_is_primarily_chinese(raw_md)
-            if locale == "en" and source_is_zh:
-                alt_href = posixpath.relpath(locale_site_path(base_site_rel, "zh-CN"), posixpath.dirname(loc_site_rel) or ".")
-                content_html = (
-                    '<div class="source-lang-notice">'
-                    f'<span>{html.escape(pages_i18n.t("en", "source_lang_notice_en"))}</span>'
-                    f'<a href="{html.escape(alt_href, quote=True)}">{html.escape(pages_i18n.t("en", "source_lang_link_zh"))}</a>'
-                    "</div>" + content_html
-                )
-            elif locale == "zh-CN" and not source_is_zh:
-                alt_href = posixpath.relpath(locale_site_path(base_site_rel, "en"), posixpath.dirname(loc_site_rel) or ".")
-                content_html = (
-                    '<div class="source-lang-notice">'
-                    f'<span>{html.escape(pages_i18n.t("zh-CN", "source_lang_notice_zh"))}</span>'
-                    f'<a href="{html.escape(alt_href, quote=True)}">{html.escape(pages_i18n.t("zh-CN", "source_lang_link_en"))}</a>'
-                    "</div>" + content_html
-                )
             prev_page = (display_titles[map_entries[idx - 1][1]], locale_site_path(map_entries[idx - 1][1], locale)) if idx > 0 else None
             next_page = (display_titles[map_entries[idx + 1][1]], locale_site_path(map_entries[idx + 1][1], locale)) if idx + 1 < len(map_entries) else None
             write_page(
@@ -372,7 +376,7 @@ def build_site(
                     description=summary,
                     full_width=False,
                     category=category,
-                    source_repo_rel=repo_rel,
+                    source_repo_rel=actual_repo_rel,
                     reading_minutes=estimate_reading_minutes(raw_md),
                     prev_page=prev_page,
                     next_page=next_page,
@@ -382,7 +386,7 @@ def build_site(
             )
             search_entries.append(
                 {
-                    "title": display_titles[base_site_rel] if locale == "zh-CN" and not source_is_zh else title,
+                    "title": title,
                     "path": loc_site_rel,
                     "category": category,
                     "category_label": pages_i18n.cat_label(locale, category),

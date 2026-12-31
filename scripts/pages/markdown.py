@@ -10,7 +10,7 @@ import check_docs_engineering
 import pages_i18n
 
 GITHUB_REPO_URL = "https://github.com/ChasLui/gdpm"
-STATIC_COPY_FILES = ("llms.txt", "LICENSE")
+STATIC_COPY_FILES = ("llms.txt", "llms-zh.txt", "LICENSE")
 
 FENCE_PATTERN = re.compile(r"^(\s*)(`{3,}|~{3,})(.*)$")
 HEADING_PATTERN = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")

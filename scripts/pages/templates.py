@@ -128,9 +128,10 @@ def render_page_shell(
             toc_html = f'<nav class="toc" aria-label="{toc_label}"><p class="rail-title">{toc_label}</p><ul>{toc_items}</ul></nav>'
         else:
             res_label = html.escape(pages_i18n.t(locale, "resources"))
+            llms_file = "llms-zh.txt" if locale == "zh-CN" else "llms.txt"
             toc_html = (
                 f'<nav class="toc" aria-label="{res_label}"><p class="rail-title">{res_label}</p><ul>'
-                f'<li><a href="{html.escape(prefix, quote=True)}llms.txt">llms.txt</a></li>'
+                f'<li><a href="{html.escape(prefix, quote=True)}{llms_file}">{llms_file}</a></li>'
                 f'<li><a href="{html.escape(prefix, quote=True)}api/ssot.json">api/ssot.json</a></li>'
                 f'<li><a href="{GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer">GitHub</a></li>'
                 "</ul></nav>"
@@ -244,7 +245,7 @@ def render_page_shell(
     <div class="footer-inner">
       <span>{html.escape(pages_i18n.t(locale, "site_tagline"))}</span>
       <div class="footer-links">
-        <a href="{escaped_prefix}llms.txt">llms.txt</a>
+        <a href="{escaped_prefix}{'llms-zh.txt' if locale == 'zh-CN' else 'llms.txt'}">{'llms-zh.txt' if locale == 'zh-CN' else 'llms.txt'}</a>
         <a href="{escaped_prefix}api/ssot.json">api/ssot.json</a>
         <a href="{html.escape(prefix + locale_site_path('schemas/index.html', locale), quote=True)}">{html.escape(pages_i18n.t(locale, "nav_schemas"))}</a>
         <a href="{html.escape(prefix + locale_site_path('errors/index.html', locale), quote=True)}">{html.escape(pages_i18n.t(locale, "nav_errors"))}</a>
@@ -382,7 +383,7 @@ def render_landing_body(ssot: dict[str, object], locale: str = "en") -> str:
   <div class="resource-strip">
     <a class="resource-link" href="{prefix}api/ssot.json"><strong>{html.escape(pages_i18n.t(locale, "res_ssot"))}</strong><span>api/ssot.json</span></a>
     <a class="resource-link" href="{locale_site_path('search-index.json', locale) if locale == 'en' else 'search-index.json'}"><strong>{html.escape(pages_i18n.t(locale, "res_search"))}</strong><span>{locale_site_path('search-index.json', locale)}</span></a>
-    <a class="resource-link" href="{prefix}llms.txt"><strong>{html.escape(pages_i18n.t(locale, "res_llms"))}</strong><span>llms.txt</span></a>
+    <a class="resource-link" href="{prefix}{'llms-zh.txt' if locale == 'zh-CN' else 'llms.txt'}"><strong>{html.escape(pages_i18n.t(locale, "res_llms"))}</strong><span>{'llms-zh.txt' if locale == 'zh-CN' else 'llms.txt'}</span></a>
     <a class="resource-link" href="schemas/index.html"><strong>{html.escape(pages_i18n.t(locale, "res_schemas"))}</strong><span>schemas/v1/</span></a>
     <a class="resource-link" href="docs/reference-matrix.html"><strong>{html.escape(pages_i18n.t(locale, "res_matrix"))}</strong><span>docs/reference-matrix.html</span></a>
   </div>

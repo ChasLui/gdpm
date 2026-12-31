@@ -1,88 +1,88 @@
-# 测试策略、跨平台验证与性能基准矩阵（Testing & Verification）
+# Testing Strategy, Cross-Platform Verification, and Performance Benchmark Matrix
 
-> 本文档属于 **`gdpm` & `gdx`（Godot 4.7.2 包管理方案）** 架构设计文档集。返回总览：[README.md](../README.md) · [文档中心](./README.md)。
-> 相关文档：[总体架构](./architecture.md) · [清单与依赖解析](./manifests-and-resolution.md) · [CAS 存储与链接引擎](./storage-and-linking.md) · [多注册表适配器](./registries.md) · [临时工具运行器 `gdx`](./gdx-runner.md) · [CLI 与 CI/CD 规范](./cli-and-ci.md) · [安全边界与实施路线](./security-and-roadmap.md) · [高性能架构](./performance.md) · [核心模块接口契约](./module-contracts.md)
+> This document is part of the **`gdpm` and `gdx` (Godot 4.7.2 package management)** architecture specification. Back to [Repository Overview](../README.md) · [Documentation Hub](./README.md) · [简体中文](./zh-CN/testing-and-verification.md).
+> Related docs: [Architecture](./architecture.md) · [Manifests and Resolution](./manifests-and-resolution.md) · [CAS Storage and Linking](./storage-and-linking.md) · [Multi-Registry Adapters](./registries.md) · [`gdx` Runner](./gdx-runner.md) · [CLI and CI/CD Specification](./cli-and-ci.md) · [Security Boundaries and Roadmap](./security-and-roadmap.md) · [Performance Architecture](./performance.md) · [Core Module Contracts](./module-contracts.md)
 
-本文定义 `gdpm` 与 `gdx` 的**分层测试体系、安全边界与故障注入用例集、跨平台操作系统矩阵、以及性能回归基准**（已通过 `scripts/verify_local.py` 与 `tests/` 中的 `T1–T93` 持续验证）。测试体系覆盖 C++20 原生单测/基准、十一端一致性套件，以及 Godot 4.7.2 无头模式（`godot --headless --script ...`）端到端测试，均可在离线本地或标准 CI 中全自动执行。
+This specification defines the layered test suite, security and fault-injection test cases, cross-platform operating system matrix, and performance regression benchmarks for `gdpm` and `gdx` (verified continuously by `scripts/verify_local.py` and `T1–T93` in `tests/`). The suite covers native C++20 unit tests and benchmarks, an 11-target cross-runtime conformance suite, and headless Godot 4.7.2 end-to-end tests (`godot --headless --script ...`). Every tier runs automatically offline locally or in standard CI.
 
 ---
 
-## 1. 四层测试金字塔与运行方式
+## 1. Four-Layer Test Pyramid and Execution Cadence
 
-| 测试层级 | 覆盖范围 | 外部网络依赖 | 执行时机 | 目标耗时 |
+| Test layer | Scope | External network | When it runs | Target duration |
 | --- | --- | :---: | --- | --- |
-| **L1：纯逻辑单元测试** | `manifest`、`lockfile`、`resolver`（SemVer/MRV/冲突记忆化）、路径规范化校验、`GdpmResult` 与 CLI 参数解析 | 零网络 | 每次本地保存与 PR | `< 2 s` |
-| **L2：本地文件系统与 Mock HTTP 集成测试** | `cas_store`（并行入库/跨进程锁/分片索引/GC）、`linker`（Reflink/Hardlink/Junction/`is_link()` 守卫）、`installer`（Staging+Swap 故障回滚）、`registry`（本地 Mock HTTP 模拟 304/429/500/跨域名 302 重定向） | 仅 `127.0.0.1` 本地 Mock | 每次 PR（三平台矩阵） | `< 20 s` |
-| **L3：Godot 4.7.2 端到端与编辑器集成测试** | 真实无头两步法 CI（`ci-install` + `--import`）、含 `class_name` 插件热重载（#83）、`gdx` 三种隔离模式与 `--` 透传（#114461）、`export-prepare` 解引用（#109075/#119526） | 可选离线 Fixture 或受控测试仓库 | 合并 `main` 与发版前 | `< 90 s` |
-| **L4：百倍性能基准回归（Benchmarks）** | 热安装短路、CAS 零下载全量物化、多核并行解压入库、`store verify`、`gdx` 薄壳单进程直达 | 零网络（本地 Fixture 归档） | 每周定时与性能 PR 门禁 | `< 60 s` |
+| **L1: Pure logic unit tests** | `manifest`, `lockfile`, `resolver` (SemVer, MRV, conflict memoization), path normalization, `GdpmResult`, and CLI argument parsing | None | Every local save and PR | `< 2 s` |
+| **L2: Local filesystem and mock HTTP integration tests** | `cas_store` (parallel ingest, cross-process lock, sharded index, GC), `linker` (Reflink, Hardlink, Junction, `is_link()` guard), `installer` (Staging+Swap rollback), `registry` (local mock HTTP for 304, 429, 500, and cross-host 302 redirects) | `127.0.0.1` mock only | Every PR (three-OS matrix) | `< 20 s` |
+| **L3: Godot 4.7.2 end-to-end and editor integration tests** | Two-step headless CI (`ci-install` + `--import`), hot reload for `class_name` plugins (#83), three `gdx` isolation modes and `--` pass-through (#114461), `export-prepare` dereferencing (#109075, #119526) | Optional offline fixtures or controlled test repos | Before merge to `main` and release | `< 90 s` |
+| **L4: Performance benchmark regressions** | Hot-install short-circuit, zero-download CAS materialization, parallel archive extraction and ingest, `store verify`, `gdx` single-process fast path | None (local fixture archives) | Weekly schedule and performance PR gates | `< 60 s` |
 
 ---
 
-## 2. 必测安全校验与故障注入用例集（Verification & Chaos Matrix）
+## 2. Mandatory Security and Fault-Injection Matrix (Verification and Chaos Matrix)
 
-以下用例在对应阶段为**阻断发版的强制门禁（Must-Pass）**，任何一条失败即禁止合入：
+Each test case below is a mandatory release-blocking gate in its assigned phase. Any single failure blocks merging:
 
-| 用例编号 | 验证场景 | 测试构造方式 | 预期行为与硬性断言 | 所属阶段 |
+| Case ID | Scenario | Test setup | Expected behavior and hard assertions | Phase |
 | --- | --- | --- | --- | :---: |
-| **SEC-01** | 归档路径越界拦截 | 测试归档包含父级相对路径段、绝对路径前缀或带盘符路径 | 解压前立即拦截，返回 `ERR_ZIP_SECURITY_VIOLATION`（退出码 `5`），目标目录外零文件写入 | Phase 1 |
-| **SEC-02** | 解压体积与条目上限防护 | 构造超过单文件/总解压体积上限或超限条目数的测试归档 | 触发体积与条目上限拦截（退出码 `5`），进程内存峰值受控不 OOM | Phase 1 |
-| **SEC-03** | 归档内大小写冲突与保留名 | 归档同时含仅大小写不同的同名文件，或含 Windows 保留设备名 | 三平台统一在落盘前拒绝（退出码 `5`），绝不在大小写不敏感磁盘上静默覆写 | Phase 1 |
-| **SEC-04** | 归档 SHA-256 失配 vs Tag 重压缩漂移 | (a) 修改 Release Asset 1 字节；(b) 保持内容不变仅重压缩 Tag Archive 且 `commit_sha` 一致 | (a) 返回 `ERR_HASH_MISMATCH`（退出码 `5`）；(b) 验证全量 `files.*.sha256` 100% 一致后输出 `WARN` 并放行 | Phase 1 |
-| **SEC-05** | 跨域名 302 重定向鉴权头剥离 | 本地 Mock HTTP 模拟返回 `302` 跳转至另一本地端口（不同 Host） | 断言二次请求**不含 `Authorization` 与 `Cookie` 头** | Phase 1 |
-| **SEC-06** | 重解析点删除守卫（`godot-ai` #185） | 在本地源码目录放置哨兵文件，通过 Windows `mklink /J` 或 POSIX symlink 挂载至 `res://addons/local_pkg` 后执行 `remove` / 升级 | 仅移除链接节点本身，源目录内哨兵文件 **100% 完好无损** | Phase 2 |
-| **SEC-07** | 嵌套链接穿透防护 | 真实目录 `res://addons/pkg/sub/` 内放置指向外部哨兵目录的链接，执行卸载 | 递归清理在进入 `sub/` 前命中二次 `DirAccess.is_link()` 守卫，外部哨兵目录零触碰 | Phase 2 |
-| **SEC-08** | 硬链接只读保护与 Windows 卸载补回 | 尝试写硬链接文件；在 Windows 上卸载项目 A 的硬链接后检查项目 B 与 CAS 实体属性 | 写入被拒；Windows 卸载项目 A 后，CAS 实体与项目 B 硬链接仍保持 `+R` 只读属性 | Phase 2 |
-| **SEC-09** | `store_var` 二进制缓存安全与版本失配 | (a) 向 `.bin` 缓存写入非纯数据载荷；(b) 修改头部的 `engine_version` 或 `source_sha256` | `get_var(false)` 拒绝解析并安全回退从源 JSON 重建，无异常崩溃 | Phase 2 |
-| **SEC-10** | Staging + Swap 中途失败事务回滚 | 在物化第 50% 文件时注入只读/权限失败 | 自动将 `.godot_pm/backup/<pkg>` 迁回 `res://addons/<pkg>`，旧版 100% 完整且 `godot-lock.json` 未被改写 | Phase 1 |
-| **SEC-11** | 多进程并发读写 CAS 与 `prune --force` 竞态 | 并发启动 4 个无头进程同时 `ci-install` 同一同卷 CAS，第 5 个进程并发执行 `store prune --force --max-age 0` | `<store>/.lock` 与 10 分钟活跃保护窗口生效，零 JSON 损坏、零新入库对象被误删，5 个进程均以退出码 `0` 结束 | Phase 2 |
-| **SEC-12** | 编辑器内禁止热升级 `gdpm` 自身 | 模拟 `Engine.is_editor_hint() == true` 环境下请求升级/卸载 `gdpm` | 返回 `ERR_SELF_UPDATE_IN_EDITOR`（退出码 `6`），不破坏正在运行的内核 | Phase 1 |
-| **SEC-13** | 远程 `gdx` 非 TTY 确认拦截与 `requires_editor` | 在无 TTY 管道环境运行未缓存远程 `gdx` 且不传 `--yes` | 立即以退出码 `5` 中止，不挂起等待 `stdin`；单进程直达 `fast_index.tsv` 严禁绕过 `requires_editor: true` | Phase 2 |
-| **SEC-14** | JSON Schema 离线校验与 Range Split-View 防护 | (a) 构造含未知键 `autoEnable` 的 `godot.json` 并切换 `$schema`；(b) Mock 服务器对 `Range` 预读与全量下载返回不同 `godot.json` | (a) 返回 `ERR_MANIFEST_INVALID`（退出码 `2`）与 RFC 6901 Pointer，且切换 `$schema` 不改 `manifest_hash`；(b) 二次比对拦截 Split-View 并返回 `ERR_HASH_MISMATCH`（退出码 `5`） | Phase 1 |
+| **SEC-01** | Archive path traversal | Archive contains parent-directory segments, absolute prefixes, or drive-letter paths | Block before extraction, return `ERR_ZIP_SECURITY_VIOLATION` (exit code `5`), and write zero files outside the target directory | Phase 1 |
+| **SEC-02** | Decompressed size and entry limits | Archive exceeds per-file size, total decompressed size, or entry count limits | Reject with exit code `5` and keep peak process memory bounded without OOM | Phase 1 |
+| **SEC-03** | Archive case collisions and reserved names | Archive contains paths that differ only by letter case, or Windows reserved device names | Reject before writing on all three platforms (exit code `5`) and never silently overwrite on case-insensitive disks | Phase 1 |
+| **SEC-04** | Archive SHA-256 mismatch vs. tag recompression drift | (a) Flip 1 byte in a Release Asset; (b) recompress a Tag Archive with identical contents and matching `commit_sha` | (a) Return `ERR_HASH_MISMATCH` (exit code `5`); (b) verify every `files.*.sha256` matches 100%, log `WARN`, and allow the build | Phase 1 |
+| **SEC-05** | Auth header stripping on cross-host 302 redirect | Local mock HTTP server returns `302` redirecting to another local port (different host) | Assert the redirected request omits both `Authorization` and `Cookie` headers | Phase 1 |
+| **SEC-06** | Reparse-point deletion guard (`godot-ai` #185) | Place a sentinel file in a local source directory, mount it at `res://addons/local_pkg` via Windows `mklink /J` or a POSIX symlink, then run `remove` or upgrade | Remove only the link node itself and keep every sentinel file in the source directory 100% intact | Phase 2 |
+| **SEC-07** | Nested link traversal guard | Place a link pointing to an external sentinel directory inside a real directory `res://addons/pkg/sub/`, then uninstall | Recursive cleanup hits the second `DirAccess.is_link()` guard before entering `sub/` and leaves the external sentinel directory untouched | Phase 2 |
+| **SEC-08** | Hardlink read-only protection and Windows restore | Attempt to write a hardlinked file; on Windows, uninstall project A's hardlink and inspect project B and the CAS object | Reject the write; after uninstalling project A on Windows, keep the `+R` read-only attribute on both the CAS object and project B's hardlink | Phase 2 |
+| **SEC-09** | `store_var` binary cache safety and version mismatch | (a) Write non-data payloads to a `.bin` cache; (b) alter `engine_version` or `source_sha256` in its header | `get_var(false)` rejects parsing and falls back safely to rebuilding from the source JSON without crashing | Phase 2 |
+| **SEC-10** | Staging + Swap mid-flight rollback | Inject a read-only or permission failure after materializing 50% of the files | Restore `.godot_pm/backup/<pkg>` back to `res://addons/<pkg>`, keep the previous version 100% intact, and leave `godot-lock.json` unchanged | Phase 1 |
+| **SEC-11** | Concurrent multi-process CAS reads/writes and `prune --force` | Start 4 headless processes running `ci-install` against the same same-volume CAS while a 5th runs `store prune --force --max-age 0` | `<store>/.lock` and the 10-minute active-write grace window prevent JSON corruption and accidental deletion of newly ingested objects; all 5 processes exit `0` | Phase 2 |
+| **SEC-12** | Disallow self-upgrade of `gdpm` inside the editor | Simulate `Engine.is_editor_hint() == true` and request upgrading or uninstalling `gdpm` | Return `ERR_SELF_UPDATE_IN_EDITOR` (exit code `6`) without corrupting the running core | Phase 1 |
+| **SEC-13** | Non-TTY remote `gdx` confirmation and `requires_editor` | Run an uncached remote `gdx` tool in a non-TTY pipe without `--yes` | Abort immediately with exit code `5` without waiting on `stdin`; `fast_index.tsv` direct execution must never bypass `requires_editor: true` | Phase 2 |
+| **SEC-14** | Offline JSON Schema validation and Range split-view guard | (a) Pass `godot.json` with unknown key `autoEnable` and change `$schema`; (b) mock server returns different `godot.json` for `Range` preread vs. full download | (a) Return `ERR_MANIFEST_INVALID` (exit code `2`) with an RFC 6901 Pointer, and changing `$schema` leaves `manifest_hash` unchanged; (b) the second comparison blocks the split-view mismatch and returns `ERR_HASH_MISMATCH` (exit code `5`) | Phase 1 |
 
 ---
 
-## 3. 核心功能与依赖求解边界用例（Functional Matrix）
+## 3. Core Functional and Dependency Resolution Edge Cases (Functional Matrix)
 
-| 类别 | 必测场景 | 预期结果 |
+| Category | Required test scenarios | Expected result |
 | --- | --- | --- |
-| **依赖求解器** | 菱形收敛（`^2.0.0` ∩ `^2.3.0` → `2.5.1`）；空交集冲突回溯；循环依赖 `A -> B -> A` 兼容收敛与不兼容报错；**跨源同名包冲突**（`github:foo/x` vs `github:bar/x`）；根 `overrides` 强制裁决（子包 `overrides` 必须被忽略） | 输出清晰冲突链路与退出码 `3`；`overrides` 生效且 `lockfile.overridden == true` |
-| **清单与锁文件** | 确定性序列化（含 Godot 4.x `JSON.parse_string()` 整型强转防护，反复读写 `godot-lock.json` Git Diff 为 0 且整数绝不退化为 `1.0`）；`engine_flavor`/`install_root`/`exclude` 变更均触发 `manifest_hash` 更新；`dev_dependencies` 在 `ci-install --production` 中被跳过；Monorepo 嵌套 `local` 相对路径锚定与环检测，独立 CI 缺失返回退出码 `6`；断电/`SIGKILL` 残留 `.godot_pm/backup/` 启动自愈回滚 | 100% 字节级确定性输出，漂移时 `ci-install` 返回退出码 `7`，异常残留自动回滚零损坏 |
-| **Godot 4.7.2 引擎兼容** | 无 `.godot/` 全新项目执行无头安装不写 `[editor_plugins]`（防 `is_cmdline_mode` 崩溃）；含新 `class_name` 插件经合并单次 `fs.scan()` + `await filesystem_changed` 后成功启用（防 #83）；`gdx` 透传 `--verbose`/`--path` 等引擎保留标志（防 #114461）；`export-prepare` 检出 macOS `.gdextension` 软链（#109075）与大小写冲突（#119526） | 全部已知 Issue 零复现 |
-| **跨平台存储与链接** | **macOS APFS**：`trees/<tree_sha256>/` 原子装配 + `cp -c -R` 整树克隆 + `store prune` 同步回收 `trees/`；**Windows NTFS**：含中文/空格路径通过 PowerShell 5.1 `-EncodedCommand` UTF-8 批量硬链接，无管理员/开发者模式通过，触发 1024 上限单文件降级 `Copy`；**Linux ext4/Btrfs**：同卷与跨挂载点自动分库/降级 | 三平台矩阵全绿，跨项目 `.import`/`.uid` 零污染 |
+| **Dependency resolver** | Diamond convergence (`^2.0.0` ∩ `^2.3.0` → `2.5.1`); empty-intersection backtracking; cycle `A -> B -> A` compatible convergence and incompatible failure; cross-source package name collision (`github:foo/x` vs. `github:bar/x`); root `overrides` enforcement (nested package `overrides` must be ignored) | Emit a clear conflict chain with exit code `3`; root `overrides` take effect with `lockfile.overridden == true` |
+| **Manifests and lockfile** | Deterministic serialization (including Godot 4.x `JSON.parse_string()` integer coercion protection, so repeated `godot-lock.json` read/write cycles produce zero Git diff and integers never turn into `1.0`); `engine_flavor`, `install_root`, and `exclude` changes update `manifest_hash`; `ci-install --production` skips `dev_dependencies`; monorepo nested `local` relative path anchoring and cycle detection (missing in standalone CI returns exit code `6`); startup recovery rolls back leftover `.godot_pm/backup/` after power loss or `SIGKILL` | Byte-for-byte deterministic output, drift during `ci-install` returns exit code `7`, and interrupted backups roll back cleanly with zero corruption |
+| **Godot 4.7.2 compatibility** | Headless install in a fresh project without `.godot/` does not write `[editor_plugins]` (prevents `is_cmdline_mode` crash); plugins with new `class_name` declarations enable after a single coalesced `fs.scan()` + `await filesystem_changed` (prevents #83); `gdx` passes through engine-reserved flags like `--verbose` and `--path` (prevents #114461); `export-prepare` detects macOS `.gdextension` symlinks (#109075) and case collisions (#119526) | Zero reproduction of all listed issues |
+| **Cross-platform storage and linking** | **macOS APFS**: atomic `trees/<tree_sha256>/` assembly, `cp -c -R` whole-tree cloning, and `store prune` reclaiming `trees/`; **Windows NTFS**: paths with non-ASCII characters and spaces via PowerShell 5.1 `-EncodedCommand` UTF-8 batched hardlinks without administrator or Developer Mode, plus per-file fallback to `Copy` at the 1,024-link limit; **Linux ext4 and Btrfs**: same-volume and cross-mount store partitioning and fallback | All three OS checks pass with zero cross-project `.import` or `.uid` contamination |
 
 ---
 
-## 4. 性能回归基准规范（Performance Benchmarks）
+## 4. Performance Regression Benchmarks
 
-`T20` 强制门禁校验 `BM-01 <= 50 ms` 与 `BM-02 <= 80 ms`。其余场景为典型中型项目的设计预算目标：
+`T20` enforces `BM-01 <= 50 ms` and `BM-02 <= 80 ms` as hard gates. The remaining rows are design budget targets for a typical mid-sized project:
 
-| 基准项 | 测量范围 | 纯 GDScript 目标（P95） | C++20 原生核心目标 / 门禁（P95） | 退化告警线 |
+| Benchmark | What it measures | Pure GDScript target (P95) | C++20 core target or gate (P95) | Regression alert threshold |
 | --- | --- | :---: | :---: | :---: |
-| **BM-01 热安装短路** | 已物化项目再次执行 `gdpm install` | `<= 80 ms` | **`<= 50 ms`（`T20` 强制）** | `> 150 ms`（GDScript）/ `> 50 ms`（C++） |
-| **BM-02 CAS 命中温装** | 清空 `res://addons/`，CAS 100% 命中物化 | APFS `<= 300 ms`；Linux `<= 400 ms`；Win `<= 600 ms` | **`<= 80 ms`（`T20` 强制）** | `> 1,200 ms` / `> 80 ms` |
-| **BM-03 冷装解压入库** | 本地 ZIP 流式解压 + SHA-256 + CAS 入库 + 批量只读 | `<= 1,000 ms`（4 核+） | 视磁盘与 CPU 吞吐（未设为 CI 阻断阈值） | 人工回归对比 |
-| **BM-04 索引与二进制缓存加载** | 含 50,000 CAS 对象与 1,000 包静态索引加载 | `.bin` 命中 `<= 25 ms` | **`.mmap` 零拷贝 `<= 2 ms`** | `> 100 ms` / `> 10 ms` |
-| **BM-05 并行 `store verify`** | 校验 10,000 对象（~2 GB）CAS | `--fast <= 250 ms`；全量 `<= 2,500 ms` | **`--fast <= 60 ms`；全量 `<= 1,000 ms`** | `> 5,000 ms` / `> 2,000 ms` |
-| **BM-06 `gdx` 热直达开销** | 对比薄壳命中 `fast_index.tsv` / `libgodot` vs 直接 `godot --headless --script` | 额外调度开销 `<= 20 ms` | **`libgodot` 进程内托管 `<= 50 ms` 总启动** | `> 50 ms` 调度开销 |
+| **BM-01 Hot-install short-circuit** | Re-running `gdpm install` on an already materialized project | `<= 80 ms` | **`<= 50 ms` (`T20` gate)** | `> 150 ms` (GDScript) / `> 50 ms` (C++) |
+| **BM-02 Warm CAS-hit install** | Clearing `res://addons/` and materializing with 100% CAS hit rate | APFS `<= 300 ms`; Linux `<= 400 ms`; Windows `<= 600 ms` | **`<= 80 ms` (`T20` gate)** | `> 1,200 ms` / `> 80 ms` |
+| **BM-03 Cold archive extract and ingest** | Streaming local ZIP extraction, SHA-256 hashing, CAS ingest, and batched read-only flags | `<= 1,000 ms` (4+ cores) | Bounded by disk and CPU throughput (not a CI-blocking threshold) | Manual regression comparison |
+| **BM-04 Index and binary cache load** | Loading 50,000 CAS objects and a 1,000-package static index | `.bin` hit `<= 25 ms` | **Zero-copy `.mmap` `<= 2 ms`** | `> 100 ms` / `> 10 ms` |
+| **BM-05 Parallel `store verify`** | Verifying a 10,000-object (~2 GB) CAS store | `--fast <= 250 ms`; full `<= 2,500 ms` | **`--fast <= 60 ms`; full `<= 1,000 ms`** | `> 5,000 ms` / `> 2,000 ms` |
+| **BM-06 `gdx` hot direct launch overhead** | Thin launcher hitting `fast_index.tsv` or `libgodot` vs. direct `godot --headless --script` | Extra dispatch overhead `<= 20 ms` | **In-process `libgodot` `<= 50 ms` total startup** | `> 50 ms` dispatch overhead |
 
 ---
 
-## 5. CI 跨平台与十一端一致性测试矩阵（Cross-Runtime Conformance）
+## 5. CI Operating System and 11-Runtime Conformance Matrix
 
-仓库 CI（`.github/workflows/ci.yml`）与本地门禁（`scripts/verify_local.py`）覆盖以下操作系统与十一端一致性矩阵：
+Repository CI (`.github/workflows/ci.yml`) and the local gate (`scripts/verify_local.py`) cover the following operating system and cross-runtime conformance matrix:
 
-- **CI 实际 OS 矩阵**：当前 `.github/workflows/ci.yml` 运行 `ubuntu-latest` 与 `macos-latest`；Windows NTFS 路径（`CreateHardLinkW` / Junction / `*_console.exe`）已在源码中以 `#if defined(_WIN32)` 守卫，但尚未纳入自动 CI 矩阵实测。
-- **引擎基线**：固定 `Godot 4.7.2-stable` 标准版与 `Godot_mono`（.NET）无头二进制，以及可选 `libgodot` 共享库。
-- **十一端一致性套件（Cross-Runtime Conformance Suite）**：使用同一组测试夹具（含菱形冲突、跨源冲突、`engine_flavor: "mono"` 过滤、`exclude`、安全拦截 `SEC-01`–`SEC-14`），分别通过以下 11 种入口执行并断言 **三项硬性一致**：
-  1. 无运行时 C++ 二进制 CLI（`gdpm`）
-  2. Godot C++ GDExtension（`GdpmCore`）
-  3. `libgodot` 嵌入式宿主（进程内预导入 & `gdx`）
-  4. C# `Godot_mono`（`Gdpm.Bindings` + `.csproj` 协同）
-  5. Rust crate（`bindings/rust/` 手工 C ABI 封装）
-  6. Node.js（`bindings/nodejs/` ESM CLI 桥接）
-  7. Python 包（`bindings/python/` `ctypes` 封装）
-  8. Go module（`bindings/go/`，`cgo` 原生与 `!cgo` 存根双路径）
-  9. WASM（WASI Preview 2 + 浏览器 Web Worker / OPFS）
-  10. Docker / OCI 容器（`gdpm:slim` 与 `gdpm:godot-4.7.2`，断言非 root、只读根文件系统与 OverlayFS 跨层降级正确）
-  11. 纯 GDScript 兜底内核（`godot --headless --script res://addons/gdpm/cli.gd`）
-  - **硬性断言**：① 生成的 `godot-lock.json` **逐字节 100% 一致**；② `--json` 信封结构、`exit_code` 与 `error.code` 与 `docs/module-contracts.md` §1.2 完全一致；③ 全部 14 项安全拦截用例行为一致（WASM 与 Docker 额外断言零宿主文件系统越权与零凭据泄露）。
+- **Actual CI OS matrix**: `.github/workflows/ci.yml` currently runs `ubuntu-latest` and `macos-latest`. Windows NTFS code paths (`CreateHardLinkW`, Junction, `*_console.exe`) are guarded behind `#if defined(_WIN32)` in source, but they are not yet exercised by an automated Windows CI runner.
+- **Engine baseline**: Pinned `Godot 4.7.2-stable` standard and `Godot_mono` (.NET) headless binaries, plus optional `libgodot` shared libraries.
+- **11-runtime conformance suite**: Runs the same fixture set (diamond conflicts, cross-source conflicts, `engine_flavor: "mono"` filtering, `exclude`, and security checks `SEC-01` through `SEC-14`) across all 11 entrypoints and asserts three hard invariants:
+  1. Runtime-free native C++ CLI binary (`gdpm`)
+  2. Godot C++ GDExtension (`GdpmCore`)
+  3. Embedded `libgodot` host (in-process pre-import and `gdx`)
+  4. C# `Godot_mono` (`Gdpm.Bindings` with `.csproj` coordination)
+  5. Rust crate (`bindings/rust/` handwritten C ABI wrapper)
+  6. Node.js (`bindings/nodejs/` ESM CLI bridge)
+  7. Python package (`bindings/python/` `ctypes` wrapper)
+  8. Go module (`bindings/go/`, dual `cgo` native and `!cgo` stub paths)
+  9. WASM (WASI Preview 2 and browser Web Worker with OPFS)
+  10. Docker / OCI containers (`gdpm:slim` and `gdpm:godot-4.7.2`, asserting non-root execution, read-only root filesystem, and OverlayFS cross-layer fallback)
+  11. Pure GDScript fallback core (`godot --headless --script res://addons/gdpm/cli.gd`)
+  - **Hard assertions**: (1) generated `godot-lock.json` matches byte-for-byte across every runtime; (2) `--json` envelope structure, `exit_code`, and `error.code` match `docs/module-contracts.md` section 1.2; (3) all 14 security checks behave identically (WASM and Docker also assert zero host filesystem escape and zero credential leaks).
