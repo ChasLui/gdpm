@@ -108,6 +108,16 @@ def check_staged_content(relative_path: str, raw_bytes: bytes, audit_common=None
 def main() -> int:
     repo_root = resolve_repo_root()
     audit_common = _load_audit_common(repo_root)
+    if audit_common is not None and hasattr(audit_common, "configure_utf8_stdio"):
+        audit_common.configure_utf8_stdio()
+    else:
+        for stream in (sys.stdin, sys.stdout, sys.stderr):
+            reconfigure = getattr(stream, "reconfigure", None)
+            if callable(reconfigure):
+                try:
+                    reconfigure(encoding="utf-8", errors="replace")
+                except (OSError, ValueError, AttributeError):
+                    pass
     violations: list[str] = []
 
     for mode, relative_path in list_staged_entries(repo_root):

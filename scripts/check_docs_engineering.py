@@ -630,6 +630,38 @@ def check_ssot_drift(repo_root: Path) -> list[str]:
     if (repo_root / "docs" / "zh-CN").is_dir():
         violations.extend(sync_i18n_docs.audit_repository(repo_root))
 
+    for hub_rel in ("docs/README.md", "docs/zh-CN/README.md"):
+        hub_file = repo_root / hub_rel
+        if not hub_file.is_file():
+            continue
+        hub_text = hub_file.read_text(encoding="utf-8")
+        adr_block = re.search(
+            r"<!-- BEGIN:GDPM_GENERATED:ADR_INDEX -->(.*?)<!-- END:GDPM_GENERATED:ADR_INDEX -->",
+            hub_text,
+            re.DOTALL,
+        )
+        if adr_block and "| Unknown |" in adr_block.group(1):
+            violations.append(f"{hub_rel}: ADR_INDEX contains '| Unknown |' status")
+        if hub_rel == "docs/zh-CN/README.md":
+            cat_block = re.search(
+                r"<!-- BEGIN:GDPM_GENERATED:DOC_CATALOG -->(.*?)<!-- END:GDPM_GENERATED:DOC_CATALOG -->",
+                hub_text,
+                re.DOTALL,
+            )
+            if cat_block:
+                for gov_doc in sync_i18n_docs.ROOT_GOVERNANCE_DOCS:
+                    if gov_doc in cat_block.group(1):
+                        violations.append(f"{hub_rel}: DOC_CATALOG leaked root governance doc '{gov_doc}'")
+
+    llms_zh_file = repo_root / "llms-zh.txt"
+    if llms_zh_file.is_file():
+        llms_zh_text = llms_zh_file.read_text(encoding="utf-8")
+        spec_section = re.search(r"(?m)^## (?:技术规范|核心规格书)\s*$(.*?)(?=^## |\Z)", llms_zh_text, re.DOTALL)
+        if spec_section:
+            for gov_doc in sync_i18n_docs.ROOT_GOVERNANCE_DOCS:
+                if gov_doc in spec_section.group(1):
+                    violations.append(f"llms-zh.txt: specification section leaked root governance doc '{gov_doc}'")
+
     violations.extend(generate_docs.check_up_to_date(repo_root))
     return violations
 
@@ -731,6 +763,7 @@ def parse_arguments() -> argparse.Namespace:
 
 
 def main() -> int:
+    _audit_common.configure_utf8_stdio()
     arguments = parse_arguments()
     repo_root = arguments.repo.resolve()
     gdpm_bin = arguments.gdpm_bin.resolve() if arguments.gdpm_bin else None

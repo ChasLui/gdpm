@@ -349,6 +349,7 @@ def audit_repository(repo_root: Path) -> list[str]:
 
     yaml_governance_files = [
         repo_root / ".github" / "dependabot.yml",
+        repo_root / ".github" / "labeler.yml",
         *sorted((repo_root / ".github" / "ISSUE_TEMPLATE").glob("*.yml")),
     ]
     for yaml_path in yaml_governance_files:
@@ -383,11 +384,18 @@ def audit_repository(repo_root: Path) -> list[str]:
             if not isinstance(pages_cfg, dict) or pages_cfg.get("build_type") != "workflow":
                 violations.append(".github/repo-settings.json: pages.build_type must be 'workflow'")
             configured_labels = {entry["name"] for entry in settings_data.get("labels", []) if "name" in entry}
-            for label_key in extract_labeler_keys(labeler_path.read_text(encoding="utf-8")):
+            labeler_text = labeler_path.read_text(encoding="utf-8")
+            for label_key in extract_labeler_keys(labeler_text):
                 if label_key not in configured_labels:
                     violations.append(
                         f".github/labeler.yml: label '{label_key}' missing from .github/repo-settings.json"
                     )
+            if (repo_root / "llms-zh.txt").is_file():
+                for required_llms in ("llms.txt", "llms-zh.txt"):
+                    if required_llms not in labeler_text:
+                        violations.append(
+                            f".github/labeler.yml: missing '{required_llms}' under documentation labeler rules"
+                        )
         except json.JSONDecodeError as error:
             violations.append(f".github/repo-settings.json: invalid JSON ({error})")
 

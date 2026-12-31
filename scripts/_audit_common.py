@@ -2,6 +2,17 @@
 from __future__ import annotations
 
 import re
+import sys
+
+
+def configure_utf8_stdio() -> None:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError, AttributeError):
+                pass
 
 WASM_MAGIC = b"\x00asm\x01\x00\x00\x00"
 

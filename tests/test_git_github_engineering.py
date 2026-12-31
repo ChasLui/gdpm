@@ -89,6 +89,26 @@ def test_t61_github_hygiene_and_workflow_lint():
             f"T61 failed to catch pull_request_target: {found}"
         )
 
+        (fixture_root / ".github" / "labeler.yml").write_text(
+            "documentation:\n  - changed-files:\n      - any-glob-to-any-file:\n          - docs/**\n          - llms.txt\n",
+            encoding="utf-8",
+        )
+        (fixture_root / ".github" / "repo-settings.json").write_text(
+            json.dumps(
+                {
+                    "settings": {"homepage": "https://example.com/gdpm"},
+                    "pages": {"build_type": "workflow"},
+                    "labels": [{"name": "documentation"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (fixture_root / "llms-zh.txt").write_text("# 索引\n", encoding="utf-8")
+        hygiene_found = check_github_hygiene.audit_repository(fixture_root)
+        assert any("llms-zh.txt" in item for item in hygiene_found), (
+            f"T61 failed to catch missing llms-zh.txt in labeler.yml: {hygiene_found}"
+        )
+
     print("[PASS] T61: GitHub hygiene audit & negative workflow fixtures")
 
 

@@ -222,7 +222,42 @@ def test_t69_ssot_drift_and_generator_idempotency():
             f"T69 missed orphan doc detection: {nav_violations}"
         )
 
+        import os as _os
         import sync_i18n_docs  # noqa: E402
+
+        ascii_env = _os.environ.copy()
+        ascii_env["PYTHONIOENCODING"] = "ascii:strict"
+        ascii_env["PYTHONUTF8"] = "0"
+        status_proc = subprocess.run(
+            [sys.executable, str(REPO / "scripts" / "sync_i18n_docs.py"), "--status", "--json"],
+            cwd=REPO,
+            env=ascii_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        assert status_proc.returncode == 0, f"T69 ASCII stdio sync_i18n_docs failed: {status_proc.stderr}"
+        assert json.loads(status_proc.stdout).get("ok") is True
+
+        zh_hub_copy = fixture_root / "docs" / "zh-CN" / "README.md"
+        zh_hub_copy.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO / "docs" / "zh-CN" / "README.md", zh_hub_copy)
+        zh_hub_orig = zh_hub_copy.read_text(encoding="utf-8")
+        zh_hub_copy.write_text(zh_hub_orig.replace("| Accepted |", "| Unknown |", 1), encoding="utf-8")
+        unk_violations = check_docs_engineering.check_ssot_drift(fixture_root)
+        assert any("ADR_INDEX contains '| Unknown |'" in item for item in unk_violations), unk_violations
+
+        zh_hub_copy.write_text(
+            zh_hub_orig.replace(
+                "<!-- END:GDPM_GENERATED:DOC_CATALOG -->",
+                "| [AGENTS.md](./AGENTS.md) | 守则 | `0` | `0` |\n<!-- END:GDPM_GENERATED:DOC_CATALOG -->",
+            ),
+            encoding="utf-8",
+        )
+        gov_violations = check_docs_engineering.check_ssot_drift(fixture_root)
+        assert any("DOC_CATALOG leaked root governance doc 'AGENTS.md'" in item for item in gov_violations), gov_violations
+        zh_hub_copy.unlink()
+        zh_hub_copy.parent.rmdir()
 
         with tempfile.TemporaryDirectory(prefix="gdpm_t69_i18n_") as i18n_tmp:
             i18n_root = Path(i18n_tmp)

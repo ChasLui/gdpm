@@ -8,6 +8,7 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+import _audit_common  # noqa: E402
 import sync_i18n_docs  # noqa: E402
 
 BEGIN_MARKER_TEMPLATE = "<!-- BEGIN:GDPM_GENERATED:{name} -->"
@@ -587,6 +588,7 @@ def parse_arguments() -> argparse.Namespace:
 
 
 def main() -> int:
+    _audit_common.configure_utf8_stdio()
     arguments = parse_arguments()
     repo_root = arguments.repo.resolve()
     if arguments.write:

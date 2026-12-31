@@ -163,6 +163,37 @@ def test_t80_pages_verifier_negative_fixtures():
         errors = build_pages_site.verify_built_site(fallback_banner_dir, REPO)
         assert any("source-lang-notice" in item for item in errors), f"T80 missed source-lang-notice: {errors}"
 
+        import re as _re
+
+        article_re = _re.compile(r'(<article class="doc-body">)(.*?)(</article>)', _re.DOTALL)
+        zh_untranslated_dir = Path(tmp) / "zh_untranslated"
+        shutil.copytree(base_dir, zh_untranslated_dir)
+        zh_arch_path = zh_untranslated_dir / "zh-CN" / "docs" / "architecture.html"
+        zh_arch_html = zh_arch_path.read_text(encoding="utf-8")
+        zh_arch_mut, n_sub = article_re.subn(
+            r"\1<p>Pure English prose without Chinese characters inside the translated body.</p>\3",
+            zh_arch_html,
+            count=1,
+        )
+        assert n_sub == 1
+        zh_arch_path.write_text(zh_arch_mut, encoding="utf-8")
+        errors = build_pages_site.verify_built_site(zh_untranslated_dir, REPO)
+        assert any("zh-CN doc body contains only" in item for item in errors), f"T80 missed untranslated zh-CN body: {errors}"
+
+        en_cjk_dir = Path(tmp) / "en_cjk"
+        shutil.copytree(base_dir, en_cjk_dir)
+        en_arch_path = en_cjk_dir / "docs" / "architecture.html"
+        en_arch_html = en_arch_path.read_text(encoding="utf-8")
+        en_arch_mut, n_sub = article_re.subn(
+            r"\1<p>这段英文文档正文中不小心混入了超过二十五个简体中文字符用于验证语言纯度门禁能够拦截。</p>\3",
+            en_arch_html,
+            count=1,
+        )
+        assert n_sub == 1
+        en_arch_path.write_text(en_arch_mut, encoding="utf-8")
+        errors = build_pages_site.verify_built_site(en_cjk_dir, REPO)
+        assert any("EN doc body contains" in item for item in errors), f"T80 missed CJK leak in EN body: {errors}"
+
     print("[PASS] T80: GitHub Pages verifier negative fixtures (links/anchors/.nojekyll/schemas/privacy)")
 
 
