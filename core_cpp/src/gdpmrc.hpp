@@ -19,6 +19,7 @@ struct GdpmRcConfig {
     std::string github_token;
     std::map<std::string, std::string> registry_tokens;
     std::map<std::string, std::string> registry_ca_bundles;
+    std::map<std::string, std::string> registry_urls;
     std::map<std::string, std::string> mirrors;
     long request_timeout_sec = 30;
     int max_retries = 3;
@@ -157,6 +158,7 @@ struct GdpmRcConfig {
             } else if (section == "registry" && !reg_alias.empty()) {
                 if (k == "token" && !v.empty()) registry_tokens[reg_alias] = v;
                 else if (k == "ca_bundle" && !v.empty()) registry_ca_bundles[reg_alias] = v;
+                else if (k == "url" && !v.empty()) registry_urls[reg_alias] = v;
             } else if (section == "mirrors") {
                 if (!k.empty() && k.back() == '/' && !v.empty()) {
                     if (v.back() != '/') v.push_back('/');

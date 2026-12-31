@@ -71,6 +71,8 @@ Godot 引擎自身会解析并消耗诸如 `--headless`、`--fullscreen`、`--pa
 | --- | --- |
 | `--project <dir>` | 指定目标 Godot 项目根目录（默认使用当前工作目录 `res://`） |
 | `--godot-bin <path>` | 显式指定无运行时 CLI/`gdx` 调起引擎时使用的 Godot 4.7.2 可执行文件路径（亦支持 `GDPM_GODOT_BIN` 环境变量） |
+| `--host-godot-version <ver>` | 覆盖用于兼容性筛选与求解的宿主 Godot 版本（默认 `4.7.2`） |
+| `--host-engine-flavor <standard\|mono>` | 覆盖用于兼容性筛选与求解的宿主引擎风味（默认 `standard`） |
 | `--store-dir <path>` | 临时覆盖 `godot.json` 中的 `store_dir` 配置 |
 | `--offline` | 禁止一切网络请求，仅从本地 CAS 与缓存物化 |
 | `--json` | 命令结束时向 `stdout` 输出**单个结构化 JSON 结果对象**（进度日志与警告统一走 `stderr`），失败时附带 `remediation` 自修复建议，便于 CI、Agent 与 `jq` 稳定解析 |
@@ -105,14 +107,14 @@ Godot 引擎自身会解析并消耗诸如 `--headless`、`--fullscreen`、`--pa
 
 | 命令与别名 | 核心职责 | 典型用法与关键选项 |
 | --- | --- | --- |
-| `init` | 在当前 Godot 项目根目录生成标准 `godot.json`、初始化 `.godot_pm/.gdignore`，并可选写出推荐的 `.gitignore`/`.gitattributes` | `gdpm init [--yes] [--template <game\|addon\|tool>]` |
-| `add <spec>` | 将新依赖写入 `godot.json`（支持 `owner/repo[@range]`、`registry:<name>[@range]`、`local:<path>`、`assetlib:<id>`），重新求解并更新 `godot-lock.json` 与物化目录；默认保持 `auto_enable: false` | `gdpm add nathanhoad/godot_dialogue_manager@^3.4.0 --subfolder addons/dialogue_manager`；选项：`--link`、`--subfolder <path>`、`--exact`、`--registry <name>` |
+| `init` | 在当前 Godot 项目根目录生成标准 `godot.json`（默认写入社区静态索引 `registries.default`）、初始化 `.godot_pm/.gdignore`，并可选写出推荐的 `.gitignore`/`.gitattributes` | `gdpm init [--yes] [--template <game\|addon\|tool>] [--no-default-registry]` |
+| `add <spec>` | 将新依赖写入 `godot.json`（支持 `owner/repo[@range]`、`registry:<name>[@range]`、`asset_store:<name>[@range]`、`local:<path>`、`assetlib:<id>`；省略 `@range` 时自动解析注册表最高兼容版本），重新求解并更新 `godot-lock.json` 与物化目录；默认保持 `auto_enable: false` | `gdpm add beehave`；选项：`--link`、`--subfolder <path>`、`--exact`、`--registry <name>` |
 | `remove <pkg>`（别名 `rm`） | 从 `godot.json` 删除依赖声明，执行 `DirAccess.is_link()` 安全卸载，更新 `godot-lock.json`；若该插件此前已启用，则安全清理 `[editor_plugins]` 条目 | `gdpm remove dialogue_manager` |
 | `update [pkg...]`（别名 `up`） | 在 `godot.json` 声明的 SemVer 约束范围内重新解析最新兼容版本，刷新 `godot-lock.json` 并重新物化（含冲突预检） | `gdpm update [dialogue_manager] [--latest] [--dry-run]` |
 | `list`（别名 `ls`） | 展示当前项目已安装的所有依赖、锁定版本、注册表来源、链接类型与插件启用状态 | `gdpm list [--tree] [--json]` |
 | `outdated` | 对比 `godot-lock.json` 与远端注册表最新兼容版及最新主版本，标注 `godot_version` 兼容性 | `gdpm outdated [--json]` |
 | `override <pkg> <ver>` | 在根 `godot.json` 中写入或移除 `overrides` 冲突裁决条目（配合 Agent 自修复与 CLI 裁决工作流） | `gdpm override shared_math 2.1.0 [--remove]` |
-| `search <query>` | 在已配置注册表中按名称或描述检索可用包并支持分页输出 | `--limit <n>`、`--cursor <n>`、`--json` |
+| `search <query>` | 在已配置注册表（缺省回退社区默认索引 `ChasLui/gdpm-registry`）中按名称、标签与描述检索可用包，支持过滤与分页输出 | `--tag <tag>`、`--source <asset_store\|assetlib\|native>`、`--compatible`、`--limit <n>`、`--cursor <n>`、`--json` |
 | `mcp` | 启动内建零依赖 MCP Server（stdio JSON-RPC 2.0，供 IDE / AI Agent 直连，详见 [AI Agent 规范](./agent-integration.md)） | `gdpm mcp [--read-only]` |
 | `schema` | 导出内置权威 JSON Schema（Draft 2020-12）或派生 TypeScript/Python 类型存根（详见 [JSON Schema 规范](./json-schema.md)） | `gdpm schema [--target <name\|all>] --format <jsonschema\|ts\|pyi> [--out <dir>]` |
 | `validate` | 离线校验 `godot.json`、`godot-lock.json` 或静态注册表索引并输出 RFC 6901 JSON Pointer 诊断 | `gdpm validate [files...] [--json]` |

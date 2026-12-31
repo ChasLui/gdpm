@@ -87,6 +87,9 @@ export interface SearchResultItem {
   name: string;
   latest: string;
   description: string;
+  tags?: string[];
+  godot_versions?: string;
+  bridge_source?: string;
 }
 
 export interface SearchData {
@@ -192,9 +195,17 @@ class InspectData(TypedDict, total=False):
     truncated: bool
     next_cursor: Optional[int]
 
+class SearchResultItem(TypedDict, total=False):
+    name: str
+    latest: str
+    description: str
+    tags: List[str]
+    godot_versions: str
+    bridge_source: str
+
 class SearchData(TypedDict):
     query: str
-    results: List[Dict[str, str]]
+    results: List[SearchResultItem]
     total_count: int
     truncated: bool
     next_cursor: Optional[int]

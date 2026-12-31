@@ -1,0 +1,29 @@
+name: Live Registry Smoke
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: registry-smoke
+  cancel-in-progress: true
+
+jobs:
+  live-registry-smoke:
+    name: live-registry-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Linux dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build libcurl4-openssl-dev zlib1g-dev
+      - name: Build gdpm Release binary
+        run: python3 scripts/verify_local.py --build-only
+      - name: Run live gdpm-registry contract smoke check
+        run: python3 scripts/check_live_registry.py --gdpm-bin build/gdpm

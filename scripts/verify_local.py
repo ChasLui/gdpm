@@ -326,15 +326,15 @@ def main():
     run([sys.executable, "tests/test_docs_engineering.py"], env=clean_env, label="Run Release T66-T70")
     run([sys.executable, "tests/test_agent_environment.py"], env=clean_env, label="Run Release T71-T78")
     run([sys.executable, "tests/test_github_pages.py"], env=clean_env, label="Run Release T79-T84")
-    run([sys.executable, "tests/test_hardening.py"], env=clean_env, label="Run Release T85-T92")
+    run([sys.executable, "tests/test_hardening.py"], env=clean_env, label="Run Release T85-T93")
 
     if arguments.skip_asan:
-        print("\nRELEASE VERIFICATION GATES PASSED (Static + Release T1-T92).")
+        print("\nRELEASE VERIFICATION GATES PASSED (Static + Release T1-T93).")
         return
 
     if os.name == "nt":
         print("\n[INFO] Skipping GCC/Clang ASan+UBSan pass on Windows.")
-        print("\nRELEASE VERIFICATION GATES PASSED (Static + Release T1-T92).")
+        print("\nRELEASE VERIFICATION GATES PASSED (Static + Release T1-T93).")
         return
 
     with tempfile.TemporaryDirectory(prefix="gdpm_asan_") as tmp_asan:
@@ -367,9 +367,9 @@ def main():
         run([sys.executable, "tests/test_docs_engineering.py"], env=asan_env, label="Run ASan+UBSan T66-T70")
         run([sys.executable, "tests/test_agent_environment.py"], env=asan_env, label="Run ASan+UBSan T71-T78")
         run([sys.executable, "tests/test_github_pages.py"], env=asan_env, label="Run ASan+UBSan T79-T84")
-        run([sys.executable, "tests/test_hardening.py"], env=asan_env, label="Run ASan+UBSan T85-T92")
+        run([sys.executable, "tests/test_hardening.py"], env=asan_env, label="Run ASan+UBSan T85-T93")
 
-    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T92 + ASan/UBSan T1-T92).")
+    print("\nALL LOCAL VERIFICATION GATES PASSED (Static + Release T1-T93 + ASan/UBSan T1-T93).")
 
 
 if __name__ == "__main__":

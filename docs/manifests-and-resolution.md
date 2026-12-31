@@ -1,6 +1,6 @@
 # 清单规范、确定性锁文件与扁平化依赖解析
 
-> **文档状态**：已落地并经 `T1–T92` 自动化门禁持续验证（权威 Schema 见 `schemas/v1/`）。
+> **文档状态**：已落地并经 `T1–T93` 自动化门禁持续验证（权威 Schema 见 `schemas/v1/`）。
 > **目标引擎**：Godot 4.7.2（一核十一端：C++20 原生内核 + 纯 GDScript 兜底）
 > **图例约定**：本文明确区分 **`[基线]`**（源自方案参考规格的核心约定）与 **`[已确认规范]`**（补全 RFC-01 Schema 与求解器细化并完成评审定稿的工程规范）。
 
@@ -30,7 +30,7 @@
   "store_dir": "",
   "import_method": "auto",
   "registries": {
-    "default": "https://raw.githubusercontent.com/org/gdpm-registry/main/index.json",
+    "default": "https://raw.githubusercontent.com/ChasLui/gdpm-registry/main/index.json",
     "assetlib": "https://godotengine.org/asset-library/api"
   },
   "dependencies": {
@@ -98,7 +98,7 @@
 | `cache_dir` | `string` | 否 | `".godot_pm/cache"` | `[基线]` | 项目局部缓存目录（元数据缓存、临时下载工作区）。初始化时自动写入空 `.gdignore` 以屏蔽编辑器扫描。 |
 | `store_dir` | `string` | 否 | `""` | `[基线]` | 全局内容寻址存储（CAS）路径。留空 `""` 时采用按磁盘卷自动匹配策略（详见 [存储与链接引擎](./storage-and-linking.md)）；显式指定则固定至目标路径（异盘时自动降级为 `copy`）。 |
 | `import_method` | `string` | 否 | `"auto"` | `[基线]` | 从 CAS 物化文件到 `install_root` 的策略枚举：`"auto"`（`clone` -> `hardlink` -> `copy`）、`"clone"`、`"hardlink"`、`"copy"`、`"virtual_link"`。 |
-| `registries` | `object` | 否 | `{}` | `[基线]` | 命名注册表映射表（`alias -> endpoint URL`）。`"default"` 为 `source: "registry"` 时的默认静态索引地址，`"assetlib"` 指向旧版官方 Asset Library API。 |
+| `registries` | `object` | 否 | `{}` | `[基线]` | 命名注册表映射表（`alias -> endpoint URL`）。`"default"` 为 `source: "registry"` 时的默认静态索引地址（`gdpm init` 默认写入社区索引 `https://raw.githubusercontent.com/ChasLui/gdpm-registry/main/index.json`，可用 `--no-default-registry` 置空或经 `GDPM_DEFAULT_REGISTRY` / `.gdpmrc` 覆盖），`"assetlib"` 指向旧版官方 Asset Library API。 |
 | `dependencies` | `object` | 否 | `{}` | `[基线]` | 运行时与核心插件依赖字典，键为安装目录名 `<pkg_id>`（安装至 `<install_root>/<pkg_id>/`），值为依赖描述符对象。 |
 | `dev_dependencies` | `object` | 否 | `{}` | `[已确认规范]` | 开发期/测试期依赖字典（如 GUT 测试框架、静态检查与迁移工具），结构与 `dependencies` 完全一致；安装时与 `dependencies` 共同参与扁平化求解（杜绝全局 `class_name` 冲突），支持通过 `ci-install --production` 或 `export-prepare` 在发布导出时识别与排除。 |
 | `overrides` | `object` | 否 | `{}` | `[基线]` | 冲突裁决表。主项目用于强制指定传递依赖的最终版本或替换来源（见第 4.4 节）。 |
@@ -192,7 +192,7 @@
       "requires_editor": false,
       "resolved_from": {
         "registry": "default",
-        "registry_url": "https://raw.githubusercontent.com/org/gdpm-registry/main/index.json"
+        "registry_url": "https://raw.githubusercontent.com/ChasLui/gdpm-registry/main/index.json"
       },
       "source": "registry",
       "version": "1.2.4"
@@ -262,7 +262,7 @@
       "requires_editor": false,
       "resolved_from": {
         "registry": "default",
-        "registry_url": "https://raw.githubusercontent.com/org/gdpm-registry/main/index.json"
+        "registry_url": "https://raw.githubusercontent.com/ChasLui/gdpm-registry/main/index.json"
       },
       "source": "registry",
       "version": "2.1.0"

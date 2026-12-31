@@ -250,7 +250,12 @@ def test_t83_wasm_playground_assets_and_verifier():
         assert "createSyncAccessHandle" in pg_opfs, "T83 opfs-vfs.js missing createSyncAccessHandle"
         assert "createOpfsVfs" in pg_worker, "T83 worker missing createOpfsVfs integration"
         assert "gdpm_wasm_exec_with_config" in pg_worker, "T83 worker missing gdpm_wasm_exec_with_config call"
+        assert "fetchCommunityRegistry" in pg_worker, "T83 worker missing fetchCommunityRegistry handler"
+        assert "_gdpm_wasm_free(outPtr)" not in pg_worker, "T83 worker.js must not free static WASM result outPtr"
+        assert '"godot-ui": "^2.1.0"' in pg_worker, "T83 worker.js virtual registry dependency must use SemVer string"
         assert "file:///registry/index.json" in pg_js, "T83 playground missing virtual registry URL"
+        assert "community-index.json" in pg_js, "T83 playground missing community registry scenario"
+        assert "preserveBanner" in pg_js, "T83 playground.js must preserve scenario banner during initial auto-exec"
         assert "innerHTML" not in pg_js, "T83 playground.js must not use innerHTML"
         assert "innerHTML" not in pg_opfs, "T83 opfs-vfs.js must not use innerHTML"
 

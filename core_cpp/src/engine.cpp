@@ -271,6 +271,9 @@ int Engine::run_mcp_stdio(const std::string& project_dir, bool read_only) {
 
             JsonValue search_props = JsonValue::object();
             search_props.as_object_mut()["query"] = make_prop("string", "Case-insensitive keyword filter.");
+            search_props.as_object_mut()["tag"] = make_prop("string", "Exact case-insensitive tag filter.");
+            search_props.as_object_mut()["bridge_source"] = make_prop("string", "Filter by bridge_source (asset_store, assetlib, or native).");
+            search_props.as_object_mut()["compatible_only"] = make_prop("boolean", "Only return packages compatible with host Godot version.");
             search_props.as_object_mut()["limit"] = make_prop("integer", "Maximum results to return (default 50).");
             search_props.as_object_mut()["cursor"] = make_prop("integer", "Offset cursor for pagination.");
             search_props.as_object_mut()["registry"] = make_prop("string", "Registry alias from godot.json.");
@@ -488,6 +491,9 @@ int Engine::run_mcp_stdio(const std::string& project_dir, bool read_only) {
             } else if (tname == "gdpm_search") {
                 cmd_req.as_object_mut()["command"] = std::string("search");
                 cmd_req.as_object_mut()["query"] = args.get_string("query", "");
+                if (args.contains("tag")) cmd_req.as_object_mut()["tag"] = args.get_string("tag");
+                if (args.contains("bridge_source")) cmd_req.as_object_mut()["bridge_source"] = args.get_string("bridge_source");
+                if (args.contains("compatible_only")) cmd_req.as_object_mut()["compatible_only"] = args.get_bool("compatible_only", false);
                 if (args.contains("limit")) cmd_req.as_object_mut()["limit"] = args.get_int("limit", 50);
                 if (args.contains("cursor")) cmd_req.as_object_mut()["cursor"] = args.get_int("cursor", 0);
                 if (args.contains("registry")) cmd_req.as_object_mut()["registry"] = args.get_string("registry");

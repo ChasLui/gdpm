@@ -26,8 +26,9 @@ All `warnings`, `error.message`, and `error.context` strings pass through the bu
 - `--fields <csv>`: Project top-level or nested dotted keys from `data` (for example `plan_hash,risk_summary.tool_scripts`). Works identically in CLI, GDScript fallback, and C ABI bindings.
 - `--limit <n>`: Cap `list`/`inspect`, `search`, and `outdated` results (default `50`).
 - `--cursor <n>`: Offset cursor for paginating `list`/`inspect`, `search`, and `outdated` results. Paginated responses include `total_count`, `truncated`, and `next_cursor` (`integer | null`).
-- `--template <game|addon|tool>` & `--write-git-config`: Scaffold project manifests and recommended `.gitignore`/`.gitattributes` rules on `init`.
-- `--exact`: Strip leading `^`/`~` range prefixes when running `add`.
+- `--template <game|addon|tool>`, `--no-default-registry` & `--write-git-config`: Scaffold project manifests (defaulting `registries.default` to `https://raw.githubusercontent.com/ChasLui/gdpm-registry/main/index.json`) and recommended `.gitignore`/`.gitattributes` rules on `init`.
+- `--tag <tag>`, `--source <asset_store|assetlib|native>`, `--compatible`, `--host-godot-version <ver>` & `--host-engine-flavor <standard|mono>`: Filter `search` results and override target engine compatibility checks. Standalone `gdpm search` falls back to the default community registry when `godot.json` is absent.
+- `--exact`: Strip leading `^`/`~` range prefixes when running `add` (omitting `@version` auto-resolves the highest compatible version from the registry; `asset_store:<pkg>` bridges `store_url`).
 - `--quarantine` & `--repair`: Isolate or re-download corrupted CAS blobs during `store verify`.
 - `--check-only` & `--platform <macos|windows|linux>`: Filter `.gdextension` audits during `export-prepare`.
 - `--package <spec>`: Resolve a `bin` entry from a specific package in `gdx`/`dlx` (supports `inline` and `sharded` registries).
@@ -48,7 +49,7 @@ Start via `gdpm mcp --project <dir>` (add `--read-only` for audit sandboxes). Su
 | Tool | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` | Key Inputs |
 | --- | :---: | :---: | :---: | :---: | --- |
 | `gdpm_inspect` | `true` | `false` | `true` | `false` | `limit`, `cursor`, `fields` |
-| `gdpm_search` | `true` | `false` | `true` | `true` | `query`, `limit`, `cursor`, `registry` |
+| `gdpm_search` | `true` | `false` | `true` | `true` | `query`, `tag`, `bridge_source`, `compatible_only`, `limit`, `cursor`, `registry` |
 | `gdpm_outdated` | `true` | `false` | `true` | `true` | `limit`, `cursor`, `offline` |
 | `gdpm_plan` | `true` | `false` | `true` | `true` | `mode` (`install`/`update`/`remove`), `pkg`, `production`, `offline`, `store_dir` |
 | `gdpm_store_status` | `true` | `false` | `true` | `false` | `store_dir` |

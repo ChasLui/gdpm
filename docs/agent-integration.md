@@ -97,7 +97,7 @@ gdpm mcp --project /path/to/godot-project --read-only
 | MCP Tool 名 | 权限注解 | 核心职责 |
 | --- | --- | --- |
 | `gdpm_inspect` | `readOnlyHint: true` | 单次调用返回项目 `godot.json`、锁文件对齐状态、宿主 Godot 版本/`engine_flavor`、已弹出包与 CAS 健康摘要 |
-| `gdpm_search` | `readOnlyHint: true` | 按关键词、`godot_version`、`engine_flavor` 分页检索已配置注册表 |
+| `gdpm_search` | `readOnlyHint: true` | 按关键词、`tag`、`bridge_source`、`compatible_only`（宿主 `godot_version`）分页检索已配置注册表或默认社区索引 |
 | `gdpm_outdated` | `readOnlyHint: true` | 检查可升级的兼容版本与主版本变更 |
 | `gdpm_plan` | `readOnlyHint: true` | 针对 `install`/`update`/`remove` 执行求解、风险文件静态扫描（`@tool`/`EditorPlugin`/`.gdextension`/`executable_paths`）并返回唯一 `plan_hash` |
 | `gdpm_store_status` | `readOnlyHint: true` | 查看同卷 CAS 路径、去重率、活跃项目数与可回收估算 |

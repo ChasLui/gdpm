@@ -550,4 +550,34 @@ std::string sanitize_pkg_slug(const std::string& raw) {
     return slug;
 }
 
+bool is_valid_registry_url_basic(const std::string& url) {
+    size_t body_start = 0;
+    if (url.rfind("https://", 0) == 0) {
+        body_start = 8;
+    } else if (url.rfind("http://", 0) == 0) {
+        body_start = 7;
+    } else if (url.rfind("file://", 0) == 0) {
+        body_start = 7;
+    } else {
+        return false;
+    }
+    if (url.size() <= body_start) return false;
+    for (unsigned char ch : url) {
+        if (ch == '\0' || ch == '@' || std::isspace(ch)) return false;
+    }
+    return true;
+}
+
+std::string resolve_default_registry_url(const GdpmRcConfig& rc) {
+    if (const char* env_reg = std::getenv("GDPM_DEFAULT_REGISTRY"); env_reg && *env_reg) {
+        std::string candidate = GdpmRcConfig::trim(env_reg);
+        if (is_valid_registry_url_basic(candidate)) return candidate;
+    }
+    if (auto it = rc.registry_urls.find("default"); it != rc.registry_urls.end()) {
+        std::string candidate = GdpmRcConfig::trim(it->second);
+        if (is_valid_registry_url_basic(candidate)) return candidate;
+    }
+    return std::string(kDefaultCommunityRegistryUrl);
+}
+
 }

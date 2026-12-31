@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hardening regression suites T85-T92."""
+"""Hardening regression suites T85-T93."""
 import concurrent.futures
 import http.server
 import json
@@ -1171,6 +1171,346 @@ def test_t92_guard_hook_and_hygiene_hardening():
     print("[PASS] T92: agent_guard_hook, pre-commit real-after-dummy secret & embedded schema sync")
 
 
+def test_t93_community_registry_integration():
+    import hashlib
+
+    with tempfile.TemporaryDirectory(prefix="gdpm_t93_") as tmp:
+        tmp_path = Path(tmp)
+        store_dir = tmp_path / "store"
+        reg_dir = tmp_path / "community_reg"
+        reg_dir.mkdir()
+
+        def zip_sha(path: Path) -> str:
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        beehave_293 = reg_dir / "beehave-2.9.3.zip"
+        make_zip(
+            beehave_293,
+            [
+                ("beehave-2.9.3/addons/beehave/plugin.cfg", b'[plugin]\nname="Beehave"\nversion="2.9.3"\n', 0o100644),
+                ("beehave-2.9.3/addons/beehave/beehave.gd", b"extends Node\n", 0o100644),
+            ],
+        )
+        beehave_294 = reg_dir / "beehave-2.9.4.zip"
+        make_zip(
+            beehave_294,
+            [
+                ("beehave-2.9.4/addons/beehave/plugin.cfg", b'[plugin]\nname="Beehave"\nversion="2.9.4"\n', 0o100644),
+                ("beehave-2.9.4/addons/beehave/beehave.gd", b"extends Node\n", 0o100644),
+            ],
+        )
+        limbo_090 = reg_dir / "limbo_console-0.9.0.zip"
+        make_zip(
+            limbo_090,
+            [
+                ("addons/limbo_console/plugin.cfg", b'[plugin]\nname="LimboConsole"\nversion="0.9.0"\n', 0o100644),
+                ("addons/limbo_console/limbo.gd", b"extends Node\n", 0o100644),
+            ],
+        )
+        world_brush_040 = reg_dir / "world_brush-0.4.0.zip"
+        make_zip(
+            world_brush_040,
+            [
+                ("world_brush-0.4.0/addons/world_brush/plugin.cfg", b'[plugin]\nname="WorldBrush"\nversion="0.4.0"\n', 0o100644),
+            ],
+        )
+        bad_sub_100 = reg_dir / "bad_sub-1.0.0.zip"
+        make_zip(
+            bad_sub_100,
+            [("bad_sub-1.0.0/wrong_dir/foo.gd", b"extends Node\n", 0o100644)],
+        )
+
+        reg_base = reg_dir.as_uri()
+        reg_url = f"{reg_base}/index.json"
+        beehave_store_url = "https://store.godotengine.org/asset/bitbrain/beehave/"
+        limbo_store_url = "https://store.godotengine.org/asset/limbonaut/limbo_console/"
+        index_doc = {
+            "index_version": 1,
+            "name": "gdpm-registry-mock",
+            "layout": "inline",
+            "packages": {
+                "beehave": {
+                    "latest": "2.9.3",
+                    "description": "Behavior tree addon for Godot NPCs.",
+                    "godot_versions": ">=4.2.0 <5.0.0",
+                    "tags": ["ai", "gameplay"],
+                    "bridge_source": "asset_store",
+                },
+                "limbo_console": {
+                    "latest": "0.9.0",
+                    "description": "In-game console overlay.",
+                    "godot_versions": ">=4.3.0 <5.0.0",
+                    "tags": ["debug", "editor"],
+                    "bridge_source": "asset_store",
+                },
+                "world_brush": {
+                    "latest": "0.4.0",
+                    "description": "Terrain painting tool.",
+                    "godot_versions": ">=4.7.1 <=4.8.0",
+                    "tags": ["3d", "level-design"],
+                    "bridge_source": "assetlib",
+                },
+                "bad_sub": {
+                    "latest": "1.0.0",
+                    "description": "Archive missing declared subfolder.",
+                    "godot_versions": ">=4.0.0 <5.0.0",
+                    "tags": ["broken"],
+                    "bridge_source": "assetlib",
+                },
+            },
+            "package_details": {
+                "beehave": {
+                    "schema_version": 1,
+                    "name": "beehave",
+                    "description": "Behavior tree addon for Godot NPCs.",
+                    "latest": "2.9.3",
+                    "store_url": beehave_store_url,
+                    "bridge": {"type": "asset_store", "store_url": beehave_store_url},
+                    "versions": {
+                        "2.9.3": {
+                            "download_url": f"{reg_base}/beehave-2.9.3.zip",
+                            "archive_sha256": zip_sha(beehave_293),
+                            "strip_single_root": True,
+                            "subfolder": "addons/beehave",
+                            "godot_version": ">=4.2.0 <5.0.0",
+                        }
+                    },
+                },
+                "limbo_console": {
+                    "schema_version": 1,
+                    "name": "limbo_console",
+                    "description": "In-game console overlay.",
+                    "latest": "0.9.0",
+                    "store_url": limbo_store_url,
+                    "bridge": {"type": "asset_store", "store_url": limbo_store_url},
+                    "versions": {
+                        "0.9.0": {
+                            "download_url": f"{reg_base}/limbo_console-0.9.0.zip",
+                            "archive_sha256": zip_sha(limbo_090),
+                            "strip_single_root": False,
+                            "subfolder": "addons/limbo_console",
+                            "godot_version": ">=4.3.0 <5.0.0",
+                        }
+                    },
+                },
+                "world_brush": {
+                    "schema_version": 1,
+                    "name": "world_brush",
+                    "description": "Terrain painting tool.",
+                    "latest": "0.4.0",
+                    "bridge": {"type": "assetlib", "asset_id": 1001},
+                    "versions": {
+                        "0.4.0": {
+                            "download_url": f"{reg_base}/world_brush-0.4.0.zip",
+                            "archive_sha256": zip_sha(world_brush_040),
+                            "strip_single_root": True,
+                            "subfolder": "addons/world_brush",
+                            "godot_version": ">=4.7.1 <=4.8.0",
+                        }
+                    },
+                },
+                "bad_sub": {
+                    "schema_version": 1,
+                    "name": "bad_sub",
+                    "description": "Archive missing declared subfolder.",
+                    "latest": "1.0.0",
+                    "bridge": {"type": "assetlib", "asset_id": 1002},
+                    "versions": {
+                        "1.0.0": {
+                            "download_url": f"{reg_base}/bad_sub-1.0.0.zip",
+                            "archive_sha256": zip_sha(bad_sub_100),
+                            "strip_single_root": True,
+                            "subfolder": "addons/missing",
+                            "godot_version": ">=4.0.0 <5.0.0",
+                        }
+                    },
+                },
+            },
+        }
+        (reg_dir / "index.json").write_text(json.dumps(index_doc), encoding="utf-8")
+
+        env = os.environ.copy()
+        env["GDPM_DEFAULT_REGISTRY"] = reg_url
+
+        init_def = tmp_path / "init_def"
+        init_def.mkdir()
+        rc, out, _ = run_cli(["init", "--project", str(init_def), "--json"], env=env)
+        assert rc == 0, out
+        assert json.loads((init_def / "godot.json").read_text())["registries"]["default"] == reg_url
+
+        init_empty = tmp_path / "init_empty"
+        init_empty.mkdir()
+        rc, out, _ = run_cli(["init", "--no-default-registry", "--project", str(init_empty), "--json"], env=env)
+        assert rc == 0, out
+        assert json.loads((init_empty / "godot.json").read_text())["registries"] == {}
+
+        standalone = tmp_path / "standalone_dir"
+        standalone.mkdir()
+        rc, out, _ = run_cli(["search", "debug", "--project", str(standalone), "--json"], env=env)
+        assert rc == 0, out
+        dbg_hits = json.loads(out)["data"]["results"]
+        assert [item["name"] for item in dbg_hits] == ["limbo_console"], dbg_hits
+        assert dbg_hits[0]["tags"] == ["debug", "editor"]
+        assert dbg_hits[0]["bridge_source"] == "asset_store"
+        assert dbg_hits[0]["godot_versions"] == ">=4.3.0 <5.0.0"
+
+        rc, out, _ = run_cli(["search", "level-design", "--project", str(standalone), "--json"], env=env)
+        assert rc == 0 and [item["name"] for item in json.loads(out)["data"]["results"]] == ["world_brush"]
+
+        rc, out, _ = run_cli(["search", "", "--tag", "3d", "--project", str(standalone), "--json"], env=env)
+        assert rc == 0 and [item["name"] for item in json.loads(out)["data"]["results"]] == ["world_brush"]
+
+        rc, out, _ = run_cli(["search", "", "--source", "asset_store", "--project", str(standalone), "--json"], env=env)
+        assert rc == 0 and sorted(item["name"] for item in json.loads(out)["data"]["results"]) == ["beehave", "limbo_console"]
+
+        rc, out, _ = run_cli(["search", "", "--source", "assetlib", "--project", str(standalone), "--json"], env=env)
+        assert rc == 0 and sorted(item["name"] for item in json.loads(out)["data"]["results"]) == ["bad_sub", "world_brush"]
+
+        rc, out, _ = run_cli([
+            "search", "", "--compatible", "--host-godot-version", "4.6.0",
+            "--project", str(standalone), "--json",
+        ], env=env)
+        assert rc == 0
+        compat_names = [item["name"] for item in json.loads(out)["data"]["results"]]
+        assert "world_brush" not in compat_names and "beehave" in compat_names and "limbo_console" in compat_names
+
+        rc, out_human, _ = run_cli(["search", "debug", "--project", str(standalone)], env=env)
+        assert rc == 0 and "limbo_console@0.9.0" in out_human and "[asset_store]" in out_human and "tags:debug,editor" in out_human, out_human
+
+        rc, out, _ = run_cli(["add", "beehave", "--project", str(init_def), "--store-dir", str(store_dir), "--json"], env=env)
+        assert rc == 0, out
+        m_after = json.loads((init_def / "godot.json").read_text())
+        assert m_after["dependencies"]["beehave"]["version"] == "^2.9.3"
+        assert (init_def / "addons" / "beehave" / "plugin.cfg").is_file()
+
+        rc, out, _ = run_cli(["add", "limbo_console", "--exact", "--project", str(init_def), "--store-dir", str(store_dir), "--json"], env=env)
+        assert rc == 0, out
+        m_after = json.loads((init_def / "godot.json").read_text())
+        assert m_after["dependencies"]["limbo_console"]["version"] == "0.9.0"
+        assert (init_def / "addons" / "limbo_console" / "plugin.cfg").is_file()
+
+        rc, out, _ = run_cli(["add", "asset_store:beehave", "--dry-run", "--project", str(init_def), "--json"], env=env)
+        assert rc == 0, out
+        add_as = json.loads(out)["data"]
+        assert add_as["source"] == "asset_store" and add_as["version_range"] == "^2.9.3" and add_as["store_url"] == beehave_store_url
+
+        as_proj = tmp_path / "as_proj"
+        as_proj.mkdir()
+        (as_proj / "godot.json").write_text(json.dumps({
+            "name": "as-proj",
+            "version": "0.1.0",
+            "registries": {"default": reg_url},
+            "dependencies": {
+                "beehave": {"source": "asset_store", "store_url": beehave_store_url, "version": "^2.9.3"},
+            },
+        }))
+        rc, out, _ = run_cli(["install", "--project", str(as_proj), "--store-dir", str(store_dir), "--json"], env=env)
+        assert rc == 0, out
+        index_doc["packages"]["beehave"]["latest"] = "2.9.4"
+        index_doc["package_details"]["beehave"]["latest"] = "2.9.4"
+        index_doc["package_details"]["beehave"]["versions"]["2.9.4"] = {
+            "download_url": f"{reg_base}/beehave-2.9.4.zip",
+            "archive_sha256": zip_sha(beehave_294),
+            "strip_single_root": True,
+            "subfolder": "addons/beehave",
+            "godot_version": ">=4.2.0 <5.0.0",
+        }
+        (reg_dir / "index.json").write_text(json.dumps(index_doc), encoding="utf-8")
+        rc, out, _ = run_cli(["outdated", "--project", str(as_proj), "--json"], env=env)
+        assert rc == 0, out
+        outdated_items = json.loads(out)["data"]["outdated"]
+        assert outdated_items == [{"current": "2.9.3", "package": "beehave", "wanted": "2.9.4"}], outdated_items
+
+        bad_proj = tmp_path / "bad_proj"
+        bad_proj.mkdir()
+        (bad_proj / "godot.json").write_text(json.dumps({
+            "name": "bad-proj",
+            "version": "0.1.0",
+            "registries": {"default": reg_url},
+            "dependencies": {"bad_sub": {"source": "registry", "version": "1.0.0"}},
+        }))
+        rc, out, _ = run_cli(["install", "--project", str(bad_proj), "--store-dir", str(store_dir), "--json"], env=env)
+        assert rc == 4 and json.loads(out)["error"]["code"] == "ERR_SCHEMA_INVALID", out
+        assert not (bad_proj / "addons" / "bad_sub").exists()
+
+        mcp_reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "resources/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 3, "method": "prompts/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "gdpm_search",
+                "arguments": {"tag": "3d", "bridge_source": "assetlib", "compatible_only": True},
+            }},
+        ]
+        mcp_proc = subprocess.run(
+            [str(GDPM_BIN), "mcp", "--project", str(standalone), "--read-only"],
+            input="\n".join(json.dumps(r) for r in mcp_reqs) + "\n",
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert mcp_proc.returncode == 0, mcp_proc.stderr
+        mcp_resps = [json.loads(line) for line in mcp_proc.stdout.strip().splitlines() if line.strip()]
+        assert len(mcp_resps[0]["result"]["tools"]) == 5
+        assert len(mcp_resps[1]["result"]["resources"]) == 5
+        assert len(mcp_resps[2]["result"]["prompts"]) == 4
+        mcp_search_env = json.loads(mcp_resps[3]["result"]["content"][0]["text"])
+        assert mcp_search_env["ok"] is True and [x["name"] for x in mcp_search_env["data"]["results"]] == ["world_brush"]
+
+        mcp_full = subprocess.run(
+            [str(GDPM_BIN), "mcp", "--project", str(standalone)],
+            input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}) + "\n",
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert mcp_full.returncode == 0 and len(json.loads(mcp_full.stdout)["result"]["tools"]) == 10
+
+        rc_ts, out_ts, _ = run_cli(["schema", "--format", "ts", "--json"], env=env)
+        ts_txt = json.loads(out_ts)["data"]["content"]
+        assert rc_ts == 0 and "bridge_source?: string;" in ts_txt and "godot_versions?: string;" in ts_txt
+        rc_pyi, out_pyi, _ = run_cli(["schema", "--format", "pyi", "--json"], env=env)
+        pyi_txt = json.loads(out_pyi)["data"]["content"]
+        assert rc_pyi == 0 and "class SearchResultItem" in pyi_txt and "bridge_source: str" in pyi_txt
+
+        godot_bin = shutil.which("godot")
+        if godot_bin:
+            gd_proj = tmp_path / "gd_reg_proj"
+            shutil.copytree(REPO / "addons" / "gdpm", gd_proj / "addons" / "gdpm")
+            (gd_proj / "project.godot").write_text('config_version=5\n[application]\nconfig/name="GdReg"\n')
+            gd_store = tmp_path / "gd_reg_store"
+
+            def run_gd(user_args):
+                proc = subprocess.run(
+                    [godot_bin, "--headless", "--path", str(gd_proj), "--script", "res://addons/gdpm/cli.gd", "--"] + user_args,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                assert "SCRIPT ERROR" not in proc.stderr and "Parse Error" not in proc.stderr, proc.stderr
+                jline = next(line for line in reversed(proc.stdout.splitlines()) if line.strip().startswith("{"))
+                return proc.returncode, json.loads(jline)
+
+            rc_gi, env_gi = run_gd(["init", "--json"])
+            assert rc_gi == 0 and env_gi["ok"] is True
+            assert json.loads((gd_proj / "godot.json").read_text())["registries"]["default"] == reg_url
+            rc_gs, env_gs = run_gd(["search", "--tag", "debug", "--json"])
+            assert rc_gs == 0 and [x["name"] for x in env_gs["data"]["results"]] == ["limbo_console"]
+            rc_ga, env_ga = run_gd(["add", "beehave", "--store-dir", str(gd_store), "--json"])
+            assert rc_ga == 0 and env_ga["ok"] is True
+            assert json.loads((gd_proj / "godot.json").read_text())["dependencies"]["beehave"]["version"] == "^2.9.4"
+            assert (gd_proj / "addons" / "beehave" / "plugin.cfg").is_file()
+            rc_gb, env_gb = run_gd(["add", "bad_sub", "--store-dir", str(gd_store), "--json"])
+            assert rc_gb == 4 and env_gb["error"]["code"] == "ERR_SCHEMA_INVALID"
+            assert not (gd_proj / "addons" / "bad_sub").exists()
+
+    print("[PASS] T93: Community registry defaults, tag/source/compat search, auto-version add, asset_store outdated & empty subfolder guard")
+
+
 def main():
     assert GDPM_BIN.exists(), f"Missing {GDPM_BIN}"
     test_t85_path_traversal_supply_chain_and_redaction()
@@ -1181,7 +1521,8 @@ def main():
     test_t90_gdscript_fallback_hardening()
     test_t91_pages_and_playground_hardening()
     test_t92_guard_hook_and_hygiene_hardening()
-    print("\nALL HARDENING SUITES (T85-T92) PASSED (100%).")
+    test_t93_community_registry_integration()
+    print("\nALL HARDENING SUITES (T85-T93) PASSED (100%).")
 
 
 if __name__ == "__main__":

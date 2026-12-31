@@ -276,8 +276,8 @@ def render_landing_body(ssot: dict[str, object], locale: str = "en") -> str:
     assert isinstance(inv, dict)
     is_zh = locale == "zh-CN"
     surfaces = [
-        ("cli", "原生 CLI" if is_zh else "Native CLI", "零运行时 C++20 单文件二进制" if is_zh else "Zero-runtime C++20 single binary", "bash", "gdpm init --template addon\ngdpm add @godot/ui@^2.1.0 --json\ngdpm install --ci\ngdpm store verify --json"),
-        ("gdx", "gdx 运行器" if is_zh else "gdx Runner", "三级临时工具执行器" if is_zh else "3-tier ephemeral tool execution", "bash", "gdx --version\ngdx @tools/format -- --check addons/my_game"),
+        ("cli", "原生 CLI" if is_zh else "Native CLI", "零运行时 C++20 单文件二进制" if is_zh else "Zero-runtime C++20 single binary", "bash", "gdpm init\ngdpm search --tag 3d --json\ngdpm add beehave --json\ngdpm ci-install\ngdpm store verify --json"),
+        ("gdx", "gdx 运行器" if is_zh else "gdx Runner", "三级临时工具执行器" if is_zh else "3-tier ephemeral tool execution", "bash", "gdx --version\ngdx gdpm-fmt -- --check addons/my_game"),
         ("mcp", "MCP 服务端" if is_zh else "MCP Server", "stdio JSON-RPC 2.0 · 默认 --read-only" if is_zh else "stdio JSON-RPC 2.0 · --read-only default", "bash", "python3 scripts/gdpm_mcp_launcher.py --project . --read-only"),
         ("python", "Python SDK", "基于 7 导出 libgdpm_core C ABI 的 ctypes" if is_zh else "ctypes over 7-export libgdpm_core C ABI", "python", 'from gdpm import GdpmClient\nclient = GdpmClient()\nplan = client.plan_install(".")\nprint(plan)'),
         ("nodejs", "Node.js SDK", "面向原生内核 / CLI 的 ESM 封装" if is_zh else "ESM wrapper over native core / CLI", "ts", 'import { GdpmClient } from "./bindings/nodejs/index.mjs";\nconst client = new GdpmClient();\nconst result = await client.validateMany(["godot.json"]);'),

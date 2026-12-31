@@ -203,4 +203,4 @@ flowchart LR
 
 ### 工程实现与验收状态
 
-上述 8 项 RFC 已合入代码库与文档，并通过 `python3 scripts/verify_local.py`（静态审计、Release `T1–T92` 与 ASan/UBSan `T1–T92`）校验。
+上述 8 项 RFC 已合入代码库与文档，并通过 `python3 scripts/verify_local.py`（静态审计、Release `T1–T93` 与 ASan/UBSan `T1–T93`）校验。

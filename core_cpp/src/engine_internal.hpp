@@ -10,6 +10,10 @@
 
 namespace gdpm {
 
+struct GdpmRcConfig;
+
+inline constexpr const char* kDefaultCommunityRegistryUrl = "https://raw.githubusercontent.com/ChasLui/gdpm-registry/main/index.json";
+
 struct RequestContext {
     const JsonValue& req;
     std::string cmd;
@@ -101,6 +105,7 @@ void apply_pagination_array(
     int64_t cursor
 );
 std::string sanitize_pkg_slug(const std::string& raw);
+std::string resolve_default_registry_url(const GdpmRcConfig& rc);
 std::string build_ts_types();
 std::string build_pyi_types();
 

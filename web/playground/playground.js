@@ -56,6 +56,9 @@
       sc_cas_integrity: "CAS Integrity & Tamper Detection",
       sc_gdx_ephemeral: "gdx Ephemeral Tool Gate",
       sc_stub_codegen: "Schema & Stub Codegen (TS / PYI)",
+      sc_community_registry: "Community Registry (Live CORS Fetch)",
+      communityLoaded: "Loaded {count} packages from ChasLui/gdpm-registry into /registry/community-index.json.",
+      communityOffline: "Could not fetch live community registry ({msg}). Offline virtual scenarios remain available.",
     },
     "zh-CN": {
       wasmReady: "WASM 就绪 · v{v} (ABI v{abi})",
@@ -110,6 +113,9 @@
       sc_cas_integrity: "CAS 完整性与篡改检测",
       sc_gdx_ephemeral: "gdx 临时工具安全门禁",
       sc_stub_codegen: "Schema 与类型存根生成（TS / PYI）",
+      sc_community_registry: "社区注册表（实时 CORS 拉取）",
+      communityLoaded: "已从 ChasLui/gdpm-registry 载入 {count} 个包至 /registry/community-index.json。",
+      communityOffline: "无法拉取在线社区注册表（{msg}），离线虚拟场景仍可正常使用。",
     },
   };
   function tr(key, vars) {
@@ -237,6 +243,35 @@
       quickCmds: ["gdpm schema --format ts", "gdpm schema --format pyi", "gdpm schema --target mcp-plan"],
       files: {
         "/workspace/godot.json": JSON.stringify(BASE_MANIFEST, null, 2) + "\n",
+      },
+    },
+    {
+      id: "community-registry",
+      label: tr("sc_community_registry"),
+      requiresCommunityIndex: true,
+      hostGodot: "4.7.2",
+      hostFlavor: "standard",
+      command: "gdpm search --tag 3d --limit 10",
+      quickCmds: [
+        "gdpm validate /registry/community-index.json --schema registry-index",
+        "gdpm search --tag 3d --limit 10",
+        "gdpm search --source asset_store --limit 10",
+        "gdpm search state",
+        "gdpm plan --dry-run",
+      ],
+      files: {
+        "/workspace/godot.json": JSON.stringify(
+          {
+            ...BASE_MANIFEST,
+            registries: { default: "file:///registry/community-index.json" },
+            dependencies: {
+              beehave: { source: "registry", version: "^2.9.0" },
+              debug_menu: { source: "registry", version: "^1.3.0" },
+            },
+          },
+          null,
+          2
+        ) + "\n",
       },
     },
   ];
@@ -528,6 +563,10 @@
       "--registry": "registry",
       "--subfolder": "subfolder",
       "--local": "local",
+      "--tag": "tag",
+      "--source": "source",
+      "--host-godot-version": "host_godot_version",
+      "--host-engine-flavor": "host_engine_flavor",
     };
     const intFlags = {
       "--limit": "limit",
@@ -555,6 +594,8 @@
       "--dev": "dev",
       "--link": "link",
       "--exact": "exact",
+      "--compatible": "compatible",
+      "--no-default-registry": "no_default_registry",
     };
 
     for (; idx < tokens.length; idx += 1) {
@@ -948,8 +989,8 @@
     return null;
   }
 
-  async function executeCurrentCore() {
-    hideBanner();
+  async function executeCurrentCore(opts) {
+    if (!opts || !opts.preserveBanner) hideBanner();
     await saveActiveEditorIfDirty();
     let req;
     let label;
@@ -1001,6 +1042,14 @@
     hostFlavorSelect.value = ALLOWED_FLAVORS.has(scenario.hostFlavor) ? scenario.hostFlavor : "standard";
     cmdInput.value = scenario.command;
     renderQuickCommands(scenario.quickCmds);
+    if (scenario.requiresCommunityIndex) {
+      try {
+        const fetched = await rpc("fetchCommunityRegistry");
+        showBanner(tr("communityLoaded", { count: fetched.packageCount }), "warn");
+      } catch (err) {
+        showBanner(tr("communityOffline", { msg: err && err.message ? err.message : String(err) }), "warn");
+      }
+    }
     const filesToLoad = overrideFiles || scenario.files;
     const res = await rpc("loadScenario", { files: filesToLoad });
     renderFileTree(res.files);
@@ -1083,8 +1132,20 @@
           showBanner(tr("restoredOpfs"), "warn");
           await openFile("/workspace/godot.json", info.files);
         } else {
+          let keepBanner = false;
+          if (currentScenario.requiresCommunityIndex) {
+            keepBanner = true;
+            try {
+              const fetched = await rpc("fetchCommunityRegistry");
+              showBanner(tr("communityLoaded", { count: fetched.packageCount }), "warn");
+              renderFileTree(fetched.files);
+              updateVfsStatus(fetched.vfs);
+            } catch (err) {
+              showBanner(tr("communityOffline", { msg: err && err.message ? err.message : String(err) }), "warn");
+            }
+          }
           await openFile(Object.keys(initialFiles)[0] || "/workspace/godot.json", info.files);
-          await executeCurrentCore();
+          await executeCurrentCore({ preserveBanner: keepBanner });
         }
       } finally {
         busy = false;
@@ -1125,7 +1186,7 @@
       const matched = SCENARIOS.find((item) => item.id === requestedId) || SCENARIOS[0];
       try {
         await applyScenario(matched);
-        await executeCurrentCore();
+        await executeCurrentCore({ preserveBanner: Boolean(matched.requiresCommunityIndex) });
       } catch (err) {
         scenarioSelect.value = currentScenario.id;
         throw err;
@@ -1279,7 +1340,7 @@
     runExclusive(async () => {
       hideBanner();
       await applyScenario(currentScenario);
-      await executeCurrentCore();
+      await executeCurrentCore({ preserveBanner: Boolean(currentScenario.requiresCommunityIndex) });
     });
   });
 

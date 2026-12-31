@@ -11,9 +11,16 @@ const GdxRunnerScript := preload("res://addons/gdpm/core/gdx_runner.gd")
 const ResolverScript := preload("res://addons/gdpm/core/resolver.gd")
 const RegistryAdapterScript := preload("res://addons/gdpm/registries/registry_adapter.gd")
 const EditorBridgeScript := preload("res://addons/gdpm/core/editor_bridge.gd")
+const DEFAULT_COMMUNITY_REGISTRY_URL := "https://raw.githubusercontent.com/ChasLui/gdpm-registry/main/index.json"
 
 func _initialize() -> void:
 	call_deferred("_run_async")
+
+func _default_registry_url() -> String:
+	var env_reg := OS.get_environment("GDPM_DEFAULT_REGISTRY").strip_edges()
+	if not env_reg.is_empty():
+		return env_reg
+	return DEFAULT_COMMUNITY_REGISTRY_URL
 
 func _resolve_store_dir(manifest: Dictionary, override_dir: String) -> String:
 	if not override_dir.is_empty():
@@ -58,11 +65,17 @@ func _parse_nonneg_int(raw: String) -> int:
 			return -1
 	return int(raw)
 
-func _host_godot_version() -> String:
+func _host_godot_version(opts: Dictionary = {}) -> String:
+	var override_ver := str(opts.get("host_godot_version", "")).strip_edges()
+	if not override_ver.is_empty():
+		return override_ver
 	var info := Engine.get_version_info()
 	return "%d.%d.%d" % [int(info.get("major", 4)), int(info.get("minor", 7)), int(info.get("patch", 0))]
 
-func _host_engine_flavor(_manifest: Dictionary) -> String:
+func _host_engine_flavor(_manifest: Dictionary, opts: Dictionary = {}) -> String:
+	var override_flavor := str(opts.get("host_engine_flavor", "")).strip_edges()
+	if not override_flavor.is_empty():
+		return override_flavor
 	return "mono" if OS.has_feature("dotnet") else "standard"
 
 func _collect_files_recursive(dir_path: String, out_files: Array[String]) -> void:
@@ -224,7 +237,7 @@ func _install_local_pkg(project_root: String, install_root: String, pkg_id: Stri
 		return cp_res
 	return InstallerScript.atomic_swap_package(project_root, install_root, pkg_id, staging)
 
-func _cmd_install(project_root: String, store_override: String, is_ci: bool, offline: bool, dry_run: bool, production: bool) -> RefCounted:
+func _cmd_install(project_root: String, store_override: String, is_ci: bool, offline: bool, dry_run: bool, production: bool, host_opts: Dictionary = {}) -> RefCounted:
 	var mres := ManifestScript.load_from_file(project_root.path_join("godot.json"))
 	if not mres.ok:
 		return mres
@@ -275,8 +288,8 @@ func _cmd_install(project_root: String, store_override: String, is_ci: bool, off
 	var installed_count: int = 0
 	var cas_hits: int = 0
 	var downloaded_count: int = 0
-	var host_ver := _host_godot_version()
-	var host_flavor := _host_engine_flavor(manifest)
+	var host_ver := _host_godot_version(host_opts)
+	var host_flavor := _host_engine_flavor(manifest, host_opts)
 	var locked_pkgs_map: Dictionary = lock_res.value.get("packages", {}) if lock_res.ok else {}
 
 	if offline:
@@ -460,6 +473,9 @@ func _cmd_init(opts: Dictionary) -> RefCounted:
 	if not opts["force"] and FileAccess.file_exists(manifest_path):
 		return ResultScript.fail("ERR_USER_REJECTED", 5, "godot.json already exists; pass --force to overwrite")
 	CasStoreScript.ensure_gdignore(project_root.path_join(".godot_pm"))
+	var registries: Dictionary = {}
+	if not bool(opts["no_default_registry"]):
+		registries["default"] = _default_registry_url()
 	var init_doc := {
 		"$schema": "./.godot_pm/schemas/godot.schema.json",
 		"name": "my-godot-game",
@@ -471,7 +487,7 @@ func _cmd_init(opts: Dictionary) -> RefCounted:
 		"cache_dir": ".godot_pm/cache",
 		"store_dir": "",
 		"import_method": "auto",
-		"registries": {},
+		"registries": registries,
 		"dependencies": {},
 		"dev_dependencies": {},
 		"overrides": {},
@@ -523,12 +539,17 @@ func _cmd_add(opts: Dictionary) -> RefCounted:
 	if pos.size() < 2:
 		return ResultScript.fail("ERR_INVALID_ARGS", 2, "Usage: add <pkg>[@range] [--dev] [--local <path>]")
 	var spec_raw := str(pos[1])
+	var local_path: String = opts["local_path"]
+	if local_path.is_empty() and spec_raw.begins_with("registry:"):
+		spec_raw = spec_raw.substr(9)
 	var pkg_id := spec_raw
 	var ver_range := "^1.0.0"
+	var version_omitted := true
 	var at_pos := spec_raw.find("@")
 	if at_pos != -1:
 		pkg_id = spec_raw.substr(0, at_pos)
 		ver_range = spec_raw.substr(at_pos + 1)
+		version_omitted = false
 	if not ManifestScript.is_valid_pkg_id(pkg_id):
 		return ResultScript.fail("ERR_INVALID_ARGS", 2, "Invalid package id: " + pkg_id)
 	var project_root: String = opts["project_root"]
@@ -536,8 +557,32 @@ func _cmd_add(opts: Dictionary) -> RefCounted:
 	var mres := ManifestScript.load_from_file(mpath)
 	if not mres.ok:
 		return mres
+	var manifest: Dictionary = mres.value
+	if local_path.is_empty():
+		if version_omitted:
+			var reg_url := str(manifest.get("registries", {}).get("default", ""))
+			if reg_url.is_empty():
+				return ResultScript.fail("ERR_MANIFEST_INVALID", 2, "Unknown registry alias: default")
+			var meta_res := _load_registry_pkg_meta(reg_url, pkg_id)
+			if not meta_res.ok:
+				return meta_res
+			var pkg_meta: Dictionary = meta_res.value
+			var versions_dict: Dictionary = pkg_meta.get("versions", {}) if typeof(pkg_meta.get("versions", {})) == TYPE_DICTIONARY else {}
+			var any_constraints: Array[String] = ["*"]
+			var sel_res := ResolverScript.select_best_version(
+				versions_dict,
+				any_constraints,
+				_host_godot_version(opts),
+				_host_engine_flavor(manifest, opts),
+				""
+			)
+			if not sel_res.ok:
+				return sel_res
+			var best_ver := str(sel_res.value["version"])
+			ver_range = best_ver if bool(opts["exact"]) else ("^" + best_ver)
+		elif bool(opts["exact"]) and (ver_range.begins_with("^") or ver_range.begins_with("~")):
+			ver_range = ver_range.substr(1)
 	var target_field := "dev_dependencies" if opts["is_dev"] else "dependencies"
-	var local_path: String = opts["local_path"]
 	if opts["dry_run"]:
 		return ResultScript.success({
 			"dry_run": true,
@@ -548,7 +593,6 @@ func _cmd_add(opts: Dictionary) -> RefCounted:
 			"source": "registry" if local_path.is_empty() else "local",
 		})
 	var old_raw := FileAccess.get_file_as_string(mpath)
-	var manifest: Dictionary = mres.value
 	if not manifest.has(target_field) or typeof(manifest[target_field]) != TYPE_DICTIONARY:
 		manifest[target_field] = {}
 	if not local_path.is_empty():
@@ -558,7 +602,7 @@ func _cmd_add(opts: Dictionary) -> RefCounted:
 	var wres := _write_json_atomic(mpath, manifest)
 	if not wres.ok:
 		return wres
-	var ires := _cmd_install(project_root, opts["store_override"], false, opts["offline"], false, opts["production"])
+	var ires := _cmd_install(project_root, opts["store_override"], false, opts["offline"], false, opts["production"], opts)
 	if not ires.ok:
 		var rb := FileAccess.open(mpath, FileAccess.WRITE)
 		if rb != null:
@@ -631,10 +675,21 @@ func _cmd_eject(opts: Dictionary) -> RefCounted:
 func _cmd_search(opts: Dictionary) -> RefCounted:
 	var pos: Array = opts["positionals"]
 	var query := (str(pos[1]) if pos.size() > 1 else "").to_lower()
-	var mres := ManifestScript.load_from_file(str(opts["project_root"]).path_join("godot.json"))
-	if not mres.ok:
-		return mres
-	var reg_url := str(mres.value.get("registries", {}).get("default", ""))
+	var tag_filter := str(opts["tag_filter"]).to_lower()
+	var source_filter := str(opts["source_filter"]).to_lower()
+	var compatible_only := bool(opts["compatible_only"])
+	var host_ver := _host_godot_version(opts)
+	var manifest_path := str(opts["project_root"]).path_join("godot.json")
+	var reg_url := ""
+	if FileAccess.file_exists(manifest_path):
+		var mres := ManifestScript.load_from_file(manifest_path)
+		if not mres.ok:
+			return mres
+		var regs = mres.value.get("registries", {})
+		if typeof(regs) == TYPE_DICTIONARY:
+			reg_url = str(regs.get("default", ""))
+	if reg_url.is_empty():
+		reg_url = _default_registry_url()
 	if not reg_url.begins_with("file://"):
 		return ResultScript.fail("ERR_UNSUPPORTED_OPERATION", 4, "Fallback search only handles file:// registries")
 	var idx_path := _file_url_to_path(reg_url)
@@ -642,14 +697,77 @@ func _cmd_search(opts: Dictionary) -> RefCounted:
 		return ResultScript.fail("ERR_REGISTRY_NOT_FOUND", 4, "Registry index not found")
 	var idx_doc = JSON.parse_string(FileAccess.get_file_as_string(idx_path))
 	var pkgs_idx: Dictionary = idx_doc.get("packages", {}) if typeof(idx_doc) == TYPE_DICTIONARY else {}
+	var scored: Array = []
+	for raw_pname in pkgs_idx.keys():
+		var pname := str(raw_pname)
+		var pinfo_raw = pkgs_idx[raw_pname]
+		if typeof(pinfo_raw) != TYPE_DICTIONARY:
+			continue
+		var pinfo: Dictionary = pinfo_raw
+		var desc := str(pinfo.get("description", ""))
+		var godot_versions := str(pinfo.get("godot_versions", ""))
+		var bridge_source := str(pinfo.get("bridge_source", ""))
+		var tags_raw = pinfo.get("tags", null)
+		var has_tags_arr: bool = typeof(tags_raw) == TYPE_ARRAY
+		var tags_low: Array[String] = []
+		if has_tags_arr:
+			for tv in tags_raw:
+				if typeof(tv) == TYPE_STRING:
+					tags_low.append(str(tv).to_lower())
+		if not tag_filter.is_empty() and not tags_low.has(tag_filter):
+			continue
+		if not source_filter.is_empty():
+			if source_filter == "native":
+				if not bridge_source.is_empty():
+					continue
+			elif bridge_source.to_lower() != source_filter:
+				continue
+		if compatible_only and not godot_versions.is_empty():
+			if not SemVerScript.satisfies(host_ver, godot_versions):
+				continue
+		var rank := -1
+		if query.is_empty():
+			rank = 0
+		else:
+			var pname_low := pname.to_lower()
+			var desc_low := desc.to_lower()
+			if pname_low == query:
+				rank = 0
+			elif pname_low.begins_with(query):
+				rank = 1
+			elif pname_low.find(query) != -1:
+				rank = 2
+			else:
+				for tl in tags_low:
+					if tl == query:
+						rank = 3
+						break
+					if tl.find(query) != -1 and rank < 0:
+						rank = 4
+				if rank < 0 and desc_low.find(query) != -1:
+					rank = 5
+		if rank < 0:
+			continue
+		var item: Dictionary = {
+			"name": pname,
+			"latest": str(pinfo.get("latest", "")),
+			"description": desc,
+		}
+		if has_tags_arr:
+			item["tags"] = tags_raw
+		if not godot_versions.is_empty():
+			item["godot_versions"] = godot_versions
+		if not bridge_source.is_empty():
+			item["bridge_source"] = bridge_source
+		scored.append({"rank": rank, "name": pname, "item": item})
+	scored.sort_custom(func(a, b):
+		if a["rank"] != b["rank"]:
+			return a["rank"] < b["rank"]
+		return a["name"] < b["name"]
+	)
 	var matches: Array = []
-	var sorted_names := pkgs_idx.keys()
-	sorted_names.sort()
-	for pname in sorted_names:
-		var pinfo: Dictionary = pkgs_idx[pname]
-		var hay := (str(pname) + " " + str(pinfo.get("description", ""))).to_lower()
-		if query.is_empty() or hay.find(query) != -1:
-			matches.append({"name": str(pname), "latest": str(pinfo.get("latest", "")), "description": str(pinfo.get("description", ""))})
+	for entry in scored:
+		matches.append(entry["item"])
 	var total := matches.size()
 	var start_idx := mini(maxi(0, opts["cursor"]), total)
 	var end_idx := mini(start_idx + maxi(0, opts["limit"]), total)
@@ -922,6 +1040,9 @@ func _parse_args(args: PackedStringArray) -> Dictionary:
 		"use_link": false,
 		"remove_flag": false,
 		"strict": false,
+		"exact": false,
+		"no_default_registry": false,
+		"compatible_only": false,
 		"has_pagination": false,
 		"limit": 50,
 		"cursor": 0,
@@ -931,6 +1052,10 @@ func _parse_args(args: PackedStringArray) -> Dictionary:
 		"fields_csv": "",
 		"local_path": "",
 		"out_dir": "",
+		"tag_filter": "",
+		"source_filter": "",
+		"host_godot_version": "",
+		"host_engine_flavor": "",
 		"positionals": [],
 		"error": "",
 	}
@@ -973,7 +1098,13 @@ func _parse_args(args: PackedStringArray) -> Dictionary:
 			opts["remove_flag"] = true
 		elif flag_name == "--strict":
 			opts["strict"] = true
-		elif flag_name in ["--project", "--store-dir", "--fields", "--local", "--out", "--limit", "--cursor", "--max-age"]:
+		elif flag_name == "--exact":
+			opts["exact"] = true
+		elif flag_name == "--no-default-registry":
+			opts["no_default_registry"] = true
+		elif flag_name == "--compatible":
+			opts["compatible_only"] = true
+		elif flag_name in ["--project", "--store-dir", "--fields", "--local", "--out", "--tag", "--source", "--host-godot-version", "--host-engine-flavor", "--limit", "--cursor", "--max-age"]:
 			var val := eq_val
 			if not has_eq:
 				if idx + 1 >= args.size():
@@ -991,6 +1122,14 @@ func _parse_args(args: PackedStringArray) -> Dictionary:
 				opts["local_path"] = val
 			elif flag_name == "--out":
 				opts["out_dir"] = val
+			elif flag_name == "--tag":
+				opts["tag_filter"] = val
+			elif flag_name == "--source":
+				opts["source_filter"] = val
+			elif flag_name == "--host-godot-version":
+				opts["host_godot_version"] = val
+			elif flag_name == "--host-engine-flavor":
+				opts["host_engine_flavor"] = val
 			else:
 				var parsed_int := _parse_nonneg_int(val)
 				if parsed_int < 0:
@@ -1033,11 +1172,11 @@ func _run_async() -> void:
 			"list", "inspect":
 				res = _cmd_list(opts)
 			"plan":
-				res = _cmd_install(opts["project_root"], opts["store_override"], false, opts["offline"], true, opts["production"])
+				res = _cmd_install(opts["project_root"], opts["store_override"], false, opts["offline"], true, opts["production"], opts)
 			"install", "i":
-				res = _cmd_install(opts["project_root"], opts["store_override"], false, opts["offline"], opts["dry_run"], opts["production"])
+				res = _cmd_install(opts["project_root"], opts["store_override"], false, opts["offline"], opts["dry_run"], opts["production"], opts)
 			"ci-install", "ci":
-				res = _cmd_install(opts["project_root"], opts["store_override"], true, opts["offline"], opts["dry_run"], opts["production"])
+				res = _cmd_install(opts["project_root"], opts["store_override"], true, opts["offline"], opts["dry_run"], opts["production"], opts)
 			"add":
 				res = _cmd_add(opts)
 			"override":

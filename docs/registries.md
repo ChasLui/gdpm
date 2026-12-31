@@ -1,6 +1,6 @@
 # 多注册表适配器与网络可靠性设计
 
-> **文档状态**：已落地并经 `T1–T92` 自动化门禁持续验证（权威 Schema 见 `schemas/v1/`）。
+> **文档状态**：已落地并经 `T1–T93` 自动化门禁持续验证（权威 Schema 见 `schemas/v1/`）。
 > **目标引擎**：Godot 4.7.2（内置 `HTTPRequest`、`TLSOptions`、`ZIPReader`）
 > **图例约定**：本文明确区分 **`[基线]`**（源自方案参考规格的架构与选型结论）与 **`[已确认规范]`**（补全 RFC-01 索引 Schema 与 RFC-03 认证/重定向/限流/重试规范的评审定稿）。
 
@@ -190,6 +190,15 @@
 #### 索引仓库维护自动化建议 `[已确认规范]`
 
 团队或社区维护索引仓库时，可通过 GitHub Actions 在插件发布新 Release 时自动拉取归档、计算 SHA-256、提取并校验其 `godot.json`、生成分片 JSON 与根 `index.json` 并推送至 `main` 分支或 GitHub Pages，无需自建数据库或后端服务。
+
+#### 官方社区静态索引与默认源覆盖 `[已确认规范]`
+
+`gdpm` 默认对接精选社区静态索引 `https://raw.githubusercontent.com/ChasLui/gdpm-registry/main/index.json`（`layout: "inline"`，同时收录并桥接官方 `asset_store` 与旧版 `assetlib` 高质量插件，全量含 `archive_sha256`、`subfolder`、`godot_version` 与 `tags`）。
+
+- `gdpm init` 默认在 `godot.json` 写入 `registries.default`；传递 `--no-default-registry` 可生成空 `registries: {}`。
+- 只读 `gdpm search` 在当前目录缺少 `godot.json` 或未配置 `registries.default` 时回退查询默认源；`install` / `plan` / `update` 仍严格遵循 `godot.json` 显式声明的 `registries`。
+- 企业内网或自定义镜像可通过环境变量 `GDPM_DEFAULT_REGISTRY` 或 `.gdpmrc` 中 `[registry "default"]` 的 `url = "..."` 覆盖默认源。
+- 仓库提供独立的定时巡检工作流 `.github/workflows/registry-smoke.yml`（调用 `scripts/check_live_registry.py`），不阻塞离线确定性 PR CI。
 
 ---
 

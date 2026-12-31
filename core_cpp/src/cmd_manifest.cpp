@@ -61,6 +61,9 @@ CommandResult cmd_init(const RequestContext& ctx) {
         if (name.empty()) name = "my-godot-game";
     }
     bool write_git_config = ctx.req.get_bool("write_git_config", false);
+    bool no_default_registry = ctx.req.get_bool("no_default_registry", false);
+    GdpmRcConfig rc = GdpmRcConfig::load(ctx.project_root);
+    std::string default_reg = no_default_registry ? "" : resolve_default_registry_url(rc);
     if (ctx.dry_run) {
         JsonValue d = JsonValue::object();
         d.as_object_mut()["dry_run"] = true;
@@ -68,6 +71,7 @@ CommandResult cmd_init(const RequestContext& ctx) {
         d.as_object_mut()["template"] = template_kind;
         d.as_object_mut()["manifest"] = (ctx.project_root / "godot.json").string();
         d.as_object_mut()["write_git_config"] = write_git_config;
+        d.as_object_mut()["default_registry"] = default_reg;
         return CommandResult::success(ctx.cmd, std::move(d));
     }
     ScopedFileLock lock;
@@ -88,7 +92,11 @@ CommandResult cmd_init(const RequestContext& ctx) {
     mo["cache_dir"] = std::string(".godot_pm/cache");
     mo["store_dir"] = std::string("");
     mo["import_method"] = std::string("auto");
-    mo["registries"] = JsonValue::object();
+    JsonValue regs = JsonValue::object();
+    if (!default_reg.empty()) {
+        regs.as_object_mut()["default"] = default_reg;
+    }
+    mo["registries"] = std::move(regs);
     mo["dependencies"] = JsonValue::object();
     mo["dev_dependencies"] = JsonValue::object();
     mo["overrides"] = JsonValue::object();
@@ -278,30 +286,51 @@ CommandResult cmd_override(const RequestContext& ctx) {
 
 CommandResult cmd_search(const RequestContext& ctx) {
     std::string query = to_lower_ascii(ctx.req.get_string("query", ""));
+    std::string tag_filter = to_lower_ascii(ctx.req.get_string("tag", ""));
+    std::string source_filter = to_lower_ascii(ctx.req.get_string("source", ctx.req.get_string("bridge_source", "")));
+    bool compatible_only = ctx.req.get_bool("compatible", ctx.req.get_bool("compatible_only", false));
     int64_t limit = std::max<int64_t>(0, ctx.req.get_int("limit", 50));
     int64_t cursor = std::max<int64_t>(0, ctx.req.get_int("cursor", 0));
-    std::string alias = ctx.req.get_string("registry", "default");
-    JsonValue manifest;
-    std::string err;
-    if (!load_and_parse_json_file(ctx.project_root / "godot.json", manifest, err)) {
-        return CommandResult::fail(ctx.cmd, 2, "ERR_MANIFEST_INVALID", err);
+    bool explicit_registry = ctx.req.contains("registry") && !ctx.req.get_string("registry").empty();
+    std::string alias = explicit_registry ? ctx.req.get_string("registry") : "default";
+    GdpmRcConfig rc = GdpmRcConfig::load(ctx.project_root);
+    fs::path manifest_path = ctx.project_root / "godot.json";
+    std::error_code mec;
+    bool has_manifest = fs::exists(manifest_path, mec);
+    std::string reg_url;
+    if (has_manifest) {
+        JsonValue manifest;
+        std::string err;
+        if (!load_and_parse_json_file(manifest_path, manifest, err)) {
+            return CommandResult::fail(ctx.cmd, 2, "ERR_MANIFEST_INVALID", err);
+        }
+        if (!manifest.is_object()) {
+            return CommandResult::fail(ctx.cmd, 2, "ERR_MANIFEST_INVALID", "godot.json root must be an object");
+        }
+        if (manifest.contains("registries") && manifest.at_or_null("registries").is_object() &&
+            manifest.at_or_null("registries").contains(alias)) {
+            reg_url = manifest.at_or_null("registries").get_string(alias);
+        }
     }
-    if (!manifest.is_object() || !manifest.contains("registries") || !manifest.at_or_null("registries").is_object() ||
-        !manifest.at_or_null("registries").contains(alias)) {
-        return CommandResult::fail(ctx.cmd, 2, "ERR_MANIFEST_INVALID", "Unknown registry alias: " + alias);
+    if (reg_url.empty()) {
+        if (!explicit_registry) {
+            reg_url = resolve_default_registry_url(rc);
+        } else if (auto rit = rc.registry_urls.find(alias); rit != rc.registry_urls.end()) {
+            reg_url = rit->second;
+        } else {
+            return CommandResult::fail(ctx.cmd, 2, "ERR_MANIFEST_INVALID", "Unknown registry alias: " + alias);
+        }
     }
-    std::string reg_url = manifest.at_or_null("registries").get_string(alias);
     if (ctx.offline && extract_scheme_lower(reg_url) != "file") {
         return CommandResult::fail(ctx.cmd, 4, "ERR_NETWORK_TIMEOUT",
             "Offline mode enabled; cannot query remote registry: " + reg_url);
     }
-    GdpmRcConfig rc = GdpmRcConfig::load(ctx.project_root);
     std::map<std::string, std::string> shdrs = {{"Accept", "application/json"}};
     if (auto it = rc.registry_tokens.find(alias); it != rc.registry_tokens.end() && !it->second.empty()) {
         shdrs["Authorization"] = "Bearer " + it->second;
     }
     std::string ca_b = rc.registry_ca_bundles.count(alias) ? rc.registry_ca_bundles[alias] : "";
-    std::string http_cache = ctx.offline ? "" : (ctx.project_root / ".godot_pm" / "http_cache").string();
+    std::string http_cache = (!ctx.offline && has_manifest) ? (ctx.project_root / ".godot_pm" / "http_cache").string() : "";
     auto resp = http_get(
         reg_url, shdrs, "", rc.mirrors, rc.request_timeout_sec, ca_b, rc.max_retries, http_cache
     );
@@ -317,17 +346,77 @@ CommandResult cmd_search(const RequestContext& ctx) {
     if (!idx.is_object() || !idx.contains("packages") || !idx.at_or_null("packages").is_object()) {
         return CommandResult::fail(ctx.cmd, 4, "ERR_SCHEMA_INVALID", "Invalid registry index schema: " + reg_url);
     }
-    std::vector<JsonValue> matched;
+    auto host_sv = SemVer::parse_godot_version(ctx.host_godot_version).value_or(SemVer{4, 7, 2, ""});
+    struct ScoredResult {
+        int rank = 0;
+        std::string name;
+        JsonValue item;
+    };
+    std::vector<ScoredResult> scored;
     for (const auto& [pname, pinfo] : idx.at_or_null("packages").as_object()) {
-        std::string hay = to_lower_ascii(pname + " " + pinfo.get_string("description"));
-        if (query.empty() || hay.find(query) != std::string::npos) {
-            JsonValue item = JsonValue::object();
-            item.as_object_mut()["name"] = pname;
-            item.as_object_mut()["latest"] = pinfo.get_string("latest");
-            item.as_object_mut()["description"] = pinfo.get_string("description");
-            matched.push_back(std::move(item));
+        if (!pinfo.is_object()) continue;
+        std::string desc = pinfo.get_string("description");
+        std::string godot_versions = pinfo.get_string("godot_versions");
+        std::string bridge_source = pinfo.get_string("bridge_source");
+        std::vector<std::string> tags_low;
+        bool has_tags_array = pinfo.contains("tags") && pinfo.at_or_null("tags").is_array();
+        if (has_tags_array) {
+            for (const auto& tv : pinfo.at_or_null("tags").as_array()) {
+                if (tv.is_string()) tags_low.push_back(to_lower_ascii(tv.as_string()));
+            }
         }
+        if (!tag_filter.empty()) {
+            bool tag_matched = false;
+            for (const auto& tl : tags_low) {
+                if (tl == tag_filter) { tag_matched = true; break; }
+            }
+            if (!tag_matched) continue;
+        }
+        if (!source_filter.empty()) {
+            if (source_filter == "native") {
+                if (!bridge_source.empty()) continue;
+            } else if (to_lower_ascii(bridge_source) != source_filter) {
+                continue;
+            }
+        }
+        if (compatible_only && !godot_versions.empty()) {
+            auto rng = SemVerRange::parse(godot_versions);
+            if (rng && !rng->matches(host_sv)) continue;
+        }
+        int rank = -1;
+        if (query.empty()) {
+            rank = 0;
+        } else {
+            std::string pname_low = to_lower_ascii(pname);
+            std::string desc_low = to_lower_ascii(desc);
+            if (pname_low == query) rank = 0;
+            else if (pname_low.rfind(query, 0) == 0) rank = 1;
+            else if (pname_low.find(query) != std::string::npos) rank = 2;
+            else {
+                for (const auto& tl : tags_low) {
+                    if (tl == query) { rank = 3; break; }
+                    if (tl.find(query) != std::string::npos && rank < 0) rank = 4;
+                }
+                if (rank < 0 && desc_low.find(query) != std::string::npos) rank = 5;
+            }
+        }
+        if (rank < 0) continue;
+        JsonValue item = JsonValue::object();
+        item.as_object_mut()["name"] = pname;
+        item.as_object_mut()["latest"] = pinfo.get_string("latest");
+        item.as_object_mut()["description"] = desc;
+        if (has_tags_array) item.as_object_mut()["tags"] = pinfo.at_or_null("tags");
+        if (!godot_versions.empty()) item.as_object_mut()["godot_versions"] = godot_versions;
+        if (!bridge_source.empty()) item.as_object_mut()["bridge_source"] = bridge_source;
+        scored.push_back(ScoredResult{rank, pname, std::move(item)});
     }
+    std::stable_sort(scored.begin(), scored.end(), [](const ScoredResult& a, const ScoredResult& b) {
+        if (a.rank != b.rank) return a.rank < b.rank;
+        return a.name < b.name;
+    });
+    std::vector<JsonValue> matched;
+    matched.reserve(scored.size());
+    for (auto& sr : scored) matched.push_back(std::move(sr.item));
     JsonValue d = JsonValue::object();
     d.as_object_mut()["query"] = query;
     apply_pagination_array(d, "results", std::move(matched), limit, cursor);
@@ -528,6 +617,167 @@ CommandResult cmd_remove(const RequestContext& ctx) {
     return CommandResult::success(ctx.cmd, std::move(d));
 }
 
+namespace {
+
+bool resolve_latest_from_registry(
+    const RequestContext& ctx,
+    const std::string& lookup_pkg,
+    const std::string& dep_source,
+    bool need_version,
+    std::string& out_ver,
+    std::string& out_store_url,
+    int32_t& out_exit,
+    std::string& out_code,
+    std::string& out_msg
+) {
+    if (!is_valid_pkg_id(lookup_pkg)) {
+        out_exit = 2; out_code = "ERR_INVALID_ARGS"; out_msg = "Invalid package id: " + lookup_pkg;
+        return false;
+    }
+    JsonValue manifest;
+    std::string merr;
+    if (!load_and_parse_json_file(ctx.project_root / "godot.json", manifest, merr)) {
+        out_exit = 2; out_code = "ERR_MANIFEST_INVALID"; out_msg = merr;
+        return false;
+    }
+    std::string alias = ctx.req.get_string("registry", "default");
+    if (!manifest.is_object() || !manifest.contains("registries") || !manifest.at_or_null("registries").is_object() ||
+        !manifest.at_or_null("registries").contains(alias)) {
+        out_exit = 2; out_code = "ERR_MANIFEST_INVALID"; out_msg = "Unknown registry alias: " + alias;
+        return false;
+    }
+    std::string reg_url = manifest.at_or_null("registries").get_string(alias);
+    if (ctx.offline && extract_scheme_lower(reg_url) != "file") {
+        out_exit = 4; out_code = "ERR_NETWORK_TIMEOUT";
+        out_msg = "Offline mode enabled; cannot resolve latest version from remote registry: " + reg_url;
+        return false;
+    }
+    GdpmRcConfig rc = GdpmRcConfig::load(ctx.project_root);
+    std::map<std::string, std::string> hdrs = {{"Accept", "application/json"}};
+    if (auto it = rc.registry_tokens.find(alias); it != rc.registry_tokens.end() && !it->second.empty()) {
+        hdrs["Authorization"] = "Bearer " + it->second;
+    }
+    std::string ca_b = rc.registry_ca_bundles.count(alias) ? rc.registry_ca_bundles[alias] : "";
+    std::string http_cache = ctx.offline ? "" : (ctx.project_root / ".godot_pm" / "http_cache").string();
+    auto resp = http_get(reg_url, hdrs, "", rc.mirrors, rc.request_timeout_sec, ca_b, rc.max_retries, http_cache);
+    if (map_http_response_error(resp, "registry " + reg_url, out_code, out_msg)) {
+        out_exit = 4;
+        return false;
+    }
+    JsonValue idx;
+    try { idx = parse_json(resp.body); }
+    catch (...) {
+        out_exit = 4; out_code = "ERR_SCHEMA_INVALID"; out_msg = "Invalid JSON from registry: " + reg_url;
+        return false;
+    }
+    if (!idx.is_object()) {
+        out_exit = 4; out_code = "ERR_SCHEMA_INVALID"; out_msg = "Invalid registry index schema: " + reg_url;
+        return false;
+    }
+    JsonValue pkg_meta = JsonValue::object();
+    bool have_meta = false;
+    if (idx.get_string("layout") == "inline" &&
+        idx.contains("package_details") && idx.at_or_null("package_details").is_object() &&
+        idx.at_or_null("package_details").contains(lookup_pkg)) {
+        pkg_meta = idx.at_or_null("package_details").at_or_null(lookup_pkg);
+        have_meta = pkg_meta.is_object();
+    } else if (idx.get_string("layout") == "sharded") {
+        std::string tmpl = idx.get_string("packages_path_template", "packages/{name}.json");
+        std::string shard_url, shard_err;
+        if (!resolve_registry_shard_url(reg_url, tmpl, lookup_pkg, shard_url, shard_err)) {
+            out_exit = 4; out_code = "ERR_SCHEMA_INVALID"; out_msg = shard_err;
+            return false;
+        }
+        auto presp = http_get(shard_url, hdrs, "", rc.mirrors, rc.request_timeout_sec, ca_b, rc.max_retries, http_cache);
+        if (presp.error.empty() && presp.status_code >= 200 && presp.status_code < 300) {
+            try {
+                JsonValue parsed_shard = parse_json(presp.body);
+                if (parsed_shard.is_object()) {
+                    pkg_meta = std::move(parsed_shard);
+                    have_meta = true;
+                }
+            } catch (...) {
+                out_exit = 4; out_code = "ERR_SCHEMA_INVALID"; out_msg = "Invalid package JSON for " + lookup_pkg;
+                return false;
+            }
+        } else if (presp.status_code != 404) {
+            map_http_response_error(presp, "package " + lookup_pkg, out_code, out_msg);
+            out_exit = 4;
+            return false;
+        }
+    }
+    if (dep_source == "asset_store") {
+        if (!have_meta) {
+            out_exit = 4; out_code = "ERR_REGISTRY_NOT_FOUND";
+            out_msg = "Asset Store package '" + lookup_pkg + "' not found in registry '" + alias + "'";
+            return false;
+        }
+        out_store_url = pkg_meta.get_string("store_url");
+        if (out_store_url.empty() && pkg_meta.contains("bridge") && pkg_meta.at_or_null("bridge").is_object()) {
+            out_store_url = pkg_meta.at_or_null("bridge").get_string("store_url");
+        }
+        if (out_store_url.empty()) {
+            out_exit = 4; out_code = "ERR_SCHEMA_INVALID";
+            out_msg = "Asset Store package '" + lookup_pkg + "' is missing store_url in registry '" + alias + "'";
+            return false;
+        }
+    }
+    if (!need_version) return true;
+    auto host_sv = SemVer::parse_godot_version(ctx.host_godot_version).value_or(SemVer{4, 7, 2, ""});
+    if (have_meta && pkg_meta.contains("versions") && pkg_meta.at_or_null("versions").is_object()) {
+        std::string best_ver;
+        SemVer best_sv;
+        bool found = false;
+        bool godot_rejected = false;
+        bool flavor_rejected = false;
+        for (const auto& [vstr, vmeta] : pkg_meta.at_or_null("versions").as_object()) {
+            if (!vmeta.is_object() || vmeta.get_bool("yanked", false)) continue;
+            auto sv = SemVer::parse(vstr);
+            if (!sv) continue;
+            std::string gv_str = vmeta.get_string("godot_version", ">=4.7.0 <5.0.0");
+            auto gvr = SemVerRange::parse(gv_str);
+            if (!gvr || !gvr->matches(host_sv)) { godot_rejected = true; continue; }
+            std::string vf = vmeta.get_string("engine_flavor", "any");
+            if (vf != "any" && vf != ctx.host_engine_flavor) { flavor_rejected = true; continue; }
+            if (!found || *sv > best_sv) {
+                found = true;
+                best_sv = *sv;
+                best_ver = vstr;
+            }
+        }
+        if (found) {
+            out_ver = best_ver;
+            return true;
+        }
+        if (flavor_rejected) {
+            out_exit = 3; out_code = "ERR_ENGINE_FLAVOR_MISMATCH";
+            out_msg = "No version of '" + lookup_pkg + "' matches host engine_flavor='" + ctx.host_engine_flavor + "'";
+            return false;
+        }
+        if (godot_rejected) {
+            out_exit = 3; out_code = "ERR_GODOT_VERSION_INCOMPATIBLE";
+            out_msg = "No version of '" + lookup_pkg + "' is compatible with Godot " + ctx.host_godot_version;
+            return false;
+        }
+        out_exit = 3; out_code = "ERR_SEMVER_CONFLICT";
+        out_msg = "No installable version found for '" + lookup_pkg + "'";
+        return false;
+    }
+    if (dep_source == "registry" && idx.contains("packages") && idx.at_or_null("packages").is_object() &&
+        idx.at_or_null("packages").contains(lookup_pkg)) {
+        std::string lat = idx.at_or_null("packages").at_or_null(lookup_pkg).get_string("latest");
+        if (SemVer::parse(lat)) {
+            out_ver = lat;
+            return true;
+        }
+    }
+    out_exit = 4; out_code = "ERR_REGISTRY_NOT_FOUND";
+    out_msg = "Package '" + lookup_pkg + "' not found in registry '" + alias + "'";
+    return false;
+}
+
+}
+
 CommandResult cmd_add(const RequestContext& ctx) {
     std::string spec_str = ctx.req.get_string("spec", "");
     std::string local_p = ctx.req.get_string("local", "");
@@ -538,9 +788,12 @@ CommandResult cmd_add(const RequestContext& ctx) {
 
     std::string dep_source = "registry";
     std::string pkg_id;
+    std::string lookup_pkg;
     std::string ver_range = "^1.0.0";
+    bool version_omitted = false;
     std::string github_repo;
     std::string asset_id;
+    std::string resolved_store_url;
     std::string resolved_local_path = local_p;
 
     if (!local_p.empty()) {
@@ -570,16 +823,30 @@ CommandResult cmd_add(const RequestContext& ctx) {
             ver_range = "1.0.0";
         }
         pkg_id = !explicit_name.empty() ? explicit_name : ("asset_" + asset_id);
+    } else if (spec_str.rfind("asset_store:", 0) == 0) {
+        dep_source = "asset_store";
+        std::string body = spec_str.substr(12);
+        auto at_pos = body.find('@');
+        if (at_pos != std::string::npos) {
+            lookup_pkg = body.substr(0, at_pos);
+            ver_range = body.substr(at_pos + 1);
+        } else {
+            lookup_pkg = body;
+            version_omitted = true;
+        }
+        pkg_id = !explicit_name.empty() ? explicit_name : lookup_pkg;
     } else if (spec_str.rfind("registry:", 0) == 0) {
         dep_source = "registry";
         std::string body = spec_str.substr(9);
         auto at_pos = body.find('@');
         if (at_pos != std::string::npos) {
-            pkg_id = !explicit_name.empty() ? explicit_name : body.substr(0, at_pos);
+            lookup_pkg = body.substr(0, at_pos);
             ver_range = body.substr(at_pos + 1);
         } else {
-            pkg_id = !explicit_name.empty() ? explicit_name : body;
+            lookup_pkg = body;
+            version_omitted = true;
         }
+        pkg_id = !explicit_name.empty() ? explicit_name : lookup_pkg;
     } else {
         auto at_pos = spec_str.find('@');
         std::string head = (at_pos != std::string::npos) ? spec_str.substr(0, at_pos) : spec_str;
@@ -591,13 +858,29 @@ CommandResult cmd_add(const RequestContext& ctx) {
             pkg_id = !explicit_name.empty() ? explicit_name : sanitize_pkg_slug(repo_leaf);
         } else {
             dep_source = "registry";
+            lookup_pkg = head;
+            if (at_pos == std::string::npos) version_omitted = true;
             pkg_id = !explicit_name.empty() ? explicit_name : head;
+        }
+    }
+    if (!is_valid_pkg_id(pkg_id)) return CommandResult::fail(ctx.cmd, 2, "ERR_INVALID_ARGS", "Invalid package id: " + pkg_id);
+    if ((dep_source == "registry" && version_omitted) || dep_source == "asset_store") {
+        std::string best_ver;
+        int32_t r_exit = 4;
+        std::string r_code;
+        std::string r_msg;
+        if (!resolve_latest_from_registry(
+                ctx, lookup_pkg, dep_source, version_omitted,
+                best_ver, resolved_store_url, r_exit, r_code, r_msg)) {
+            return CommandResult::fail(ctx.cmd, r_exit, r_code, r_msg);
+        }
+        if (version_omitted) {
+            ver_range = exact ? best_ver : ("^" + best_ver);
         }
     }
     if (exact && !ver_range.empty() && (ver_range[0] == '^' || ver_range[0] == '~')) {
         ver_range = ver_range.substr(1);
     }
-    if (!is_valid_pkg_id(pkg_id)) return CommandResult::fail(ctx.cmd, 2, "ERR_INVALID_ARGS", "Invalid package id: " + pkg_id);
     if (dep_source != "local" && !SemVerRange::parse(ver_range)) {
         return CommandResult::fail(ctx.cmd, 2, "ERR_INVALID_ARGS", "Invalid SemVer range: " + ver_range);
     }
@@ -625,6 +908,7 @@ CommandResult cmd_add(const RequestContext& ctx) {
         d.as_object_mut()["source"] = dep_source;
         if (!github_repo.empty()) d.as_object_mut()["repo"] = github_repo;
         if (!asset_id.empty()) d.as_object_mut()["asset_id"] = asset_id;
+        if (!resolved_store_url.empty()) d.as_object_mut()["store_url"] = resolved_store_url;
         if (!resolved_local_path.empty()) d.as_object_mut()["path"] = resolved_local_path;
         return CommandResult::success(ctx.cmd, std::move(d));
     }
@@ -668,6 +952,12 @@ CommandResult cmd_add(const RequestContext& ctx) {
         dep.as_object_mut()["source"] = std::string("assetlib");
         dep.as_object_mut()["asset_id"] = asset_id;
         dep.as_object_mut()["version"] = ver_range;
+        if (ctx.req.contains("subfolder")) dep.as_object_mut()["subfolder"] = ctx.req.get_string("subfolder");
+    } else if (dep_source == "asset_store") {
+        dep.as_object_mut()["source"] = std::string("asset_store");
+        dep.as_object_mut()["store_url"] = resolved_store_url;
+        dep.as_object_mut()["version"] = ver_range;
+        if (ctx.req.contains("registry")) dep.as_object_mut()["registry"] = ctx.req.get_string("registry");
         if (ctx.req.contains("subfolder")) dep.as_object_mut()["subfolder"] = ctx.req.get_string("subfolder");
     } else {
         dep.as_object_mut()["source"] = std::string("registry");
@@ -727,7 +1017,7 @@ CommandResult cmd_outdated(const RequestContext& ctx) {
     }
     std::vector<JsonValue> all_items;
     for (const auto& [pid, rp] : latest_res.packages) {
-        if (rp.source != "registry") continue;
+        if (rp.source != "registry" && rp.source != "asset_store") continue;
         std::string current = lock.at_or_null("packages").at_or_null(pid).get_string("version", "none");
         if (current != rp.version) {
             JsonValue it = JsonValue::object();
