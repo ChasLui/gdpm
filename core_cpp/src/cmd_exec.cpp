@@ -23,6 +23,10 @@
 #else
 extern char** environ;
 #endif
+#elif defined(_WIN32)
+#include <cwchar>
+#include <thread>
+#include <windows.h>
 #endif
 
 namespace gdpm {
@@ -327,6 +331,213 @@ bool spawn_and_capture(
         }
     }
     out_exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    return true;
+}
+#elif defined(_WIN32)
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return L"";
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0) return L"";
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
+    return out;
+}
+
+std::wstring quote_win32_arg(const std::wstring& arg) {
+    bool needs_quote = arg.empty();
+    if (!needs_quote) {
+        for (wchar_t ch : arg) {
+            if (ch == L' ' || ch == L'\t' || ch == L'"' || ch == L'\n' || ch == L'\v') {
+                needs_quote = true;
+                break;
+            }
+        }
+    }
+    if (!needs_quote) return arg;
+    std::wstring out;
+    out.push_back(L'"');
+    size_t backslashes = 0;
+    for (wchar_t ch : arg) {
+        if (ch == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        if (ch == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+            continue;
+        }
+        if (backslashes > 0) {
+            out.append(backslashes, L'\\');
+            backslashes = 0;
+        }
+        out.push_back(ch);
+    }
+    if (backslashes > 0) out.append(backslashes * 2, L'\\');
+    out.push_back(L'"');
+    return out;
+}
+
+bool starts_with_ascii_ci(const wchar_t* s, const wchar_t* prefix) {
+    for (size_t i = 0; prefix[i] != L'\0'; ++i) {
+        wchar_t a = s[i];
+        if (a == L'\0') return false;
+        if (a >= L'A' && a <= L'Z') a = static_cast<wchar_t>(a - L'A' + L'a');
+        wchar_t b = prefix[i];
+        if (b >= L'A' && b <= L'Z') b = static_cast<wchar_t>(b - L'A' + L'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+std::wstring build_win32_env_block(const std::string& tool_root) {
+    if (tool_root.empty()) return L"";
+    LPWCH raw_env = GetEnvironmentStringsW();
+    if (!raw_env) return L"";
+    std::wstring block;
+    const wchar_t* cur = raw_env;
+    while (*cur != L'\0') {
+        size_t len = wcslen(cur);
+        if (!starts_with_ascii_ci(cur, L"GDPM_TOOL_ROOT=")) {
+            block.append(cur, len);
+            block.push_back(L'\0');
+        }
+        cur += len + 1;
+    }
+    FreeEnvironmentStringsW(raw_env);
+    block.append(L"GDPM_TOOL_ROOT=");
+    block.append(utf8_to_wide(tool_root));
+    block.push_back(L'\0');
+    block.push_back(L'\0');
+    return block;
+}
+
+bool spawn_and_capture(
+    const RequestContext& ctx,
+    const std::vector<std::string>& argv_storage,
+    const std::string& tool_root,
+    int& out_exit_code,
+    std::string& out_stdout,
+    std::string& out_stderr,
+    bool& out_cancelled,
+    std::string& err_out
+) {
+    out_cancelled = false;
+    std::wstring cmdline;
+    for (size_t i = 0; i < argv_storage.size(); ++i) {
+        if (i > 0) cmdline.push_back(L' ');
+        cmdline.append(quote_win32_arg(utf8_to_wide(argv_storage[i])));
+    }
+    std::vector<wchar_t> cmdline_buf(cmdline.begin(), cmdline.end());
+    cmdline_buf.push_back(L'\0');
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = nullptr;
+    sa.bInheritHandle = TRUE;
+
+    HANDLE out_read = nullptr;
+    HANDLE out_write = nullptr;
+    if (!CreatePipe(&out_read, &out_write, &sa, 0)) {
+        err_out = "Failed to create stdout pipe";
+        return false;
+    }
+    SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE err_read = nullptr;
+    HANDLE err_write = nullptr;
+    if (!CreatePipe(&err_read, &err_write, &sa, 0)) {
+        CloseHandle(out_read);
+        CloseHandle(out_write);
+        err_out = "Failed to create stderr pipe";
+        return false;
+    }
+    SetHandleInformation(err_read, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE nul_in = CreateFileW(
+        L"NUL",
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &sa,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (nul_in == INVALID_HANDLE_VALUE) nul_in = nullptr;
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul_in;
+    si.hStdOutput = out_write;
+    si.hStdError = err_write;
+
+    PROCESS_INFORMATION pi{};
+    std::wstring env_block = build_win32_env_block(tool_root);
+    BOOL ok = CreateProcessW(
+        nullptr,
+        cmdline_buf.data(),
+        nullptr,
+        nullptr,
+        TRUE,
+        CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+        env_block.empty() ? nullptr : env_block.data(),
+        nullptr,
+        &si,
+        &pi
+    );
+    DWORD create_err = ok ? 0 : GetLastError();
+    CloseHandle(out_write);
+    CloseHandle(err_write);
+    if (nul_in) CloseHandle(nul_in);
+    if (!ok) {
+        CloseHandle(out_read);
+        CloseHandle(err_read);
+        err_out = "CreateProcessW failed (err=" + std::to_string(create_err) + ")";
+        return false;
+    }
+    CloseHandle(pi.hThread);
+
+    constexpr size_t kMaxOutputBytes = 16u * 1024u * 1024u;
+    auto drain_pipe = [](HANDLE pipe_handle, std::string& target) {
+        char buf[4096];
+        DWORD read_bytes = 0;
+        while (ReadFile(pipe_handle, buf, static_cast<DWORD>(sizeof(buf)), &read_bytes, nullptr) && read_bytes > 0) {
+            size_t remain = kMaxOutputBytes > target.size() ? kMaxOutputBytes - target.size() : 0;
+            if (remain > 0) target.append(buf, (std::min)(remain, static_cast<size_t>(read_bytes)));
+        }
+    };
+    std::thread t_out(drain_pipe, out_read, std::ref(out_stdout));
+    std::thread t_err(drain_pipe, err_read, std::ref(out_stderr));
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(300);
+    bool killed = false;
+    for (;;) {
+        DWORD wrc = WaitForSingleObject(pi.hProcess, 100);
+        if (wrc == WAIT_OBJECT_0) break;
+        if (ctx.is_cancelled() || std::chrono::steady_clock::now() >= deadline) {
+            out_cancelled = ctx.is_cancelled();
+            killed = true;
+            if (!out_cancelled) err_out = "Tool execution timed out";
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
+            break;
+        }
+    }
+    t_out.join();
+    t_err.join();
+    CloseHandle(out_read);
+    CloseHandle(err_read);
+
+    if (killed) {
+        CloseHandle(pi.hProcess);
+        return false;
+    }
+    DWORD win_exit = 1;
+    GetExitCodeProcess(pi.hProcess, &win_exit);
+    CloseHandle(pi.hProcess);
+    out_exit_code = static_cast<int>(win_exit);
     return true;
 }
 #endif
@@ -750,7 +961,7 @@ CommandResult cmd_exec_or_dlx(const RequestContext& ctx) {
             return CommandResult::fail(ctx.cmd, 4, "ERR_UNSUPPORTED_OPERATION",
                 "Tool requires the Godot editor; refusing forbidden --headless --editor --script invocation");
         }
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#if !defined(__EMSCRIPTEN__)
         std::vector<std::string> argv_storage;
         argv_storage.push_back(godot_bin);
         argv_storage.push_back("--headless");

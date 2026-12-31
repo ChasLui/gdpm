@@ -399,6 +399,8 @@ def main():
             rust_env = os.environ.copy()
             rust_env["CARGO_TARGET_DIR"] = str(tmp_path / "rust_target")
             rust_env["GDPM_BUILD_DIR"] = str(BUILD_DIR)
+            if sys.platform == "win32":
+                rust_env["PATH"] = f"{BUILD_DIR}{os.pathsep}{rust_env.get('PATH', '')}"
             rust_env["GDPM_TEST_PROJECT"] = str(bridge_proj)
             rust_env["GDPM_EXPECTED_MANIFEST_HASH"] = cpp_manifest_hash
             rp = subprocess.run(
@@ -414,19 +416,25 @@ def main():
             print("[SKIP] T47: Rust FFI skipped (cargo missing or ASan host)")
 
         if not SKIP_FFI and shutil.which("go"):
-            go_cgo_env = os.environ.copy()
-            go_cgo_env["CGO_ENABLED"] = "1"
-            go_cgo_env["CGO_LDFLAGS"] = f"-L{BUILD_DIR} -lgdpm_core -Wl,-rpath,{BUILD_DIR}"
-            go_cgo_env["GDPM_TEST_PROJECT"] = str(bridge_proj)
-            go_cgo_env["GDPM_EXPECTED_MANIFEST_HASH"] = cpp_manifest_hash
-            gp_cgo = subprocess.run(
-                ["go", "test", "-v"],
-                cwd=REPO / "bindings" / "go",
-                env=go_cgo_env,
-                capture_output=True,
-                text=True,
-            )
-            assert gp_cgo.returncode == 0, f"Go cgo test failed: {gp_cgo.stdout} {gp_cgo.stderr}"
+            has_cgo_cc = sys.platform != "win32" or bool(shutil.which("gcc") or shutil.which("clang"))
+            if has_cgo_cc:
+                go_cgo_env = os.environ.copy()
+                go_cgo_env["CGO_ENABLED"] = "1"
+                if sys.platform == "win32":
+                    go_cgo_env["CGO_LDFLAGS"] = f"-L{BUILD_DIR.as_posix()} -lgdpm_core"
+                    go_cgo_env["PATH"] = f"{BUILD_DIR}{os.pathsep}{go_cgo_env.get('PATH', '')}"
+                else:
+                    go_cgo_env["CGO_LDFLAGS"] = f"-L{BUILD_DIR} -lgdpm_core -Wl,-rpath,{BUILD_DIR}"
+                go_cgo_env["GDPM_TEST_PROJECT"] = str(bridge_proj)
+                go_cgo_env["GDPM_EXPECTED_MANIFEST_HASH"] = cpp_manifest_hash
+                gp_cgo = subprocess.run(
+                    ["go", "test", "-v"],
+                    cwd=REPO / "bindings" / "go",
+                    env=go_cgo_env,
+                    capture_output=True,
+                    text=True,
+                )
+                assert gp_cgo.returncode == 0, f"Go cgo test failed: {gp_cgo.stdout} {gp_cgo.stderr}"
 
             go_nocgo_env = os.environ.copy()
             go_nocgo_env["CGO_ENABLED"] = "0"

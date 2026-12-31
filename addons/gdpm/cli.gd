@@ -170,10 +170,16 @@ func _scan_risk_summary(install_root: String) -> Dictionary:
 		"requires_editor": false,
 	}
 
+func _file_url_to_path(url: String) -> String:
+	var p := url.substr(7)
+	if OS.get_name() == "Windows" and p.length() >= 3 and p[0] == "/" and p[2] == ":":
+		p = p.substr(1)
+	return p
+
 func _load_registry_pkg_meta(reg_url: String, pkg_id: String) -> RefCounted:
 	if not reg_url.begins_with("file://"):
 		return ResultScript.fail("ERR_UNSUPPORTED_OPERATION", 4, "Fallback CLI only handles file:// registries synchronously")
-	var idx_path := reg_url.substr(7)
+	var idx_path := _file_url_to_path(reg_url)
 	if not FileAccess.file_exists(idx_path):
 		return ResultScript.fail("ERR_REGISTRY_NOT_FOUND", 4, "Registry index not found: " + idx_path)
 	var idx_doc = JSON.parse_string(FileAccess.get_file_as_string(idx_path))
@@ -360,7 +366,7 @@ func _cmd_install(project_root: String, store_override: String, is_ci: bool, off
 			var _safe_headers := RegistryAdapterScript.strip_cross_host_auth(PackedStringArray(), reg_url, dl_url)
 			if not dl_url.begins_with("file://"):
 				return ResultScript.fail("ERR_UNSUPPORTED_OPERATION", 4, "Fallback CLI only handles file:// registries synchronously")
-			var zip_path := dl_url.substr(7)
+			var zip_path := _file_url_to_path(dl_url)
 			var inst_res := InstallerScript.extract_and_install_zip(
 				project_root,
 				install_root,
@@ -631,7 +637,7 @@ func _cmd_search(opts: Dictionary) -> RefCounted:
 	var reg_url := str(mres.value.get("registries", {}).get("default", ""))
 	if not reg_url.begins_with("file://"):
 		return ResultScript.fail("ERR_UNSUPPORTED_OPERATION", 4, "Fallback search only handles file:// registries")
-	var idx_path := reg_url.substr(7)
+	var idx_path := _file_url_to_path(reg_url)
 	if not FileAccess.file_exists(idx_path):
 		return ResultScript.fail("ERR_REGISTRY_NOT_FOUND", 4, "Registry index not found")
 	var idx_doc = JSON.parse_string(FileAccess.get_file_as_string(idx_path))
