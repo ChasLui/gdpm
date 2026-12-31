@@ -416,13 +416,17 @@ def main():
             print("[SKIP] T47: Rust FFI skipped (cargo missing or ASan host)")
 
         if not SKIP_FFI and shutil.which("go"):
-            has_cgo_cc = sys.platform != "win32" or bool(shutil.which("gcc") or shutil.which("clang"))
+            win_cgo_cc = shutil.which("gcc") or shutil.which("clang")
+            has_cgo_cc = sys.platform != "win32" or bool(win_cgo_cc)
             if has_cgo_cc:
                 go_cgo_env = os.environ.copy()
                 go_cgo_env["CGO_ENABLED"] = "1"
                 if sys.platform == "win32":
                     go_cgo_env["CGO_LDFLAGS"] = f"-L{BUILD_DIR.as_posix()} -lgdpm_core"
                     go_cgo_env["PATH"] = f"{BUILD_DIR}{os.pathsep}{go_cgo_env.get('PATH', '')}"
+                    if win_cgo_cc:
+                        go_cgo_env["CC"] = win_cgo_cc
+                    go_cgo_env.pop("CXX", None)
                 else:
                     go_cgo_env["CGO_LDFLAGS"] = f"-L{BUILD_DIR} -lgdpm_core -Wl,-rpath,{BUILD_DIR}"
                 go_cgo_env["GDPM_TEST_PROJECT"] = str(bridge_proj)

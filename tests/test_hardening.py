@@ -775,12 +775,16 @@ def test_t89_multi_runtime_sdk_safety():
         np = subprocess.run(["node", "--input-type=module", "-e", node_script], capture_output=True, text=True, timeout=30)
         assert np.returncode == 0, f"Node SDK safety failed:\n{np.stdout}\n{np.stderr}"
 
-        if shutil.which("go") and (sys.platform != "win32" or shutil.which("gcc") or shutil.which("clang")):
+        win_cgo_cc = shutil.which("gcc") or shutil.which("clang")
+        if shutil.which("go") and (sys.platform != "win32" or bool(win_cgo_cc)):
             go_env = os.environ.copy()
             go_env["CGO_ENABLED"] = "1"
             if sys.platform == "win32":
                 go_env["CGO_LDFLAGS"] = f"-L{BUILD_DIR.as_posix()} -lgdpm_core"
                 go_env["PATH"] = f"{BUILD_DIR}{os.pathsep}{go_env.get('PATH', '')}"
+                if win_cgo_cc:
+                    go_env["CC"] = win_cgo_cc
+                go_env.pop("CXX", None)
             else:
                 go_env["CGO_LDFLAGS"] = f"-L{BUILD_DIR} -lgdpm_core -Wl,-rpath,{BUILD_DIR}"
             go_env["GDPM_BUILD_DIR"] = str(BUILD_DIR)

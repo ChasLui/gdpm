@@ -126,6 +126,10 @@ def _audit_cross_platform_and_structural_contracts() -> None:
     cmd_exec_txt = (REPO / "core_cpp/src/cmd_exec.cpp").read_text(encoding="utf-8")
     require("CreateProcessW" in cmd_exec_txt, "Missing Win32 CreateProcessW spawn support in core_cpp/src/cmd_exec.cpp")
 
+    release_wf_txt = (REPO / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    for token in ("windows-x86_64", "latest=false", "pattern: gdpm-dist-*", "*.zip"):
+        require(token in release_wf_txt, f"Missing '{token}' in .github/workflows/release.yml")
+
 
 def static_audit():
     print("==> Static audit (Schemas, GDScript res:// paths, C ABI bindings parity)")
