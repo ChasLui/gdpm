@@ -206,24 +206,27 @@ def audit_workflow_file(workflow_path: Path, repo_root: Path) -> list[str]:
         ):
             violations.append(f"{relative_name}: forbidden pull_request_target trigger")
 
-        if not re.search(r"^permissions:", text_content, re.MULTILINE):
+        if not re.search(r"^permissions:", non_comment_text, re.MULTILINE):
             violations.append(f"{relative_name}: missing top-level permissions declaration")
-        elif re.search(r"^permissions:\s*write-all\b", text_content, re.MULTILINE):
+        if re.search(r"^\s*permissions:\s*write-all\b", non_comment_text, re.MULTILINE):
             violations.append(f"{relative_name}: forbidden 'permissions: write-all'")
 
-        if "timeout-minutes:" not in text_content:
+        if "timeout-minutes:" not in non_comment_text:
             violations.append(f"{relative_name}: missing timeout-minutes on jobs")
 
-        jobs_match = re.search(r"^jobs:\s*$", text_content, re.MULTILINE)
+        jobs_match = re.search(r"^jobs:\s*$", non_comment_text, re.MULTILINE)
         if jobs_match:
-            jobs_section = text_content[jobs_match.end():]
+            jobs_section = non_comment_text[jobs_match.end():]
             job_blocks = re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:\s*$)", jobs_section)
             for block in job_blocks:
                 header_match = re.match(r"^([A-Za-z0-9_-]+):\s*$", block.splitlines()[0] if block.splitlines() else "")
                 if header_match:
                     job_id = header_match.group(1)
-                    if "timeout-minutes:" not in block:
+                    timeout_match = re.search(r"^\s*timeout-minutes:\s*(.+?)\s*(?:#.*)?$", block, re.MULTILINE)
+                    if not timeout_match:
                         violations.append(f"{relative_name}: job '{job_id}' missing timeout-minutes")
+                    elif not re.fullmatch(r"[1-9][0-9]*", timeout_match.group(1).strip()):
+                        violations.append(f"{relative_name}: job '{job_id}' missing valid integer timeout-minutes")
 
         in_run_block = False
         run_indent = 0
@@ -246,7 +249,7 @@ def audit_workflow_file(workflow_path: Path, repo_root: Path) -> list[str]:
                     continue
             if stripped.startswith("#"):
                 continue
-            run_match = re.match(r"^(\s*)(?:-\s*)?run:\s*(.*)$", raw_line)
+            run_match = re.match(r"^(\s*)(?:-\s*)?(?:run|script):\s*(.*)$", raw_line)
             if run_match:
                 run_indent = indent
                 inline_value = run_match.group(2).strip()

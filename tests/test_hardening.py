@@ -1076,6 +1076,22 @@ def test_t92_guard_hook_and_hygiene_hardening():
         assert any("timeout-minutes" in x for x in wf_issues), wf_issues
         assert sum(1 for x in wf_issues if "untrusted expression interpolation" in x) >= 2, wf_issues
 
+        prev_yaml_mod = sys.modules.get("yaml", False)
+        sys.modules["yaml"] = None
+        try:
+            wf_issues_noyaml = check_github_hygiene.audit_workflow_file(wf_file, wf_root)
+            assert any("pull_request_target" in x for x in wf_issues_noyaml), wf_issues_noyaml
+            assert any("write-all" in x for x in wf_issues_noyaml), wf_issues_noyaml
+            assert any("timeout-minutes" in x for x in wf_issues_noyaml), wf_issues_noyaml
+            assert sum(1 for x in wf_issues_noyaml if "untrusted expression interpolation" in x) >= 2, wf_issues_noyaml
+            repo_issues_noyaml = check_github_hygiene.audit_repository(REPO)
+            assert not repo_issues_noyaml, repo_issues_noyaml
+        finally:
+            if prev_yaml_mod is False:
+                sys.modules.pop("yaml", None)
+            else:
+                sys.modules["yaml"] = prev_yaml_mod
+
     opt_env = os.environ.copy()
     opt_env["PYTHONOPTIMIZE"] = "1"
     opt_proc = subprocess.run(
