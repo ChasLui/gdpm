@@ -81,7 +81,7 @@ func makeErrorEnvelope(command string, exitCode int32, errCode string, message s
 	}
 	raw, err := json.Marshal(envelope)
 	if err != nil {
-		return exitCode, `{"schema_version":1,"command":"unknown","gdpm_version":"0.1.1","ok":false,"exit_code":2,"duration_ms":0,"data":null,"warnings":[],"error":{"code":"ERR_INVALID_ARGS","message":"envelope marshal error","context":{},"remediation":[]}}`
+		return exitCode, `{"schema_version":1,"command":"unknown","gdpm_version":"0.2.0","ok":false,"exit_code":2,"duration_ms":0,"data":null,"warnings":[],"error":{"code":"ERR_INVALID_ARGS","message":"envelope marshal error","context":{},"remediation":[]}}`
 	}
 	return exitCode, string(raw)
 }

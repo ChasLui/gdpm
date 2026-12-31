@@ -247,6 +247,35 @@ def _audit_cross_platform_and_structural_contracts() -> None:
         for flag in shared_cli_flags:
             require(f'"{flag}"' in cli_txt, f"CLI flag parity missing '{flag}' in {cli_rel}")
 
+    engine_hpp_txt = (REPO / "core_cpp/src/engine.hpp").read_text(encoding="utf-8")
+    ver_match = re.search(r'kGdpmVersion\s*=\s*"([^"]+)"', engine_hpp_txt)
+    require(bool(ver_match), "Missing kGdpmVersion in core_cpp/src/engine.hpp")
+    expected_ver = ver_match.group(1)
+    version_surfaces = (
+        ("core_cpp/CMakeLists.txt", f"project(gdpm_core VERSION {expected_ver} LANGUAGES CXX)"),
+        ("core_cpp/src/http_client.hpp", f'CURLOPT_USERAGENT, "gdpm/{expected_ver}"'),
+        ("addons/gdpm/cli.gd", f'"gdpm_version": "{expected_ver}"'),
+        ("addons/gdpm/cli.gd", f'print("gdpm {expected_ver} (Pure GDScript Fallback CLI)")'),
+        ("addons/gdpm/core/gdpm_result.gd", f'"gdpm_version": "{expected_ver}"'),
+        ("addons/gdpm/godot.json", f'"version": "{expected_ver}"'),
+        ("addons/gdpm/plugin.cfg", f'version="{expected_ver}"'),
+        ("bindings/go/gdpm_cgo.go", f'"gdpm_version":"{expected_ver}"'),
+        ("bindings/go/gdpm_wazero.go", f'return "{expected_ver}-wazero-stub"'),
+        ("bindings/nodejs/package.json", f'"version": "{expected_ver}"'),
+        ("bindings/python/pyproject.toml", f'version = "{expected_ver}"'),
+        ("bindings/rust/Cargo.toml", f'version = "{expected_ver}"'),
+        ("tests/test_wasm_runtime.mjs", f'assert.equal(coreVersion, "{expected_ver}");'),
+    )
+    for ver_rel, needle in version_surfaces:
+        v_txt = (REPO / ver_rel).read_text(encoding="utf-8")
+        require(needle in v_txt, f"Version SSOT drift in {ver_rel}: expected {needle!r}")
+    panel_txt = (REPO / "addons/gdpm/ui/gdpm_panel.gd").read_text(encoding="utf-8")
+    panel_versions = re.findall(r'"gdpm ([^"| ]+) \|', panel_txt)
+    require(
+        len(panel_versions) >= 4 and all(v == expected_ver for v in panel_versions),
+        f"Version SSOT drift in addons/gdpm/ui/gdpm_panel.gd: {panel_versions} vs {expected_ver}",
+    )
+
 
 def static_audit():
     print("==> Static audit (Schemas, GDScript res:// paths, C ABI bindings parity)")

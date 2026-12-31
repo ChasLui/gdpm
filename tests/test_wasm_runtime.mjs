@@ -22,7 +22,7 @@ const FS = Module.FS;
 const abiVersion = Module.ccall("gdpm_wasm_abi_version", "number", [], []);
 const coreVersion = Module.ccall("gdpm_wasm_core_version", "string", [], []);
 assert.equal(abiVersion, 1);
-assert.equal(coreVersion, "0.1.1");
+assert.equal(coreVersion, "0.2.0");
 
 const ptr = Module.ccall("gdpm_wasm_alloc", "number", ["number"], [64]);
 assert.ok(ptr > 0);

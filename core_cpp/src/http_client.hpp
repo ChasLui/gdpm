@@ -691,7 +691,7 @@ inline HttpResponse http_get(
             }
             if (!active_ca_bundle.empty()) curl_easy_setopt(curl, CURLOPT_CAINFO, active_ca_bundle.c_str());
             curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "gzip");
-            curl_easy_setopt(curl, CURLOPT_USERAGENT, "gdpm/0.1.1");
+            curl_easy_setopt(curl, CURLOPT_USERAGENT, "gdpm/0.2.0");
             curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
             curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sctx);
             curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, curl_header_cb);

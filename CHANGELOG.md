@@ -7,10 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
 ### Added
 
 - Community registry integration (PR #18): wired default `ChasLui/gdpm-registry` index (`GDPM_DEFAULT_REGISTRY` and `.gdpmrc` `[registry "default"] url` overrides) across C++ core (`init`/`search`/`add`/`outdated`), Pure GDScript fallback (`addons/gdpm/cli.gd`), MCP `gdpm_search`, and TS/PYI codegen.
 - Discovery, bridge & live smoke checks (PR #18): added `--tag`, `--source`/`bridge_source`, and `--compatible` search filtering with deterministic ranking, auto-version resolution in `gdpm add`, `asset_store:` bridge support (including `outdated`), `--no-default-registry`, empty ZIP `subfolder` extraction guard (`ERR_SCHEMA_INVALID`), libcurl connect/low-speed timeout protection, live CORS `community-registry` Playground scenario, `scripts/check_live_registry.py`, SHA-pinned `.github/workflows/registry-smoke.yml`, and offline suite `T93`.
+- Bilingual EN/`zh-CN` Documentation SSOT (PR #21): added `README.zh-CN.md`, `llms-zh.txt`, 30 canonical EN/`zh-CN` document pairs (5 ADRs including `ADR-0004`), `scripts/sync_i18n_docs.py` anti-split-brain hash and structural parity checker, bilingual `scripts/generate_docs.py`, and native bilingual GitHub Pages portal serving 70 HTML pages with zero fallback banners and `bilingual_pair_count: 30` in `api/ssot.json`.
+
+### Changed
+
+- Deterministic verification & docs SSOT hardening (PR #19, PR #20, PR #22): added `T1–T93` drift gate, variable-name-agnostic WASM `outPtr` ownership and virtual registry checks, JS `node --check`, 4-surface registry URL and 12-flag CLI parity, `paseo.json` and `scripts/paseo_run.py` audit, `configure_utf8_stdio()` across 5 scripts and `.githooks/pre-commit`, `ADR_INDEX` `Unknown` and `DOC_CATALOG`/`llms-zh.txt` governance leak guards, `.github/labeler.yml` YAML and `llms-zh.txt` parity, cross-surface version SSOT parity check in `scripts/verify_local.py`, and negative fixtures in `T61`/`T69`/`T75`/`T80`/`T92`.
 
 ### Fixed
 
