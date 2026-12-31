@@ -255,7 +255,8 @@ def test_t85_path_traversal_supply_chain_and_redaction():
         big_noise.write_text('{"name":"big-noise","version":"1.0.0","x_metadata":{"noise":"' + ("a" * 100000) + '"}}')
         rc, out, _ = run_cli(["validate", str(big_noise), "--json"], timeout=10)
         assert rc == 0, f"Large string validate failed or stalled: rc={rc} out={out}"
-        rc, out, _ = run_cli(["validate", "/no/such/Authorization: " + ("A" * 50000), "--json"], timeout=10)
+        noise_len = 20000 if os.name == "nt" else 50000
+        rc, out, _ = run_cli(["validate", "/no/such/Authorization: " + ("A" * noise_len), "--json"], timeout=10)
         assert rc != 0 and json.loads(out)["ok"] is False, f"Large redaction path failed: rc={rc}"
 
         bad_sharded = tmp_path / "bad_sharded.json"
@@ -757,7 +758,7 @@ def test_t89_multi_runtime_sdk_safety():
 
         node_script = (
             f"import assert from 'node:assert/strict';\n"
-            f"import {{ GdpmClient }} from '{(REPO / 'bindings/nodejs/index.mjs').as_posix()}';\n"
+            f"import {{ GdpmClient }} from '{(REPO / 'bindings/nodejs/index.mjs').as_uri()}';\n"
             f"const c = new GdpmClient('{proj.as_posix()}', '{GDPM_BIN.as_posix()}');\n"
             f"const dlxRes = await c.dlx('missing-tool', ['--', '--flag-a']);\n"
             f"assert.equal(dlxRes.ok, false);\n"

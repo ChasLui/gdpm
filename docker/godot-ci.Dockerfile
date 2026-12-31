@@ -1,4 +1,5 @@
-FROM ghcr.io/chaslui/gdpm:slim AS gdpm-bin
+ARG GDPM_SLIM_IMAGE=ghcr.io/chaslui/gdpm:slim
+FROM ${GDPM_SLIM_IMAGE} AS gdpm-bin
 
 FROM debian:bookworm-slim
 ARG GODOT_VERSION=4.7.2-stable

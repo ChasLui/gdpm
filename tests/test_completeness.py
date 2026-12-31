@@ -13,8 +13,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 BUILD_DIR = Path(os.environ.get("GDPM_BUILD_DIR", str(REPO / "build")))
-GDPM_BIN = BUILD_DIR / "gdpm"
-GDX_BIN = BUILD_DIR / "gdx"
+GDPM_BIN = BUILD_DIR / ("gdpm.exe" if sys.platform == "win32" else "gdpm")
+GDX_BIN = BUILD_DIR / ("gdx.exe" if sys.platform == "win32" else "gdx")
 SKIP_FFI = os.environ.get("GDPM_SKIP_FFI") == "1"
 sys.path.insert(0, str(REPO / "bindings" / "python"))
 
@@ -448,7 +448,7 @@ def main():
                 assert py_client.validate_many([str(val_proj / "godot.json"), str(val_proj / "godot-lock.json")])["ok"] is True
                 assert py_client.exec_tool("missing_tool")["ok"] is True
             node_cmd = (
-                f"import {{ GdpmClient }} from '{(REPO / 'bindings/nodejs/index.mjs').as_posix()}';"
+                f"import {{ GdpmClient }} from '{(REPO / 'bindings/nodejs/index.mjs').as_uri()}';"
                 f"const c = new GdpmClient('{val_proj.as_posix()}', '{GDPM_BIN.as_posix()}');"
                 f"const v = await c.validateMany(['{(val_proj / 'godot.json').as_posix()}', '{(val_proj / 'godot-lock.json').as_posix()}']);"
                 f"console.log(JSON.stringify(v));"

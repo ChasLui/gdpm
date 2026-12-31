@@ -51,7 +51,11 @@ def _default_lib_path() -> Path:
 class GdpmClient:
     def __init__(self, project: str = ".", lib_path: Optional[str] = None, config: Optional[Dict[str, Any]] = None):
         lp = Path(lib_path) if lib_path else _default_lib_path()
-        self._lib = ctypes.CDLL(str(lp))
+        if os.name == "nt" and hasattr(os, "add_dll_directory") and lp.parent.is_dir():
+            with os.add_dll_directory(str(lp.parent)):
+                self._lib = ctypes.CDLL(str(lp))
+        else:
+            self._lib = ctypes.CDLL(str(lp))
         self._lib.gdpm_abi_version.argtypes = []
         self._lib.gdpm_abi_version.restype = ctypes.c_uint32
         self._lib.gdpm_core_version.argtypes = []
