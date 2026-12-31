@@ -86,6 +86,8 @@ jobs:
           $depsRoot = Join-Path $env:RUNNER_TEMP 'gdpm-win-deps'
           $srcDir = Join-Path $depsRoot 'src'
           $prefix = Join-Path $depsRoot 'prefix'
+          $env:CC = 'cl'
+          $env:CXX = 'cl'
           New-Item -ItemType Directory -Force -Path $srcDir, $prefix | Out-Null
 
           function FetchAndVerify($url, $dest, $expectedSha) {
@@ -131,6 +133,8 @@ jobs:
 
           "CMAKE_PREFIX_PATH=$prefix" | Add-Content -Path $env:GITHUB_ENV
           'PYTHONUTF8=1' | Add-Content -Path $env:GITHUB_ENV
+          'CC=cl' | Add-Content -Path $env:GITHUB_ENV
+          'CXX=cl' | Add-Content -Path $env:GITHUB_ENV
 
       - name: Run full verification gate
         if: runner.os != 'Windows'
