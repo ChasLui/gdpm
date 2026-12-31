@@ -214,6 +214,15 @@ def _audit_cross_platform_and_structural_contracts() -> None:
 
     hook_txt = hook_file.read_text(encoding="utf-8")
     require("sync_i18n_docs" in hook_txt, "Missing sync_i18n_docs check in .githooks/pre-commit")
+    for utf8_rel in (
+        "scripts/sync_i18n_docs.py",
+        "scripts/generate_docs.py",
+        "scripts/check_docs_engineering.py",
+        "scripts/check_agent_environment.py",
+        ".githooks/pre-commit",
+    ):
+        utf8_txt = (REPO / utf8_rel).read_text(encoding="utf-8")
+        require("configure_utf8_stdio" in utf8_txt, f"Missing configure_utf8_stdio in {utf8_rel}")
 
     shared_cli_flags = (
         "--tag",
@@ -399,6 +408,7 @@ def parse_arguments():
 
 
 def main():
+    _audit_common.configure_utf8_stdio()
     arguments = parse_arguments()
     clean_env = os.environ.copy()
     clean_env.pop("CMAKE_CXX_COMPILER_LAUNCHER", None)

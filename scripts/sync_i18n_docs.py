@@ -9,6 +9,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import _audit_common  # noqa: E402
+
 GENERATED_BILINGUAL_CANONICALS = frozenset({"docs/reference-matrix.md"})
 MARKER_GENERATED_CANONICALS = frozenset({"docs/README.md"})
 ROOT_GOVERNANCE_DOCS = (
@@ -542,6 +547,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    _audit_common.configure_utf8_stdio()
     args = parse_args()
     repo_root = args.repo.resolve()
 
