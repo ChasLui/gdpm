@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Community registry integration (PR #18): wired default `ChasLui/gdpm-registry` index (`GDPM_DEFAULT_REGISTRY` and `.gdpmrc` `[registry "default"] url` overrides) across C++ core (`init`/`search`/`add`/`outdated`), Pure GDScript fallback (`addons/gdpm/cli.gd`), MCP `gdpm_search`, and TS/PYI codegen.
+- Discovery, bridge & live smoke checks (PR #18): added `--tag`, `--source`/`bridge_source`, and `--compatible` search filtering with deterministic ranking, auto-version resolution in `gdpm add`, `asset_store:` bridge support (including `outdated`), `--no-default-registry`, empty ZIP `subfolder` extraction guard (`ERR_SCHEMA_INVALID`), libcurl connect/low-speed timeout protection, live CORS `community-registry` Playground scenario, `scripts/check_live_registry.py`, SHA-pinned `.github/workflows/registry-smoke.yml`, and offline suite `T93`.
+
+### Fixed
+
+- WASM Playground & Pages portal (PR #18): removed double-free of static `last_res` buffer in `web/playground/worker.js` `execCore()`, changed `scene-router@1.3.0` virtual registry dependency to SemVer string `"^2.1.0"`, preserved scenario banners and performed cold-start community registry fetch in `web/playground/playground.js`, fixed homepage CLI/`gdx` examples in `scripts/pages/templates.py`, and added regression guards in `T83` and `tests/test_wasm_runtime.mjs`.
+
 ## [0.1.1] - 2026-12-31
 
 ### Fixed

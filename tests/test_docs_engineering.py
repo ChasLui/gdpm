@@ -176,6 +176,7 @@ def test_t69_ssot_drift_and_generator_idempotency():
             "docs/cli-and-ci.md",
             "skills/gdpm/references/error-remediation.md",
             "skills/gdpm/references/cli-json-schema.md",
+            ".github/PULL_REQUEST_TEMPLATE.md",
             "llms.txt",
         ):
             dest = fixture_root / rel
@@ -202,6 +203,14 @@ def test_t69_ssot_drift_and_generator_idempotency():
         assert any("ERR_HASH_MISMATCH" in item for item in drift_violations), (
             f"T69 missed SSOT error code drift: {drift_violations}"
         )
+
+        pr_tpl = fixture_root / ".github" / "PULL_REQUEST_TEMPLATE.md"
+        pr_tpl.write_text(pr_tpl.read_text(encoding="utf-8").replace("T93", "T92"), encoding="utf-8")
+        range_violations = check_docs_engineering.check_ssot_drift(fixture_root)
+        assert any(
+            "PULL_REQUEST_TEMPLATE.md" in item and "stale verification range" in item
+            for item in range_violations
+        ), f"T69 missed stale test range drift: {range_violations}"
 
         (fixture_root / "README.md").write_text("# Root\n\n[Hub](./docs/README.md)\n", encoding="utf-8")
         (fixture_root / "docs" / "orphan.md").write_text(

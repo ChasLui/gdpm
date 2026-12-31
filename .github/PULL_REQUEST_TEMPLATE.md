@@ -17,7 +17,7 @@ Closes #
 
 ## Local Verification
 
-- [ ] `python3 scripts/verify_local.py` passed locally (Static + Release `T1–T92` + ASan/UBSan `T1–T92`)
+- [ ] `python3 scripts/verify_local.py` passed locally (Static + Release `T1–T93` + ASan/UBSan `T1–T93`)
 - [ ] `T20` performance budgets met (`BM-01 <= 50 ms`, `BM-02 <= 80 ms`)
 
 ## Guardrails & Security Checklist (`AGENTS.md`)

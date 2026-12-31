@@ -28,7 +28,7 @@ Run the fast static gate during iteration:
 python3 scripts/verify_local.py --static-only
 ```
 
-Run the full verification gate (Static audit + Release `T1–T92` + ASan/UBSan `T1–T92`) before opening or updating any Pull Request:
+Run the full verification gate (Static audit + Release `T1–T93` + ASan/UBSan `T1–T93`) before opening or updating any Pull Request:
 
 ```bash
 python3 scripts/verify_local.py

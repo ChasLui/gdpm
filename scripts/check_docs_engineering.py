@@ -560,6 +560,35 @@ def check_ssot_drift(repo_root: Path) -> list[str]:
         if f"`{primary}`" not in ref_matrix_text:
             violations.append(f"docs/reference-matrix.md: missing CLI command '{primary}'")
 
+    total_tests = sum(int(suite["count"]) for suite in generate_docs.extract_test_suites(repo_root))
+    full_range_targets = (
+        "AGENTS.md",
+        "README.md",
+        "CONTRIBUTING.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        ".claude/commands/verify.md",
+        ".gemini/commands/verify.toml",
+        ".pi/prompts/verify.md",
+        "docs/README.md",
+        "docs/adr/0001-single-core-eleven-entrypoints.md",
+        "docs/manifests-and-resolution.md",
+        "docs/module-contracts.md",
+        "docs/registries.md",
+        "docs/security-and-roadmap.md",
+        "docs/testing-and-verification.md",
+    )
+    range_pattern = re.compile(r"\bT1[–-]T(\d+)\b")
+    for rel in full_range_targets:
+        target_path = repo_root / rel
+        if not target_path.is_file():
+            continue
+        target_text = target_path.read_text(encoding="utf-8")
+        for match in range_pattern.finditer(target_text):
+            if int(match.group(1)) != total_tests:
+                violations.append(
+                    f"{rel}: stale verification range '{match.group(0)}' (expected T1-T{total_tests})"
+                )
+
     violations.extend(generate_docs.check_up_to_date(repo_root))
     return violations
 
