@@ -9,7 +9,7 @@
 
 namespace gdpm {
 
-inline constexpr const char* kGdpmVersion = "0.1.0";
+inline constexpr const char* kGdpmVersion = "0.1.1";
 
 struct CommandResult {
     int32_t exit_code = 0;

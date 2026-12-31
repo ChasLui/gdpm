@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-31
+
+### Fixed
+
+- Release packaging & OCI hygiene (PR #16): added `windows-x86_64` self-contained `.zip` release builds in `.github/workflows/release.yml` using SHA-256-verified static `zlib-1.3.1` and `curl-8.12.1` (Schannel) with MSVC `cl.exe` pinning, incremental `GITHUB_PATH` export, and isolated `dist\stage\` smoke checks; set `flavor: latest=false` on `meta-godot-ci` so `ghcr.io/chaslui/gdpm:latest` stays aligned with `:slim`; added `pattern: gdpm-dist-*` on `download-artifact` to stop `.dockerbuild` records from leaking into GitHub Releases; included `*.zip` in `SHA256SUMS.txt` and build provenance attestations.
+- Windows toolchain compatibility (PR #16): added `_CRT_SECURE_NO_WARNINGS`, `NOMINMAX`, and `WIN32_LEAN_AND_MEAN` definitions for non-MSVC Win32 builds in `core_cpp/CMakeLists.txt`; explicitly selected `gcc`/`clang` and cleared `CXX` for Windows Go cgo tests in `tests/test_roadmap_fullstack.py` (`T48`) and `tests/test_hardening.py` (`T89`); locked all four release invariants (`windows-x86_64`, `latest=false`, `pattern: gdpm-dist-*`, `*.zip`) in `scripts/verify_local.py`.
+
 ## [0.1.0] - 2026-12-31
 
 ### Added

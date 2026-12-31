@@ -29,7 +29,7 @@ func _ready() -> void:
 	add_child(vbox)
 
 	_status_label = Label.new()
-	_status_label.text = "gdpm 0.1.0 | Ready"
+	_status_label.text = "gdpm 0.1.1 | Ready"
 	vbox.add_child(_status_label)
 
 	_tabs = TabContainer.new()
@@ -91,7 +91,7 @@ func _scan_risk_dir(root_dir: String, cur_dir: String, hits: PackedStringArray, 
 
 func _on_review_confirmed(enable_after_install: bool, _excluded_paths: PackedStringArray) -> void:
 	if _status_label != null:
-		_status_label.text = "gdpm 0.1.0 | Review confirmed (enable=%s)" % str(enable_after_install)
+		_status_label.text = "gdpm 0.1.1 | Review confirmed (enable=%s)" % str(enable_after_install)
 
 func _on_gdx_approved(tool_spec: String) -> void:
 	if _gdx_output != null:
@@ -170,14 +170,14 @@ func refresh_all() -> void:
 		_deps_list.clear()
 	if not mres.ok:
 		if _status_label != null:
-			_status_label.text = "gdpm 0.1.0 | No valid godot.json"
+			_status_label.text = "gdpm 0.1.1 | No valid godot.json"
 		return
 	var manifest: Dictionary = mres.value
 	var mhash := ManifestScript.compute_manifest_hash(manifest)
 	var lock_res := LockfileScript.load_from_file(project_root.path_join("godot-lock.json"))
 	var synced: bool = bool(lock_res.ok) and str(lock_res.value.get("manifest_hash", "")) == mhash
 	if _status_label != null:
-		_status_label.text = "gdpm 0.1.0 | %s | lock=%s" % [str(manifest.get("name", "")), "synced" if synced else "drift"]
+		_status_label.text = "gdpm 0.1.1 | %s | lock=%s" % [str(manifest.get("name", "")), "synced" if synced else "drift"]
 	if _deps_list != null and lock_res.ok:
 		var pkgs: Dictionary = lock_res.value.get("packages", {})
 		for pkg_id in pkgs.keys():
