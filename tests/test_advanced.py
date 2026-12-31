@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,19 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 BUILD_DIR = Path(os.environ.get("GDPM_BUILD_DIR", str(REPO / "build")))
-GDPM_BIN = BUILD_DIR / "gdpm"
+GDPM_BIN = BUILD_DIR / ("gdpm.exe" if sys.platform == "win32" else "gdpm")
+
+
+def _force_remove_readonly(func, path, _exc):
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+def _rmtree(target: Path):
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(target, onexc=_force_remove_readonly)
+    else:
+        shutil.rmtree(target, onerror=_force_remove_readonly)
 
 
 def run_cli(args):
@@ -67,7 +80,7 @@ def main():
         assert gh_lock["packages"]["cool_addon"]["resolved_from"]["tag"] == "v1.5.0"
 
         # T18: APFS whole-tree clonefile() on offline ci-install
-        shutil.rmtree(gh_proj / "addons" / "cool_addon")
+        _rmtree(gh_proj / "addons" / "cool_addon")
         rc, out, _ = run_cli(["ci-install", "--offline", "--project", str(gh_proj), "--store-dir", str(store_dir), "--json"])
         bm2_ms = json.loads(out)["duration_ms"]
         assert rc == 0, f"APFS tree clone ci-install failed: {out}"
@@ -344,14 +357,15 @@ def main():
         assert rc == 4 and json.loads(out)["error"]["code"] == "ERR_SCHEMA_INVALID"
 
         # 7) ERR_STORE_PERMISSION_UNSAFE (exit 5, SEC-12) on world-writable store
-        unsafe_store = tmp_path / "unsafe_store"
-        unsafe_store.mkdir()
-        os.chmod(unsafe_store, 0o777)
-        try:
-            rc, out, _ = run_cli(["store", "status", "--project", str(hl_proj), "--store-dir", str(unsafe_store), "--json"])
-            assert rc == 5 and json.loads(out)["error"]["code"] == "ERR_STORE_PERMISSION_UNSAFE"
-        finally:
-            os.chmod(unsafe_store, 0o700)
+        if os.name != "nt":
+            unsafe_store = tmp_path / "unsafe_store"
+            unsafe_store.mkdir()
+            os.chmod(unsafe_store, 0o777)
+            try:
+                rc, out, _ = run_cli(["store", "status", "--project", str(hl_proj), "--store-dir", str(unsafe_store), "--json"])
+                assert rc == 5 and json.loads(out)["error"]["code"] == "ERR_STORE_PERMISSION_UNSAFE"
+            finally:
+                os.chmod(unsafe_store, 0o700)
 
         # 8) gdx '--' argument forwarding
         p_gdx = subprocess.run(
@@ -521,7 +535,7 @@ def main():
         rc, out, _ = run_cli(["install", "--project", str(ci_ae_proj), "--store-dir", str(hl_store), "--json"])
         assert rc == 0
         # Wipe addons/ and reset project.godot, then run offline ci-install (hits cas_fast + APFS materialize_tree_clone!)
-        shutil.rmtree(ci_ae_proj / "addons")
+        _rmtree(ci_ae_proj / "addons")
         (ci_ae_proj / "project.godot").write_text('[application]\nconfig/name="Space Odyssey 2026!"\n')
         rc, out, _ = run_cli(["ci-install", "--offline", "--project", str(ci_ae_proj), "--store-dir", str(hl_store), "--json"])
         assert rc == 0, f"offline ci-install auto_exec failed: {out}"
@@ -556,13 +570,13 @@ def main():
         assert rc == 5 and json.loads(out)["error"]["code"] == "ERR_ZIP_SECURITY_VIOLATION"
 
         # 3) Offline ci-install installs FULL transitive closure (cyc_a -> cyc_b) & works on github WITHOUT .gdpmrc mirror
-        shutil.rmtree(cyc_proj / "addons")
+        _rmtree(cyc_proj / "addons")
         rc, out, _ = run_cli(["ci-install", "--offline", "--project", str(cyc_proj), "--store-dir", str(hl_store), "--json"])
         assert rc == 0 and (cyc_proj / "addons" / "cyc_a" / "a.gd").exists() and (cyc_proj / "addons" / "cyc_b" / "b.gd").exists()
 
         # Remove .gdpmrc mirror from gh_proj so any network call would fail, then run offline ci-install!
         (gh_proj / ".gdpmrc").unlink()
-        shutil.rmtree(gh_proj / "addons")
+        _rmtree(gh_proj / "addons")
         rc, out, _ = run_cli(["ci-install", "--offline", "--project", str(gh_proj), "--store-dir", str(store_dir), "--json"])
         assert rc == 0 and (gh_proj / "addons" / "cool_addon" / "cool.gd").exists()
 

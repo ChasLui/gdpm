@@ -39,6 +39,42 @@ static func _is_valid_num_part(part: String) -> bool:
 		return false
 	return true
 
+static func _parse_nonneg_i64(part: String) -> int:
+	if not _is_valid_num_part(part):
+		return -1
+	if part.length() > 19:
+		return -1
+	if part.length() == 19 and part > "9223372036854775807":
+		return -1
+	return int(part)
+
+static func _parse_partial(raw: String) -> RefCounted:
+	var s := raw.strip_edges()
+	if s.begins_with("v") or s.begins_with("V"):
+		s = s.substr(1)
+	var parts := s.split(".")
+	if parts.size() < 1 or parts.size() > 3:
+		return null
+	var maj := _parse_nonneg_i64(parts[0])
+	if maj < 0:
+		return null
+	var min_v := 0
+	var pat_v := 0
+	if parts.size() >= 2:
+		min_v = _parse_nonneg_i64(parts[1])
+		if min_v < 0:
+			return null
+	if parts.size() == 3:
+		pat_v = _parse_nonneg_i64(parts[2])
+		if pat_v < 0:
+			return null
+	var v := new()
+	v.major = maj
+	v.minor = min_v
+	v.patch = pat_v
+	v.prerelease = ""
+	return v
+
 static func parse(raw: String) -> RefCounted:
 	var s := raw.strip_edges()
 	if s.begins_with("v") or s.begins_with("V"):
@@ -65,16 +101,18 @@ static func parse(raw: String) -> RefCounted:
 	var parts := s.split(".")
 	if parts.size() < 2 or parts.size() > 3:
 		return null
-	if not _is_valid_num_part(parts[0]) or not _is_valid_num_part(parts[1]):
+	var parsed_major := _parse_nonneg_i64(parts[0])
+	var parsed_minor := _parse_nonneg_i64(parts[1])
+	if parsed_major < 0 or parsed_minor < 0:
 		return null
 	var parsed_patch := 0
 	if parts.size() == 3:
-		if not _is_valid_num_part(parts[2]):
+		parsed_patch = _parse_nonneg_i64(parts[2])
+		if parsed_patch < 0:
 			return null
-		parsed_patch = int(parts[2])
 	var v := new()
-	v.major = int(parts[0])
-	v.minor = int(parts[1])
+	v.major = parsed_major
+	v.minor = parsed_minor
 	v.patch = parsed_patch
 	v.prerelease = pre
 	return v
@@ -145,7 +183,8 @@ static func satisfies(ver_str: String, range_expr: String) -> bool:
 	if range_expr.strip_edges().is_empty():
 		return false
 	for raw_clause in range_expr.split("||"):
-		var tokens := _split_ws(raw_clause.strip_edges())
+		var normalized_clause := raw_clause.replace(",", " ").strip_edges()
+		var tokens := _split_ws(normalized_clause)
 		if tokens.is_empty():
 			return false
 		var ok := true
@@ -154,24 +193,27 @@ static func satisfies(ver_str: String, range_expr: String) -> bool:
 		var i := 0
 		while i < tokens.size():
 			var tok := tokens[i]
-			if tok == "^" or tok == "~" or tok == ">=" or tok == "<=" or tok == ">" or tok == "<" or tok == "=":
+			if tok == "^" or tok == "~" or tok == ">=" or tok == "<=" or tok == ">" or tok == "<" or tok == "=" or tok == "==":
 				if i + 1 >= tokens.size():
 					ok = false
 					break
 				tok = tok + tokens[i + 1]
 				i += 1
 			i += 1
-			if tok == "*" or tok == "latest":
+			if tok == "*" or tok == "latest" or tok == "x" or tok == "X":
 				has_wildcard = true
 				continue
 			if tok.begins_with("^"):
 				var base := parse(tok.substr(1))
+				if base == null:
+					base = _parse_partial(tok.substr(1))
 				if base == null or v.compare(base) < 0:
 					ok = false
 					break
 				if not base.prerelease.is_empty() and base.major == v.major and base.minor == v.minor and base.patch == v.patch:
 					has_matching_pre = true
 				var upper := new()
+				upper.prerelease = "0"
 				if base.major > 0:
 					upper.major = base.major + 1
 				elif base.minor > 0:
@@ -183,6 +225,8 @@ static func satisfies(ver_str: String, range_expr: String) -> bool:
 					break
 			elif tok.begins_with("~"):
 				var base := parse(tok.substr(1))
+				if base == null:
+					base = _parse_partial(tok.substr(1))
 				if base == null or v.compare(base) < 0:
 					ok = false
 					break
@@ -191,11 +235,14 @@ static func satisfies(ver_str: String, range_expr: String) -> bool:
 				var upper := new()
 				upper.major = base.major
 				upper.minor = base.minor + 1
+				upper.prerelease = "0"
 				if v.compare(upper) >= 0:
 					ok = false
 					break
 			elif tok.begins_with(">="):
 				var base := parse(tok.substr(2))
+				if base == null:
+					base = _parse_partial(tok.substr(2))
 				if base == null or v.compare(base) < 0:
 					ok = false
 					break
@@ -203,6 +250,8 @@ static func satisfies(ver_str: String, range_expr: String) -> bool:
 					has_matching_pre = true
 			elif tok.begins_with("<="):
 				var base := parse(tok.substr(2))
+				if base == null:
+					base = _parse_partial(tok.substr(2))
 				if base == null or v.compare(base) > 0:
 					ok = false
 					break
@@ -210,6 +259,8 @@ static func satisfies(ver_str: String, range_expr: String) -> bool:
 					has_matching_pre = true
 			elif tok.begins_with(">"):
 				var base := parse(tok.substr(1))
+				if base == null:
+					base = _parse_partial(tok.substr(1))
 				if base == null or v.compare(base) <= 0:
 					ok = false
 					break
@@ -217,13 +268,30 @@ static func satisfies(ver_str: String, range_expr: String) -> bool:
 					has_matching_pre = true
 			elif tok.begins_with("<"):
 				var base := parse(tok.substr(1))
+				if base == null:
+					base = _parse_partial(tok.substr(1))
 				if base == null or v.compare(base) >= 0:
 					ok = false
 					break
 				if not base.prerelease.is_empty() and base.major == v.major and base.minor == v.minor and base.patch == v.patch:
 					has_matching_pre = true
 			else:
-				var base := parse(tok.trim_prefix("="))
+				var cleaned := tok.trim_prefix("==").trim_prefix("=")
+				var parts := cleaned.split(".")
+				if parts.size() >= 2 and (parts[1] == "x" or parts[1] == "X" or parts[1] == "*"):
+					var maj_x := _parse_nonneg_i64(parts[0].trim_prefix("v").trim_prefix("V"))
+					if maj_x < 0 or v.major != maj_x:
+						ok = false
+						break
+					continue
+				if parts.size() == 3 and (parts[2] == "x" or parts[2] == "X" or parts[2] == "*"):
+					var maj_p := _parse_nonneg_i64(parts[0].trim_prefix("v").trim_prefix("V"))
+					var min_p := _parse_nonneg_i64(parts[1])
+					if maj_p < 0 or min_p < 0 or v.major != maj_p or v.minor != min_p:
+						ok = false
+						break
+					continue
+				var base := parse(cleaned)
 				if base == null or v.compare(base) != 0:
 					ok = false
 					break

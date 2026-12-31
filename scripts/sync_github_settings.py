@@ -67,6 +67,7 @@ def apply_topics(repo: str, topics: list[str]) -> None:
 
 
 def apply_security_settings(repo: str, security: dict[str, bool]) -> None:
+    failures: list[str] = []
     toggle_endpoints = {
         "vulnerability_alerts": f"repos/{repo}/vulnerability-alerts",
         "automated_security_fixes": f"repos/{repo}/automated-security-fixes",
@@ -78,7 +79,7 @@ def apply_security_settings(repo: str, security: dict[str, bool]) -> None:
         method = "PUT" if security[key] else "DELETE"
         code, _out, err = run_gh_api(endpoint, method=method)
         if code != 0:
-            print(f"[warn] Security toggle '{key}' ({method} {endpoint}) skipped: {err.strip()}", file=sys.stderr)
+            failures.append(f"security toggle '{key}' ({method} {endpoint}): {err.strip()}")
         else:
             print(f"[apply] Security toggle '{key}' set to {security[key]}")
 
@@ -87,9 +88,12 @@ def apply_security_settings(repo: str, security: dict[str, bool]) -> None:
         payload = {"security_and_analysis": {"secret_scanning_validity_checks": {"status": status_value}}}
         code, _out, err = run_gh_api(f"repos/{repo}", method="PATCH", payload=payload)
         if code != 0:
-            print(f"[warn] secret_scanning_validity_checks update skipped: {err.strip()}", file=sys.stderr)
+            failures.append(f"secret_scanning_validity_checks: {err.strip()}")
         else:
             print(f"[apply] secret_scanning_validity_checks set to {status_value}")
+
+    if failures:
+        raise RuntimeError("Failed to apply security settings: " + "; ".join(failures))
 
 
 def apply_labels(repo: str, labels: list[dict[str, str]]) -> None:
@@ -97,7 +101,7 @@ def apply_labels(repo: str, labels: list[dict[str, str]]) -> None:
     if code != 0:
         raise RuntimeError(f"Failed to list existing labels: {err.strip()}")
     pages = json.loads(out)
-    existing_names = {entry["name"] for page in pages for entry in page}
+    existing_by_lower = {entry["name"].lower(): entry["name"] for page in pages for entry in page}
     created_count = 0
     updated_count = 0
 
@@ -108,8 +112,9 @@ def apply_labels(repo: str, labels: list[dict[str, str]]) -> None:
             "color": label["color"],
             "description": label.get("description", ""),
         }
-        if name in existing_names:
-            encoded_name = urllib.parse.quote(name, safe="")
+        canonical_existing = existing_by_lower.get(name.lower())
+        if canonical_existing is not None:
+            encoded_name = urllib.parse.quote(canonical_existing, safe="")
             code, _out, err = run_gh_api(f"repos/{repo}/labels/{encoded_name}", method="PATCH", payload=payload)
             if code != 0:
                 raise RuntimeError(f"Failed to update label '{name}': {err.strip()}")
@@ -124,10 +129,11 @@ def apply_labels(repo: str, labels: list[dict[str, str]]) -> None:
 
 
 def apply_ruleset(repo: str, ruleset: dict[str, Any]) -> None:
-    code, out, err = run_gh_api(f"repos/{repo}/rulesets", method="GET")
+    code, out, err = run_gh_api(f"repos/{repo}/rulesets?per_page=100", method="GET", paginate=True)
     if code != 0:
         raise RuntimeError(f"Failed to list rulesets: {err.strip()}")
-    existing_rulesets = json.loads(out)
+    pages = json.loads(out)
+    existing_rulesets = [item for page in pages for item in (page if isinstance(page, list) else [])]
     target_name = ruleset["name"]
     matched = next((item for item in existing_rulesets if item.get("name") == target_name), None)
 
@@ -148,17 +154,19 @@ def apply_ruleset(repo: str, ruleset: dict[str, Any]) -> None:
 def apply_pages_settings(repo: str, pages_cfg: dict[str, Any]) -> None:
     build_type = str(pages_cfg.get("build_type", "workflow"))
     payload = {"build_type": build_type}
-    code, _out, _err = run_gh_api(f"repos/{repo}/pages", method="GET")
+    code, _out, err = run_gh_api(f"repos/{repo}/pages", method="GET")
     if code == 0:
         update_code, _update_out, update_err = run_gh_api(f"repos/{repo}/pages", method="PUT", payload=payload)
         if update_code != 0:
             raise RuntimeError(f"Failed to update GitHub Pages settings: {update_err.strip()}")
         print(f"[apply] Updated GitHub Pages for {repo} (build_type={build_type})")
-    else:
+    elif "404" in err or "Not Found" in err:
         create_code, _create_out, create_err = run_gh_api(f"repos/{repo}/pages", method="POST", payload=payload)
         if create_code != 0:
             raise RuntimeError(f"Failed to enable GitHub Pages: {create_err.strip()}")
         print(f"[apply] Enabled GitHub Pages for {repo} (build_type={build_type})")
+    else:
+        raise RuntimeError(f"Failed to query GitHub Pages settings: {err.strip()}")
 
 
 def parse_arguments() -> argparse.Namespace:

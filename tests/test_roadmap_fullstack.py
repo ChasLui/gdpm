@@ -14,8 +14,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 BUILD_DIR = Path(os.environ.get("GDPM_BUILD_DIR", str(REPO / "build")))
-GDPM_BIN = BUILD_DIR / "gdpm"
-GDX_BIN = BUILD_DIR / "gdx"
+GDPM_BIN = BUILD_DIR / ("gdpm.exe" if sys.platform == "win32" else "gdpm")
+GDX_BIN = BUILD_DIR / ("gdx.exe" if sys.platform == "win32" else "gdx")
 SKIP_FFI = os.environ.get("GDPM_SKIP_FFI") == "1"
 sys.path.insert(0, str(REPO / "bindings" / "python"))
 
@@ -447,7 +447,7 @@ def main():
                 py_hash = py_client.list()["data"]["manifest_hash"]
             assert py_hash == cpp_manifest_hash
             node_cmd = (
-                f"import {{ GdpmClient }} from '{(REPO / 'bindings/nodejs/index.mjs').as_posix()}';"
+                f"import {{ GdpmClient }} from '{(REPO / 'bindings/nodejs/index.mjs').as_uri()}';"
                 f"const c = new GdpmClient('{bridge_proj.as_posix()}', '{GDPM_BIN.as_posix()}');"
                 f"console.log(JSON.stringify(await c.list()));"
             )

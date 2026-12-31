@@ -56,12 +56,12 @@ flowchart LR
 | [cli-and-ci.md](./cli-and-ci.md) | CLI 规范、CI/CD 流水线与编辑器 UX 设计 | `1` | `1` |
 | [gdx-runner.md](./gdx-runner.md) | 临时工具执行器与脚手架机制（`gdx` Runner） | `2` | `1` |
 | [json-schema.md](./json-schema.md) | JSON Schema 规范与跨运行时校验契约（Draft 2020-12） | `1` | `1` |
-| [manifests-and-resolution.md](./manifests-and-resolution.md) | 清单规范、确定性锁文件与扁平化依赖解析 | `1` | `4` |
+| [manifests-and-resolution.md](./manifests-and-resolution.md) | 清单规范、确定性锁文件与扁平化依赖解析 | `1` | `3` |
 | [module-contracts.md](./module-contracts.md) | 核心模块接口契约与错误码规范（Module Contracts） | `0` | `0` |
 | [performance.md](./performance.md) | 高性能架构与热路径优化规范（Performance Engineering） | `0` | `0` |
 | [registries.md](./registries.md) | 多注册表适配器与网络可靠性设计 | `1` | `3` |
 | [security-and-roadmap.md](./security-and-roadmap.md) | 安全边界、威胁模型与分阶段实施路线 | `1` | `0` |
-| [storage-and-linking.md](./storage-and-linking.md) | 存储引擎与混合链接机制（Storage & Linking） | `3` | `2` |
+| [storage-and-linking.md](./storage-and-linking.md) | 存储引擎与混合链接机制（Storage & Linking） | `3` | `1` |
 | [testing-and-verification.md](./testing-and-verification.md) | 测试策略、跨平台验证与性能基准矩阵（Testing & Verification） | `0` | `0` |
 | [reference-matrix.md](./reference-matrix.md) | SSOT Auto-Generated Reference Matrix | `0` | `0` |
 <!-- END:GDPM_GENERATED:DOC_CATALOG -->

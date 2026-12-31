@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import socketserver
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,8 +16,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 BUILD_DIR = Path(os.environ.get("GDPM_BUILD_DIR", str(REPO / "build")))
-GDPM_BIN = BUILD_DIR / "gdpm"
-GDX_BIN = BUILD_DIR / "gdx"
+GDPM_BIN = BUILD_DIR / ("gdpm.exe" if sys.platform == "win32" else "gdpm")
+GDX_BIN = BUILD_DIR / ("gdx.exe" if sys.platform == "win32" else "gdx")
 SKIP_FFI = os.environ.get("GDPM_SKIP_FFI") == "1"
 sys.path.insert(0, str(REPO / "bindings" / "python"))
 
@@ -26,6 +27,18 @@ from gdpm import GdpmClient as PyGdpmClient  # noqa: E402
 def run_cli(args, cwd=None, bin_path=GDPM_BIN):
     p = subprocess.run([str(bin_path)] + args, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     return p.returncode, p.stdout, p.stderr
+
+
+def _force_remove_readonly(func, path, _exc):
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+def _rmtree(target: Path):
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(target, onexc=_force_remove_readonly)
+    else:
+        shutil.rmtree(target, onerror=_force_remove_readonly)
 
 
 def make_test_zip(path: Path, entries):
@@ -196,7 +209,7 @@ def main():
         print("[PASS] T2: pack, mock HTTP registry install, APFS CAS, deterministic .uid synthesis, store verify")
 
         # T3: ci-install --offline (CAS zero-download) + manifest_hash drift detection
-        shutil.rmtree(proj / "addons" / "demo_kit")
+        _rmtree(proj / "addons" / "demo_kit")
         rc, out, _ = run_cli(["ci-install", "--offline", "--project", str(proj), "--store-dir", str(store_dir), "--json"])
         assert rc == 0, f"offline ci-install failed: {out}"
         ci_data = json.loads(out)["data"]
@@ -288,7 +301,7 @@ def main():
             with PyGdpmClient(project=str(proj)) as py_client:
                 assert py_client.abi_version == 1
                 py_env = py_client.exec("list")
-            node_script = f"import {{ GdpmClient }} from '{(REPO / 'bindings/nodejs/index.mjs').as_posix()}'; const c = new GdpmClient('{proj.as_posix()}'); console.log(JSON.stringify(await c.list()));"
+            node_script = f"import {{ GdpmClient }} from '{(REPO / 'bindings/nodejs/index.mjs').as_uri()}'; const c = new GdpmClient('{proj.as_posix()}'); console.log(JSON.stringify(await c.list()));"
             np = subprocess.run(["node", "--input-type=module", "-e", node_script], capture_output=True, text=True)
             assert np.returncode == 0, f"Node binding failed: {np.stderr}"
             node_env = json.loads(np.stdout)

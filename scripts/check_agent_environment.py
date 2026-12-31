@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import stat
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -130,7 +131,7 @@ def parse_frontmatter(text: str) -> dict[str, object] | None:
             key, val = raw_line.split(":", 1)
             key = key.strip()
             val = val.strip()
-            if not val:
+            if not val or val == "[]":
                 data[key] = []
                 current_key = key
             else:
@@ -147,10 +148,17 @@ def audit_mcp_server_entry(source: str, entry: object) -> list[str]:
     args = entry.get("args")
     if command != "python3":
         violations.append(f"{source}: MCP server 'gdpm' must use command 'python3' (got {command!r})")
-    if not isinstance(args, list) or "scripts/gdpm_mcp_launcher.py" not in args:
+    if not isinstance(args, list) or not args or args[0] != "scripts/gdpm_mcp_launcher.py":
         violations.append(f"{source}: MCP server 'gdpm' must invoke scripts/gdpm_mcp_launcher.py")
     if not isinstance(args, list) or "--read-only" not in args:
         violations.append(f"{source}: MCP server 'gdpm' must default to '--read-only'")
+    if isinstance(args, list) and "--read-write" in args:
+        violations.append(f"{source}: MCP server 'gdpm' must not enable '--read-write'")
+    env_cfg = entry.get("env")
+    if isinstance(env_cfg, dict):
+        mcp_mode = str(env_cfg.get("GDPM_MCP_MODE", "")).strip().lower()
+        if mcp_mode in ("read-write", "readwrite", "rw", "write"):
+            violations.append(f"{source}: MCP server 'gdpm' must not set GDPM_MCP_MODE={mcp_mode!r}")
     return violations
 
 
@@ -165,6 +173,16 @@ def audit_codex_config(config_path: Path, repo_root: Path) -> list[str]:
     for key in FORBIDDEN_CODEX_PROJECT_KEYS:
         if key in parsed:
             violations.append(f"{rel}: forbidden project-scoped key '{key}'")
+    for table_name in ("profiles", "model_providers"):
+        table_val = parsed.get(table_name)
+        if isinstance(table_val, dict):
+            for section_name, section_cfg in table_val.items():
+                if isinstance(section_cfg, dict):
+                    for key in FORBIDDEN_CODEX_PROJECT_KEYS:
+                        if key in section_cfg:
+                            violations.append(
+                                f"{rel}: forbidden project-scoped key '{key}' in [{table_name}.{section_name}]"
+                            )
 
     sandbox_mode = parsed.get("sandbox_mode")
     if sandbox_mode not in ALLOWED_CODEX_SANDBOX_MODES:
@@ -460,13 +478,38 @@ def audit_repository(repo_root: Path) -> list[str]:
         if full_path.is_file():
             scanned_paths.add(full_path.resolve())
             violations.extend(scan_privacy(rel_path, full_path.read_text(encoding="utf-8")))
+    extra_candidates: list[tuple[str, Path]] = []
     for scan_dir in HARNESS_SCAN_DIRS:
         root = repo_root / scan_dir
         if root.is_dir():
             for candidate in sorted(root.rglob("*")):
                 if candidate.is_file() and candidate.resolve() not in scanned_paths:
                     rel_cand = candidate.relative_to(repo_root).as_posix()
-                    violations.extend(scan_privacy(rel_cand, candidate.read_text(encoding="utf-8", errors="replace")))
+                    if ".local." in candidate.name:
+                        continue
+                    extra_candidates.append((rel_cand, candidate))
+    ignored_rels: set[str] = set()
+    if extra_candidates and (repo_root / ".git").exists():
+        try:
+            ign_proc = subprocess.run(
+                ["git", "check-ignore", "--stdin", "-z"],
+                cwd=repo_root,
+                input=b"\x00".join(rel.encode("utf-8") for rel, _ in extra_candidates) + b"\x00",
+                capture_output=True,
+                timeout=10,
+            )
+            if ign_proc.stdout:
+                ignored_rels = {
+                    entry.decode("utf-8", errors="surrogateescape")
+                    for entry in ign_proc.stdout.split(b"\x00")
+                    if entry
+                }
+        except (OSError, subprocess.TimeoutExpired):
+            ignored_rels = set()
+    for rel_cand, candidate in extra_candidates:
+        if rel_cand in ignored_rels:
+            continue
+        violations.extend(scan_privacy(rel_cand, candidate.read_text(encoding="utf-8", errors="replace")))
 
     skills_cfg_path = repo_root / ".agents/skills.json"
     if skills_cfg_path.is_file():
@@ -501,6 +544,7 @@ def audit_repository(repo_root: Path) -> list[str]:
         if hook_path.is_file():
             hook_cfg = load_json_checked(hook_path, repo_root, violations)
             if hook_cfg is not None:
+                matched_agy = False
                 for hook_name, spec in hook_cfg.items():
                     if not isinstance(spec, dict):
                         continue
@@ -509,11 +553,18 @@ def audit_repository(repo_root: Path) -> list[str]:
                             continue
                         for handler in event_group.get("hooks", []):
                             if isinstance(handler, dict) and isinstance(handler.get("command"), str):
-                                script_ref = extract_script_ref(handler["command"])
+                                command_str = handler["command"]
+                                script_ref = extract_script_ref(command_str)
                                 if not script_ref or not (hook_path.parent / script_ref).resolve().is_file():
                                     violations.append(
                                         f"{hook_rel}: hook '{hook_name}' references missing script '{script_ref}'"
                                     )
+                                if "agent_guard_hook.py" in command_str and "--harness agy" in command_str:
+                                    matched_agy = True
+                if not matched_agy:
+                    violations.append(
+                        f"{hook_rel}: expected command hook invoking agent_guard_hook.py with '--harness agy'"
+                    )
 
     mcp_json_files = (
         ".agents/plugins/gdpm-dev/mcp_config.json",

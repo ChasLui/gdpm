@@ -81,7 +81,19 @@ def check_configuration(repo_root: Path) -> int:
     return 0
 
 
-def uninstall_configuration(repo_root: Path) -> int:
+def uninstall_configuration(repo_root: Path, force: bool = False) -> int:
+    git_dir_proc = run_git(repo_root, ["rev-parse", "--git-dir"], check=False)
+    common_dir_proc = run_git(repo_root, ["rev-parse", "--git-common-dir"], check=False)
+    if git_dir_proc.returncode == 0 and common_dir_proc.returncode == 0:
+        git_dir = (repo_root / git_dir_proc.stdout.strip()).resolve()
+        common_dir = (repo_root / common_dir_proc.stdout.strip()).resolve()
+        if git_dir != common_dir and not force:
+            print(
+                "[install_git_hooks] ERROR: refusing to unset shared local git config from a linked worktree. "
+                "Re-run with --force to override.",
+                file=sys.stderr,
+            )
+            return 1
     for key in GIT_CONFIG_SETTINGS:
         run_git(repo_root, ["config", "--local", "--unset-all", key], check=False)
     print(f"[install_git_hooks] Removed {len(GIT_CONFIG_SETTINGS)} local git settings in {repo_root}")
@@ -91,6 +103,7 @@ def uninstall_configuration(repo_root: Path) -> int:
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Install, verify, or remove gdpm local git configuration and hooks.")
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1], help="Target git repository path.")
+    parser.add_argument("--force", action="store_true", help="Allow --uninstall from a linked git worktree.")
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--check", action="store_true", help="Verify local git config and hook permissions.")
     mode_group.add_argument("--uninstall", action="store_true", help="Remove configured local git settings.")
@@ -103,7 +116,7 @@ def main() -> int:
     if arguments.check:
         return check_configuration(repo_root)
     if arguments.uninstall:
-        return uninstall_configuration(repo_root)
+        return uninstall_configuration(repo_root, force=arguments.force)
     return install_configuration(repo_root)
 
 

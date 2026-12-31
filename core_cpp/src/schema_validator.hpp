@@ -27,6 +27,47 @@ inline std::string json_pointer_escape(const std::string& segment) {
     return out;
 }
 
+inline bool is_safe_http_or_file_url(const std::string& url, bool allow_file = true) {
+    if (url.empty() || url.find('\0') != std::string::npos || url.find('@') != std::string::npos) return false;
+    bool ok_scheme = url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0 ||
+                     (allow_file && url.rfind("file://", 0) == 0);
+    if (!ok_scheme) return false;
+    auto sep = url.find("://");
+    if (sep == std::string::npos || sep + 3 >= url.size()) return false;
+    for (unsigned char ch : url) {
+        if (ch <= 0x20 || ch == 0x7F) return false;
+    }
+    return true;
+}
+
+inline bool is_safe_https_url(const std::string& url) {
+    if (url.rfind("https://", 0) != 0 || url.size() <= 8) return false;
+    if (url.find('\0') != std::string::npos) return false;
+    for (unsigned char ch : url) {
+        if (ch <= 0x20 || ch == 0x7F) return false;
+    }
+    return true;
+}
+
+inline bool is_valid_iso8601_datetime(const std::string& text) {
+    if (text.size() < 20) return false;
+    auto is_dig = [](char c) { return c >= '0' && c <= '9'; };
+    for (size_t idx : {0u, 1u, 2u, 3u, 5u, 6u, 8u, 9u, 11u, 12u, 14u, 15u, 17u, 18u}) {
+        if (!is_dig(text[idx])) return false;
+    }
+    if (text[4] != '-' || text[7] != '-' || (text[10] != 'T' && text[10] != 't') ||
+        text[13] != ':' || text[16] != ':') return false;
+    return true;
+}
+
+inline bool is_valid_registry_or_download_url(const std::string& url) {
+    if (url.empty() || url.find('\0') != std::string::npos) return false;
+    for (unsigned char ch : url) {
+        if (ch <= 0x1F || ch == 0x7F) return false;
+    }
+    return true;
+}
+
 inline bool is_safe_res_install_root(const std::string& install_root) {
     if (install_root.rfind("res://", 0) != 0) return false;
     std::string rest = install_root.substr(6);
@@ -192,7 +233,7 @@ inline void validate_dep_spec(
     } else if (source == "asset_store") {
         forbid({"repo", "path", "asset_id"});
         if (!spec.contains("store_url") || !spec.at_or_null("store_url").is_string() ||
-            spec.get_string("store_url").rfind("https://", 0) != 0) {
+            !is_safe_https_url(spec.get_string("store_url"))) {
             violations.push_back({pointer, "required", "asset_store requires https:// 'store_url'"});
         }
         if (!spec.contains("version") || !spec.at_or_null("version").is_string()) {
@@ -292,7 +333,7 @@ inline std::vector<SchemaViolation> validate_godot_manifest(const JsonValue& doc
             violations.push_back({"/bin", "type", "bin must be an object"});
         } else {
             for (const auto& [bin_name, bin_path] : bin_val.as_object()) {
-                std::string ptr = "/bin/" + bin_name;
+                std::string ptr = "/bin/" + json_pointer_escape(bin_name);
                 if (bin_name.empty()) {
                     violations.push_back({ptr, "propertyNames", "bin entry name must not be empty"});
                 }
@@ -300,7 +341,7 @@ inline std::vector<SchemaViolation> validate_godot_manifest(const JsonValue& doc
                     violations.push_back({ptr, "type", "bin path must be a string"});
                 } else {
                     std::string path_err;
-                    if (!validate_safe_rel_path(bin_path.as_string(), path_err)) {
+                    if (!validate_safe_rel_path(bin_path.as_string(), path_err, false)) {
                         violations.push_back({ptr, "pattern", path_err});
                     }
                 }
@@ -319,7 +360,7 @@ inline std::vector<SchemaViolation> validate_godot_manifest(const JsonValue& doc
                     violations.push_back({ptr, "type", "executable_paths item must be a string"});
                 } else {
                     std::string path_err;
-                    if (!validate_safe_rel_path(item.as_string(), path_err)) {
+                    if (!validate_safe_rel_path(item.as_string(), path_err, false)) {
                         violations.push_back({ptr, "pattern", path_err});
                     }
                 }
@@ -332,7 +373,7 @@ inline std::vector<SchemaViolation> validate_godot_manifest(const JsonValue& doc
         } else {
             std::string pack_path = doc.get_string("resource_pack");
             std::string path_err;
-            if (!pack_path.empty() && !validate_safe_rel_path(pack_path, path_err)) {
+            if (!pack_path.empty() && !validate_safe_rel_path(pack_path, path_err, false)) {
                 violations.push_back({"/resource_pack", "pattern", path_err});
             }
         }
@@ -342,13 +383,13 @@ inline std::vector<SchemaViolation> validate_godot_manifest(const JsonValue& doc
             violations.push_back({"/registries", "type", "registries must be an object"});
         } else {
             for (const auto& [alias, url_val] : doc.at_or_null("registries").as_object()) {
+                std::string ptr = "/registries/" + json_pointer_escape(alias);
                 if (!url_val.is_string()) {
-                    violations.push_back({"/registries/" + alias, "type", "Registry URL must be string"});
+                    violations.push_back({ptr, "type", "Registry URL must be string"});
                 } else {
                     const auto& url = url_val.as_string();
-                    if ((url.rfind("https://", 0) != 0 && url.rfind("http://", 0) != 0 && url.rfind("file://", 0) != 0) ||
-                        url.find('@') != std::string::npos) {
-                        violations.push_back({"/registries/" + alias, "pattern", "Registry URL must be http(s):// or file:// without embedded credentials"});
+                    if (!is_safe_http_or_file_url(url, true)) {
+                        violations.push_back({ptr, "pattern", "Registry URL must be http(s):// or file:// without embedded credentials or whitespace"});
                     }
                 }
             }
@@ -364,7 +405,7 @@ inline std::vector<SchemaViolation> validate_godot_manifest(const JsonValue& doc
         }
         std::set<std::string> lower_names;
         for (const auto& [pkg_id, spec] : dep_map.as_object()) {
-            std::string ptr = "/" + field + "/" + pkg_id;
+            std::string ptr = "/" + field + "/" + json_pointer_escape(pkg_id);
             if (!is_valid_pkg_id(pkg_id)) {
                 violations.push_back({ptr, "propertyNames", "Invalid dependency package ID '" + pkg_id + "'"});
             }
@@ -383,7 +424,7 @@ inline std::vector<SchemaViolation> validate_godot_manifest(const JsonValue& doc
             violations.push_back({"/overrides", "type", "overrides must be an object"});
         } else {
             for (const auto& [pkg_id, override_val] : overrides.as_object()) {
-                std::string ptr = "/overrides/" + pkg_id;
+                std::string ptr = "/overrides/" + json_pointer_escape(pkg_id);
                 if (!is_valid_pkg_id(pkg_id)) {
                     violations.push_back({ptr, "propertyNames", "Invalid override package ID '" + pkg_id + "'"});
                 }
@@ -424,10 +465,10 @@ inline std::vector<SchemaViolation> validate_godot_lockfile(const JsonValue& doc
     };
     for (const auto& [key, _] : doc.as_object()) {
         if (!kAllowedRoot.count(key)) {
-            violations.push_back({"/" + key, "additionalProperties", "Unknown lockfile property '" + key + "'"});
+            violations.push_back({"/" + json_pointer_escape(key), "additionalProperties", "Unknown lockfile property '" + key + "'"});
         }
     }
-    if (!doc.contains("lockfile_version") || !doc.at_or_null("lockfile_version").is_int() || doc.get_int("lockfile_version") != 1) {
+    if (!doc.contains("lockfile_version") || !doc.at_or_null("lockfile_version").is_exact_integer() || doc.get_int("lockfile_version") != 1) {
         violations.push_back({"/lockfile_version", "const", "lockfile_version must be integer 1"});
     }
     if (!doc.contains("gdpm_version") || !doc.at_or_null("gdpm_version").is_string() || doc.get_string("gdpm_version").empty()) {
@@ -445,21 +486,34 @@ inline std::vector<SchemaViolation> validate_godot_lockfile(const JsonValue& doc
     } else {
         for (const auto& [key, val] : doc.at_or_null("root_dependencies").as_object()) {
             if (!val.is_string()) {
-                violations.push_back({"/root_dependencies/" + key, "type", "root_dependencies value must be string"});
+                violations.push_back({"/root_dependencies/" + json_pointer_escape(key), "type", "root_dependencies value must be string"});
             }
         }
     }
     if (!doc.contains("packages") || !doc.at_or_null("packages").is_object()) {
         violations.push_back({"/packages", "required", "Missing packages object"});
     } else {
+        static const std::set<std::string> kAllowedPkgKeys = {
+            "source", "version", "local_path", "link", "auto_enable", "dev", "overridden",
+            "requires_editor", "godot_version", "bin", "dependencies", "resolved_from",
+            "download", "extraction", "files"
+        };
+        static const std::set<std::string> kAllowedDlKeys = {"url", "archive_sha256"};
+        static const std::set<std::string> kAllowedExtKeys = {"strip_single_root", "subfolder", "exclude", "executable_paths"};
+        static const std::set<std::string> kAllowedFileKeys = {"sha256", "size", "executable"};
         for (const auto& [pkg_id, entry] : doc.at_or_null("packages").as_object()) {
-            std::string ptr = "/packages/" + pkg_id;
+            std::string ptr = "/packages/" + json_pointer_escape(pkg_id);
             if (!is_valid_pkg_id(pkg_id)) {
                 violations.push_back({ptr, "propertyNames", "Invalid package ID '" + pkg_id + "'"});
             }
             if (!entry.is_object()) {
                 violations.push_back({ptr, "type", "Locked package entry must be an object"});
                 continue;
+            }
+            for (const auto& [pk, _] : entry.as_object()) {
+                if (!kAllowedPkgKeys.count(pk)) {
+                    violations.push_back({ptr + "/" + json_pointer_escape(pk), "additionalProperties", "Unknown locked package property '" + pk + "'"});
+                }
             }
             std::string source = entry.get_string("source");
             if (source != "registry" && source != "github" && source != "local" && source != "assetlib" && source != "asset_store") {
@@ -468,6 +522,35 @@ inline std::vector<SchemaViolation> validate_godot_lockfile(const JsonValue& doc
             if (!entry.contains("version") || !entry.at_or_null("version").is_string() || entry.get_string("version").empty()) {
                 violations.push_back({ptr + "/version", "required", "Missing required string property 'version'"});
             }
+            for (const char* bkey : {"link", "auto_enable", "dev", "overridden", "requires_editor"}) {
+                if (entry.contains(bkey) && !entry.at_or_null(bkey).is_bool()) {
+                    violations.push_back({ptr + "/" + bkey, "type", std::string(bkey) + " must be a boolean"});
+                }
+            }
+            if (entry.contains("local_path") && (!entry.at_or_null("local_path").is_string() ||
+                entry.get_string("local_path").find('\0') != std::string::npos)) {
+                violations.push_back({ptr + "/local_path", "type", "local_path must be a valid string"});
+            }
+            if (entry.contains("godot_version") && !entry.at_or_null("godot_version").is_string()) {
+                violations.push_back({ptr + "/godot_version", "type", "godot_version must be a string"});
+            }
+            if (entry.contains("resolved_from") && !entry.at_or_null("resolved_from").is_object()) {
+                violations.push_back({ptr + "/resolved_from", "type", "resolved_from must be an object"});
+            }
+            for (const char* mkey : {"bin", "dependencies"}) {
+                if (entry.contains(mkey)) {
+                    const auto& mv = entry.at_or_null(mkey);
+                    if (!mv.is_object()) {
+                        violations.push_back({ptr + "/" + mkey, "type", std::string(mkey) + " must be an object"});
+                    } else {
+                        for (const auto& [mk, mval] : mv.as_object()) {
+                            if (!mval.is_string()) {
+                                violations.push_back({ptr + "/" + mkey + "/" + json_pointer_escape(mk), "type", std::string(mkey) + " value must be a string"});
+                            }
+                        }
+                    }
+                }
+            }
             if (source == "local") {
                 if (!entry.contains("local_path") || !entry.at_or_null("local_path").is_string()) {
                     violations.push_back({ptr + "/local_path", "required", "Local package requires 'local_path'"});
@@ -475,16 +558,57 @@ inline std::vector<SchemaViolation> validate_godot_lockfile(const JsonValue& doc
                 if (!entry.contains("link") || !entry.at_or_null("link").is_bool()) {
                     violations.push_back({ptr + "/link", "required", "Local package requires boolean 'link'"});
                 }
-            } else {
-                if (entry.contains("download")) {
-                    const auto& dl = entry.at_or_null("download");
-                    if (!dl.is_object()) {
-                        violations.push_back({ptr + "/download", "type", "download must be an object"});
-                    } else {
-                        if (!dl.contains("url") || !dl.at_or_null("url").is_string()) {
-                            violations.push_back({ptr + "/download/url", "required", "download.url must be a string"});
+            }
+            if (entry.contains("extraction")) {
+                const auto& ext = entry.at_or_null("extraction");
+                if (!ext.is_object()) {
+                    violations.push_back({ptr + "/extraction", "type", "extraction must be an object"});
+                } else {
+                    for (const auto& [ek, _] : ext.as_object()) {
+                        if (!kAllowedExtKeys.count(ek)) {
+                            violations.push_back({ptr + "/extraction/" + json_pointer_escape(ek), "additionalProperties", "Unknown extraction property '" + ek + "'"});
                         }
-                        if (dl.contains("archive_sha256") && dl.at_or_null("archive_sha256").is_string()) {
+                    }
+                    if (ext.contains("strip_single_root") && !ext.at_or_null("strip_single_root").is_bool()) {
+                        violations.push_back({ptr + "/extraction/strip_single_root", "type", "strip_single_root must be a boolean"});
+                    }
+                    if (ext.contains("subfolder") && !ext.at_or_null("subfolder").is_string()) {
+                        violations.push_back({ptr + "/extraction/subfolder", "type", "subfolder must be a string"});
+                    }
+                    for (const char* akey : {"exclude", "executable_paths"}) {
+                        if (ext.contains(akey)) {
+                            const auto& av = ext.at_or_null(akey);
+                            if (!av.is_array()) {
+                                violations.push_back({ptr + "/extraction/" + akey, "type", std::string(akey) + " must be an array"});
+                            } else {
+                                for (size_t idx = 0; idx < av.as_array().size(); ++idx) {
+                                    if (!av.as_array()[idx].is_string()) {
+                                        violations.push_back({ptr + "/extraction/" + akey + "/" + std::to_string(idx), "type", std::string(akey) + " item must be a string"});
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (entry.contains("download")) {
+                const auto& dl = entry.at_or_null("download");
+                if (!dl.is_object()) {
+                    violations.push_back({ptr + "/download", "type", "download must be an object"});
+                } else {
+                    for (const auto& [dk, _] : dl.as_object()) {
+                        if (!kAllowedDlKeys.count(dk)) {
+                            violations.push_back({ptr + "/download/" + json_pointer_escape(dk), "additionalProperties", "Unknown download property '" + dk + "'"});
+                        }
+                    }
+                    if (!dl.contains("url") || !dl.at_or_null("url").is_string() ||
+                        !is_valid_registry_or_download_url(dl.get_string("url"))) {
+                        violations.push_back({ptr + "/download/url", "required", "download.url must be a valid string"});
+                    }
+                    if (dl.contains("archive_sha256")) {
+                        if (!dl.at_or_null("archive_sha256").is_string()) {
+                            violations.push_back({ptr + "/download/archive_sha256", "type", "archive_sha256 must be a string"});
+                        } else {
                             std::string sha = dl.get_string("archive_sha256");
                             if (!sha.empty() && !is_hex64(sha)) {
                                 violations.push_back({ptr + "/download/archive_sha256", "pattern", "archive_sha256 must be 64 lowercase hex chars"});
@@ -492,30 +616,35 @@ inline std::vector<SchemaViolation> validate_godot_lockfile(const JsonValue& doc
                         }
                     }
                 }
-                if (entry.contains("files")) {
-                    const auto& files = entry.at_or_null("files");
-                    if (!files.is_object()) {
-                        violations.push_back({ptr + "/files", "type", "files must be an object"});
-                    } else {
-                        for (const auto& [rel_path, meta] : files.as_object()) {
-                            std::string fptr = ptr + "/files/" + json_pointer_escape(rel_path);
-                            std::string path_err;
-                            if (!validate_safe_rel_path(rel_path, path_err)) {
-                                violations.push_back({fptr, "pattern", path_err});
+            }
+            if (entry.contains("files")) {
+                const auto& files = entry.at_or_null("files");
+                if (!files.is_object()) {
+                    violations.push_back({ptr + "/files", "type", "files must be an object"});
+                } else {
+                    for (const auto& [rel_path, meta] : files.as_object()) {
+                        std::string fptr = ptr + "/files/" + json_pointer_escape(rel_path);
+                        std::string path_err;
+                        if (!validate_safe_rel_path(rel_path, path_err, false)) {
+                            violations.push_back({fptr, "pattern", path_err});
+                        }
+                        if (!meta.is_object()) {
+                            violations.push_back({fptr, "type", "File metadata must be an object"});
+                            continue;
+                        }
+                        for (const auto& [fk, _] : meta.as_object()) {
+                            if (!kAllowedFileKeys.count(fk)) {
+                                violations.push_back({fptr + "/" + json_pointer_escape(fk), "additionalProperties", "Unknown file metadata property '" + fk + "'"});
                             }
-                            if (!meta.is_object()) {
-                                violations.push_back({fptr, "type", "File metadata must be an object"});
-                                continue;
-                            }
-                            if (!is_hex64(meta.get_string("sha256"))) {
-                                violations.push_back({fptr + "/sha256", "pattern", "File sha256 must be 64 lowercase hex chars"});
-                            }
-                            if (!meta.contains("size") || !meta.at_or_null("size").is_int() || meta.get_int("size") < 0) {
-                                violations.push_back({fptr + "/size", "minimum", "File size must be a non-negative integer"});
-                            }
-                            if (meta.contains("executable") && !meta.at_or_null("executable").is_bool()) {
-                                violations.push_back({fptr + "/executable", "type", "File executable must be a boolean"});
-                            }
+                        }
+                        if (!is_hex64(meta.get_string("sha256"))) {
+                            violations.push_back({fptr + "/sha256", "pattern", "File sha256 must be 64 lowercase hex chars"});
+                        }
+                        if (!meta.contains("size") || !meta.at_or_null("size").is_exact_integer() || meta.get_int("size") < 0) {
+                            violations.push_back({fptr + "/size", "minimum", "File size must be a non-negative integer"});
+                        }
+                        if (meta.contains("executable") && !meta.at_or_null("executable").is_bool()) {
+                            violations.push_back({fptr + "/executable", "type", "File executable must be a boolean"});
                         }
                     }
                 }
@@ -531,18 +660,43 @@ inline std::vector<SchemaViolation> validate_registry_package(const JsonValue& d
         violations.push_back({pointer_prefix, "type", "Registry package must be an object"});
         return violations;
     }
-    if (!doc.contains("schema_version") || !doc.at_or_null("schema_version").is_int() || doc.get_int("schema_version") != 1) {
+    static const std::set<std::string> kAllowedRoot = {
+        "schema_version", "name", "description", "latest", "homepage",
+        "license", "store_url", "bridge", "versions"
+    };
+    static const std::set<std::string> kAllowedVer = {
+        "download_url", "archive_sha256", "godot_version", "engine_flavor",
+        "dependencies", "bin", "executable_paths", "requires_editor",
+        "resource_pack", "strip_single_root", "subfolder", "yanked"
+    };
+    for (const auto& [k, _] : doc.as_object()) {
+        if (!kAllowedRoot.count(k)) {
+            violations.push_back({pointer_prefix + "/" + json_pointer_escape(k), "additionalProperties", "Unknown registry package property '" + k + "'"});
+        }
+    }
+    if (!doc.contains("schema_version") || !doc.at_or_null("schema_version").is_exact_integer() || doc.get_int("schema_version") != 1) {
         violations.push_back({pointer_prefix + "/schema_version", "const", "schema_version must be integer 1"});
     }
     if (!doc.contains("name") || !doc.at_or_null("name").is_string() || !is_valid_pkg_id(doc.get_string("name"))) {
         violations.push_back({pointer_prefix + "/name", "pattern", "Invalid registry package name"});
+    }
+    for (const char* skey : {"description", "latest", "homepage", "license"}) {
+        if (doc.contains(skey) && !doc.at_or_null(skey).is_string()) {
+            violations.push_back({pointer_prefix + "/" + skey, "type", std::string(skey) + " must be a string"});
+        }
+    }
+    if (doc.contains("store_url") && (!doc.at_or_null("store_url").is_string() || !is_safe_https_url(doc.get_string("store_url")))) {
+        violations.push_back({pointer_prefix + "/store_url", "pattern", "store_url must match ^https://\\S+$"});
+    }
+    if (doc.contains("bridge") && !doc.at_or_null("bridge").is_object()) {
+        violations.push_back({pointer_prefix + "/bridge", "type", "bridge must be an object"});
     }
     if (!doc.contains("versions") || !doc.at_or_null("versions").is_object()) {
         violations.push_back({pointer_prefix + "/versions", "required", "Missing required object property 'versions'"});
         return violations;
     }
     for (const auto& [ver_str, ver_meta] : doc.at_or_null("versions").as_object()) {
-        std::string vptr = pointer_prefix + "/versions/" + ver_str;
+        std::string vptr = pointer_prefix + "/versions/" + json_pointer_escape(ver_str);
         if (!SemVer::parse(ver_str)) {
             violations.push_back({vptr, "pattern", "Invalid SemVer version key '" + ver_str + "'"});
         }
@@ -550,9 +704,14 @@ inline std::vector<SchemaViolation> validate_registry_package(const JsonValue& d
             violations.push_back({vptr, "type", "Version metadata must be an object"});
             continue;
         }
+        for (const auto& [vk, _] : ver_meta.as_object()) {
+            if (!kAllowedVer.count(vk)) {
+                violations.push_back({vptr + "/" + json_pointer_escape(vk), "additionalProperties", "Unknown version property '" + vk + "'"});
+            }
+        }
         if (!ver_meta.contains("download_url") || !ver_meta.at_or_null("download_url").is_string() ||
-            ver_meta.get_string("download_url").empty()) {
-            violations.push_back({vptr + "/download_url", "required", "Missing required string property 'download_url'"});
+            !is_valid_registry_or_download_url(ver_meta.get_string("download_url"))) {
+            violations.push_back({vptr + "/download_url", "required", "Missing required valid string property 'download_url'"});
         }
         if (ver_meta.contains("archive_sha256")) {
             if (!ver_meta.at_or_null("archive_sha256").is_string()) {
@@ -561,6 +720,48 @@ inline std::vector<SchemaViolation> validate_registry_package(const JsonValue& d
                 std::string sha = ver_meta.get_string("archive_sha256");
                 if (!sha.empty() && !is_hex64(sha)) {
                     violations.push_back({vptr + "/archive_sha256", "pattern", "archive_sha256 must be 64 lowercase hex chars"});
+                }
+            }
+        }
+        for (const char* skey : {"godot_version", "resource_pack", "subfolder"}) {
+            if (ver_meta.contains(skey) && !ver_meta.at_or_null(skey).is_string()) {
+                violations.push_back({vptr + "/" + skey, "type", std::string(skey) + " must be a string"});
+            }
+        }
+        if (ver_meta.contains("engine_flavor")) {
+            auto fl = ver_meta.get_string("engine_flavor");
+            if (!ver_meta.at_or_null("engine_flavor").is_string() || (fl != "any" && fl != "standard" && fl != "mono")) {
+                violations.push_back({vptr + "/engine_flavor", "enum", "engine_flavor must be any, standard, or mono"});
+            }
+        }
+        for (const char* bkey : {"requires_editor", "strip_single_root", "yanked"}) {
+            if (ver_meta.contains(bkey) && !ver_meta.at_or_null(bkey).is_bool()) {
+                violations.push_back({vptr + "/" + bkey, "type", std::string(bkey) + " must be a boolean"});
+            }
+        }
+        for (const char* mkey : {"dependencies", "bin"}) {
+            if (ver_meta.contains(mkey)) {
+                const auto& mv = ver_meta.at_or_null(mkey);
+                if (!mv.is_object()) {
+                    violations.push_back({vptr + "/" + mkey, "type", std::string(mkey) + " must be an object"});
+                } else {
+                    for (const auto& [mk, mval] : mv.as_object()) {
+                        if (!mval.is_string()) {
+                            violations.push_back({vptr + "/" + mkey + "/" + json_pointer_escape(mk), "type", std::string(mkey) + " value must be a string"});
+                        }
+                    }
+                }
+            }
+        }
+        if (ver_meta.contains("executable_paths")) {
+            const auto& ev = ver_meta.at_or_null("executable_paths");
+            if (!ev.is_array()) {
+                violations.push_back({vptr + "/executable_paths", "type", "executable_paths must be an array"});
+            } else {
+                for (size_t idx = 0; idx < ev.as_array().size(); ++idx) {
+                    if (!ev.as_array()[idx].is_string()) {
+                        violations.push_back({vptr + "/executable_paths/" + std::to_string(idx), "type", "executable_paths item must be a string"});
+                    }
                 }
             }
         }
@@ -574,25 +775,80 @@ inline std::vector<SchemaViolation> validate_registry_index(const JsonValue& doc
         violations.push_back({"", "type", "Registry index must be an object"});
         return violations;
     }
-    if (!doc.contains("index_version") || !doc.at_or_null("index_version").is_int() || doc.get_int("index_version") != 1) {
+    static const std::set<std::string> kAllowedRoot = {
+        "index_version", "name", "generated_at", "layout", "packages_path_template", "packages", "package_details"
+    };
+    for (const auto& [k, _] : doc.as_object()) {
+        if (!kAllowedRoot.count(k)) {
+            violations.push_back({"/" + json_pointer_escape(k), "additionalProperties", "Unknown registry index property '" + k + "'"});
+        }
+    }
+    if (!doc.contains("index_version") || !doc.at_or_null("index_version").is_exact_integer() || doc.get_int("index_version") != 1) {
         violations.push_back({"/index_version", "const", "index_version must be integer 1"});
     }
     if (!doc.contains("name") || !doc.at_or_null("name").is_string() || doc.get_string("name").empty()) {
         violations.push_back({"/name", "required", "Missing required non-empty string property 'name'"});
     }
+    if (doc.contains("generated_at")) {
+        if (!doc.at_or_null("generated_at").is_string() || !is_valid_iso8601_datetime(doc.get_string("generated_at"))) {
+            violations.push_back({"/generated_at", "format", "generated_at must be an ISO-8601 date-time string"});
+        }
+    }
     std::string layout = doc.get_string("layout");
     if (!doc.contains("layout") || !doc.at_or_null("layout").is_string() || (layout != "inline" && layout != "sharded")) {
         violations.push_back({"/layout", "enum", "layout must be one of: inline, sharded"});
     }
+    if (doc.contains("packages_path_template")) {
+        if (!doc.at_or_null("packages_path_template").is_string() || doc.get_string("packages_path_template").empty()) {
+            violations.push_back({"/packages_path_template", "minLength", "packages_path_template must be a non-empty string"});
+        }
+    }
+    if (layout == "sharded" && (!doc.contains("packages_path_template") ||
+        !doc.at_or_null("packages_path_template").is_string() ||
+        doc.get_string("packages_path_template").empty())) {
+        violations.push_back({"/packages_path_template", "required", "sharded layout requires non-empty 'packages_path_template'"});
+    }
     if (!doc.contains("packages") || !doc.at_or_null("packages").is_object()) {
         violations.push_back({"/packages", "required", "Missing required object property 'packages'"});
+    } else {
+        for (const auto& [pkg_id, pentry] : doc.at_or_null("packages").as_object()) {
+            std::string pptr = "/packages/" + json_pointer_escape(pkg_id);
+            if (!is_valid_pkg_id(pkg_id)) {
+                violations.push_back({pptr, "propertyNames", "Invalid package ID '" + pkg_id + "'"});
+            }
+            if (!pentry.is_object()) {
+                violations.push_back({pptr, "type", "Package index entry must be an object"});
+                continue;
+            }
+            for (const char* skey : {"latest", "description", "godot_versions", "bridge_source"}) {
+                if (pentry.contains(skey) && !pentry.at_or_null(skey).is_string()) {
+                    violations.push_back({pptr + "/" + skey, "type", std::string(skey) + " must be a string"});
+                }
+            }
+            if (pentry.contains("tags")) {
+                const auto& tv = pentry.at_or_null("tags");
+                if (!tv.is_array()) {
+                    violations.push_back({pptr + "/tags", "type", "tags must be an array of strings"});
+                } else {
+                    for (size_t idx = 0; idx < tv.as_array().size(); ++idx) {
+                        if (!tv.as_array()[idx].is_string()) {
+                            violations.push_back({pptr + "/tags/" + std::to_string(idx), "type", "tag must be a string"});
+                        }
+                    }
+                }
+            }
+        }
     }
     if (doc.contains("package_details")) {
         if (!doc.at_or_null("package_details").is_object()) {
             violations.push_back({"/package_details", "type", "package_details must be an object"});
         } else {
             for (const auto& [pkg_id, details] : doc.at_or_null("package_details").as_object()) {
-                auto nested = validate_registry_package(details, "/package_details/" + pkg_id);
+                std::string dptr = "/package_details/" + json_pointer_escape(pkg_id);
+                if (!is_valid_pkg_id(pkg_id)) {
+                    violations.push_back({dptr, "propertyNames", "Invalid package ID '" + pkg_id + "'"});
+                }
+                auto nested = validate_registry_package(details, dptr);
                 violations.insert(violations.end(), nested.begin(), nested.end());
             }
         }
@@ -612,7 +868,7 @@ inline std::vector<SchemaViolation> validate_cli_envelope(const JsonValue& doc) 
     };
     for (const auto& [key, _] : doc.as_object()) {
         if (!kAllowedKeys.count(key)) {
-            violations.push_back({"/" + key, "additionalProperties", "Unknown envelope property '" + key + "'"});
+            violations.push_back({"/" + json_pointer_escape(key), "additionalProperties", "Unknown envelope property '" + key + "'"});
         }
     }
     for (const char* req : {"schema_version", "command", "gdpm_version", "ok", "exit_code", "duration_ms", "data", "warnings", "error"}) {
@@ -620,7 +876,7 @@ inline std::vector<SchemaViolation> validate_cli_envelope(const JsonValue& doc) 
             violations.push_back({std::string("/") + req, "required", std::string("Missing required property '") + req + "'"});
         }
     }
-    if (!doc.at_or_null("schema_version").is_int() || doc.get_int("schema_version") != 1) {
+    if (!doc.at_or_null("schema_version").is_exact_integer() || doc.get_int("schema_version") != 1) {
         violations.push_back({"/schema_version", "const", "schema_version must be integer 1"});
     }
     if (!doc.at_or_null("command").is_string() || doc.get_string("command").empty()) {
@@ -633,10 +889,10 @@ inline std::vector<SchemaViolation> validate_cli_envelope(const JsonValue& doc) 
         violations.push_back({"/ok", "type", "ok must be a boolean"});
     }
     static const std::set<int64_t> kValidExitCodes = {0, 1, 2, 3, 4, 5, 6, 7, 130};
-    if (!doc.at_or_null("exit_code").is_int() || !kValidExitCodes.count(doc.get_int("exit_code"))) {
+    if (!doc.at_or_null("exit_code").is_exact_integer() || !kValidExitCodes.count(doc.get_int("exit_code"))) {
         violations.push_back({"/exit_code", "enum", "Invalid exit_code"});
     }
-    if (!doc.at_or_null("duration_ms").is_int() || doc.get_int("duration_ms") < 0) {
+    if (!doc.at_or_null("duration_ms").is_exact_integer() || doc.get_int("duration_ms") < 0) {
         violations.push_back({"/duration_ms", "minimum", "duration_ms must be a non-negative integer"});
     }
     if (!doc.at_or_null("warnings").is_array()) {
@@ -666,7 +922,14 @@ inline std::vector<SchemaViolation> validate_cli_envelope(const JsonValue& doc) 
             if (!doc.at_or_null("error").is_object()) {
                 violations.push_back({"/error", "type", "error must be an object when ok is false"});
             } else {
+                static const std::set<std::string> kAllowedErrKeys = {"code", "message", "context", "remediation"};
+                static const std::set<std::string> kAllowedRemKeys = {"action", "description", "command", "safe_auto"};
                 const auto& err_obj = doc.at_or_null("error");
+                for (const auto& [ek, _] : err_obj.as_object()) {
+                    if (!kAllowedErrKeys.count(ek)) {
+                        violations.push_back({"/error/" + json_pointer_escape(ek), "additionalProperties", "Unknown error property '" + ek + "'"});
+                    }
+                }
                 std::string code = err_obj.get_string("code");
                 bool known_code = false;
                 for (const auto& entry : canonical_error_catalog()) {
@@ -686,6 +949,33 @@ inline std::vector<SchemaViolation> validate_cli_envelope(const JsonValue& doc) 
                 }
                 if (!err_obj.contains("remediation") || !err_obj.at_or_null("remediation").is_array()) {
                     violations.push_back({"/error/remediation", "required", "error.remediation must be an array"});
+                } else {
+                    const auto& rem_arr = err_obj.at_or_null("remediation").as_array();
+                    for (size_t idx = 0; idx < rem_arr.size(); ++idx) {
+                        std::string rptr = "/error/remediation/" + std::to_string(idx);
+                        if (!rem_arr[idx].is_object()) {
+                            violations.push_back({rptr, "type", "remediation item must be an object"});
+                            continue;
+                        }
+                        const auto& ri = rem_arr[idx];
+                        for (const auto& [rk, _] : ri.as_object()) {
+                            if (!kAllowedRemKeys.count(rk)) {
+                                violations.push_back({rptr + "/" + json_pointer_escape(rk), "additionalProperties", "Unknown remediation property '" + rk + "'"});
+                            }
+                        }
+                        if (!ri.contains("action") || !ri.at_or_null("action").is_string() || ri.get_string("action").empty()) {
+                            violations.push_back({rptr + "/action", "required", "remediation action must be a non-empty string"});
+                        }
+                        if (!ri.contains("description") || !ri.at_or_null("description").is_string() || ri.get_string("description").empty()) {
+                            violations.push_back({rptr + "/description", "required", "remediation description must be a non-empty string"});
+                        }
+                        if (ri.contains("command") && !ri.at_or_null("command").is_string()) {
+                            violations.push_back({rptr + "/command", "type", "remediation command must be a string"});
+                        }
+                        if (!ri.contains("safe_auto") || !ri.at_or_null("safe_auto").is_bool()) {
+                            violations.push_back({rptr + "/safe_auto", "required", "remediation safe_auto must be a boolean"});
+                        }
+                    }
                 }
             }
         }
@@ -702,9 +992,15 @@ inline std::vector<SchemaViolation> validate_mcp_plan(const JsonValue& doc) {
     static const std::set<std::string> kAllowedKeys = {
         "plan_hash", "manifest_hash", "operations", "risk_summary"
     };
+    static const std::set<std::string> kAllowedOpKeys = {
+        "action", "pkg_id", "version", "source", "installed"
+    };
+    static const std::set<std::string> kAllowedRiskKeys = {
+        "tool_scripts", "editor_plugins", "gdextensions", "executable_paths", "requires_editor"
+    };
     for (const auto& [key, _] : doc.as_object()) {
         if (!kAllowedKeys.count(key)) {
-            violations.push_back({"/" + key, "additionalProperties", "Unknown plan property '" + key + "'"});
+            violations.push_back({"/" + json_pointer_escape(key), "additionalProperties", "Unknown plan property '" + key + "'"});
         }
     }
     if (!is_prefixed_sha256(doc.get_string("plan_hash"))) {
@@ -717,8 +1013,33 @@ inline std::vector<SchemaViolation> validate_mcp_plan(const JsonValue& doc) {
         violations.push_back({"/operations", "required", "operations must be an array"});
     } else {
         for (size_t idx = 0; idx < doc.at_or_null("operations").as_array().size(); ++idx) {
-            if (!doc.at_or_null("operations").as_array()[idx].is_object()) {
-                violations.push_back({"/operations/" + std::to_string(idx), "type", "operation item must be an object"});
+            std::string optr = "/operations/" + std::to_string(idx);
+            const auto& op = doc.at_or_null("operations").as_array()[idx];
+            if (!op.is_object()) {
+                violations.push_back({optr, "type", "operation item must be an object"});
+                continue;
+            }
+            for (const auto& [ok, _] : op.as_object()) {
+                if (!kAllowedOpKeys.count(ok)) {
+                    violations.push_back({optr + "/" + json_pointer_escape(ok), "additionalProperties", "Unknown operation property '" + ok + "'"});
+                }
+            }
+            std::string act = op.get_string("action");
+            if (!op.contains("action") || !op.at_or_null("action").is_string() ||
+                (act != "add" && act != "keep" && act != "remove" && act != "update")) {
+                violations.push_back({optr + "/action", "enum", "operation action must be add, keep, remove, or update"});
+            }
+            if (!op.contains("pkg_id") || !op.at_or_null("pkg_id").is_string() || op.get_string("pkg_id").empty()) {
+                violations.push_back({optr + "/pkg_id", "minLength", "operation pkg_id must be a non-empty string"});
+            }
+            if (op.contains("version") && !op.at_or_null("version").is_string()) {
+                violations.push_back({optr + "/version", "type", "operation version must be a string"});
+            }
+            if (op.contains("source") && !op.at_or_null("source").is_string()) {
+                violations.push_back({optr + "/source", "type", "operation source must be a string"});
+            }
+            if (op.contains("installed") && !op.at_or_null("installed").is_bool()) {
+                violations.push_back({optr + "/installed", "type", "operation installed must be a boolean"});
             }
         }
     }
@@ -726,9 +1047,21 @@ inline std::vector<SchemaViolation> validate_mcp_plan(const JsonValue& doc) {
         violations.push_back({"/risk_summary", "required", "risk_summary must be an object"});
     } else {
         const auto& rs = doc.at_or_null("risk_summary");
+        for (const auto& [rk, _] : rs.as_object()) {
+            if (!kAllowedRiskKeys.count(rk)) {
+                violations.push_back({"/risk_summary/" + json_pointer_escape(rk), "additionalProperties", "Unknown risk_summary property '" + rk + "'"});
+            }
+        }
         for (const char* arr_key : {"tool_scripts", "editor_plugins", "gdextensions", "executable_paths"}) {
             if (!rs.contains(arr_key) || !rs.at_or_null(arr_key).is_array()) {
                 violations.push_back({std::string("/risk_summary/") + arr_key, "required", std::string(arr_key) + " must be an array"});
+            } else {
+                const auto& av = rs.at_or_null(arr_key).as_array();
+                for (size_t idx = 0; idx < av.size(); ++idx) {
+                    if (!av[idx].is_string()) {
+                        violations.push_back({std::string("/risk_summary/") + arr_key + "/" + std::to_string(idx), "type", "risk_summary item must be a string"});
+                    }
+                }
             }
         }
         if (!rs.contains("requires_editor") || !rs.at_or_null("requires_editor").is_bool()) {
@@ -750,16 +1083,20 @@ inline std::vector<SchemaViolation> validate_cas_project_refs(const JsonValue& d
     };
     for (const auto& [key, _] : doc.as_object()) {
         if (!kAllowedKeys.count(key)) {
-            violations.push_back({"/" + key, "additionalProperties", "Unknown property '" + key + "'"});
+            violations.push_back({"/" + json_pointer_escape(key), "additionalProperties", "Unknown property '" + key + "'"});
         }
     }
-    if (!doc.contains("schema_version") || !doc.at_or_null("schema_version").is_int() || doc.get_int("schema_version") != 1) {
+    if (!doc.contains("schema_version") || !doc.at_or_null("schema_version").is_exact_integer() || doc.get_int("schema_version") != 1) {
         violations.push_back({"/schema_version", "const", "schema_version must be integer 1"});
     }
     for (const char* str_key : {"project_root", "lockfile", "last_seen_at"}) {
         if (!doc.contains(str_key) || !doc.at_or_null(str_key).is_string() || doc.get_string(str_key).empty()) {
             violations.push_back({std::string("/") + str_key, "required", std::string("Missing non-empty string property '") + str_key + "'"});
         }
+    }
+    if (doc.contains("last_seen_at") && doc.at_or_null("last_seen_at").is_string() &&
+        !is_valid_iso8601_datetime(doc.get_string("last_seen_at"))) {
+        violations.push_back({"/last_seen_at", "format", "last_seen_at must be an ISO-8601 date-time string"});
     }
     if (!is_hex64(doc.get_string("lockfile_sha256"))) {
         violations.push_back({"/lockfile_sha256", "pattern", "lockfile_sha256 must be 64 lowercase hex chars"});

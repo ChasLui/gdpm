@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import argparse
 import json
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -100,11 +107,28 @@ def check_git_hooks_configured(repo_root: Path) -> bool:
 def inspect_harnesses(repo_root: Path) -> dict[str, dict[str, object]]:
     results: dict[str, dict[str, object]] = {}
     for harness_name, required_files in HARNESS_SPECS.items():
-        missing = [rel for rel in required_files if not (repo_root / rel).is_file()]
+        missing: list[str] = []
+        invalid: list[str] = []
+        for rel in required_files:
+            full_path = repo_root / rel
+            if not full_path.is_file():
+                missing.append(rel)
+                continue
+            if full_path.suffix == ".json":
+                try:
+                    json.loads(full_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as error:
+                    invalid.append(f"{rel}: {error}")
+            elif full_path.suffix == ".toml" and tomllib is not None:
+                try:
+                    tomllib.loads(full_path.read_text(encoding="utf-8"))
+                except (OSError, tomllib.TOMLDecodeError) as error:
+                    invalid.append(f"{rel}: {error}")
         results[harness_name] = {
-            "ok": len(missing) == 0,
+            "ok": len(missing) == 0 and len(invalid) == 0,
             "file_count": len(required_files) - len(missing),
             "missing": missing,
+            "invalid": invalid,
         }
     return results
 
@@ -117,7 +141,14 @@ def build_report(repo_root: Path, portable: bool) -> dict[str, object]:
     git_hooks_ok = check_git_hooks_configured(repo_root)
     all_harnesses_ok = all(bool(entry["ok"]) for entry in harnesses.values())
     if portable:
-        binary_label = "build/gdpm" if gdpm_binary else None
+        if gdpm_binary:
+            build_root = (repo_root / "build").resolve()
+            if gdpm_binary.resolve().is_relative_to(build_root):
+                binary_label = f"build/{gdpm_binary.name}"
+            else:
+                binary_label = gdpm_binary.name
+        else:
+            binary_label = None
         repo_label = "."
     else:
         binary_label = str(gdpm_binary) if gdpm_binary else None

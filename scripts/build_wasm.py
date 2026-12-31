@@ -63,12 +63,16 @@ def compute_sha256(file_path: Path) -> str:
     return digest.hexdigest()
 
 
-def build_emxx_arguments(out_js_arg: str) -> list[str]:
+def build_emxx_arguments(
+    out_js_arg: str,
+    source_files: tuple[str, ...] = SOURCE_FILES,
+    emxx_bin: str = "em++",
+) -> list[str]:
     exported_fns = "[" + ",".join(f"'{name}'" for name in EXPORTED_FUNCTIONS) + "]"
     exported_runtime = "[" + ",".join(f"'{name}'" for name in EXPORTED_RUNTIME_METHODS) + "]"
     return [
-        "em++",
-        *SOURCE_FILES,
+        emxx_bin,
+        *source_files,
         "-std=c++20",
         "-O2",
         "-Wall",
@@ -94,17 +98,25 @@ def build_emxx_arguments(out_js_arg: str) -> list[str]:
     ]
 
 
+def resolve_emxx_binary() -> str | None:
+    if os.name == "nt":
+        hit = shutil.which("em++.bat")
+        if hit:
+            return hit
+    return shutil.which("em++")
+
+
 def resolve_backend(requested: str) -> str:
     if requested != "auto":
         return requested
-    if shutil.which("em++"):
+    if resolve_emxx_binary():
         return "native"
     if shutil.which("docker"):
         return "docker"
     raise RuntimeError("Neither em++ nor docker is available to build gdpm.wasm")
 
 
-def verify_output(out_dir: Path) -> dict[str, object]:
+def verify_output(out_dir: Path, repo_root: Path = REPO_ROOT) -> dict[str, object]:
     wasm_path = out_dir / "gdpm.wasm"
     js_path = out_dir / "gdpm.js"
     if not wasm_path.is_file() or not js_path.is_file():
@@ -112,17 +124,20 @@ def verify_output(out_dir: Path) -> dict[str, object]:
     wasm_bytes = wasm_path.read_bytes()
     if len(wasm_bytes) < 32768 or wasm_bytes[:8] != _audit_common.WASM_MAGIC:
         raise RuntimeError(f"Invalid WASM artifact at {wasm_path}")
+    wasm_path_hit = _audit_common.PERSONAL_PATH_PATTERN.search(wasm_bytes.decode("latin-1", errors="ignore"))
+    if wasm_path_hit:
+        raise RuntimeError(f"Personal path leaked in generated gdpm.wasm: {wasm_path_hit.group(0)}")
     js_text = js_path.read_text(encoding="utf-8", errors="replace")
     path_hit = _audit_common.PERSONAL_PATH_PATTERN.search(js_text)
     if path_hit:
         raise RuntimeError(f"Personal path leaked in generated gdpm.js: {path_hit.group(0)}")
     manifest: dict[str, object] = {
         "abi_version": 1,
-        "core_version": parse_core_version(REPO_ROOT),
+        "core_version": parse_core_version(repo_root),
         "wasm_file": "gdpm.wasm",
         "js_file": "gdpm.js",
         "wasm_bytes": len(wasm_bytes),
-        "js_bytes": len(js_text.encode("utf-8")),
+        "js_bytes": js_path.stat().st_size,
         "wasm_sha256": compute_sha256(wasm_path),
         "js_sha256": compute_sha256(js_path),
         "exports": [name.lstrip("_") for name in EXPORTED_FUNCTIONS],
@@ -136,13 +151,22 @@ def verify_output(out_dir: Path) -> dict[str, object]:
     return manifest
 
 
+def _format_bind_mount(source_path: Path, target_path: str) -> str:
+    raw_source = str(source_path)
+    if any(ch in raw_source for ch in (",", '"', "\n", "\r")):
+        raw_source = '"' + raw_source.replace('"', '""') + '"'
+    return f"type=bind,source={raw_source},target={target_path}"
+
+
 def run_build(repo_root: Path, out_dir: Path, backend: str, docker_image: str) -> dict[str, object]:
     repo_root = repo_root.resolve()
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    source_files = parse_core_sources(repo_root)
     selected_backend = resolve_backend(backend)
     if selected_backend == "native":
-        cmd = build_emxx_arguments(str(out_dir / "gdpm.js"))
+        emxx_bin = resolve_emxx_binary() or "em++"
+        cmd = build_emxx_arguments(str(out_dir / "gdpm.js"), source_files=source_files, emxx_bin=emxx_bin)
         proc = subprocess.run(cmd, cwd=repo_root, timeout=600)
     else:
         try:
@@ -151,7 +175,7 @@ def run_build(repo_root: Path, out_dir: Path, backend: str, docker_image: str) -
             extra_mounts: list[str] = []
         except ValueError:
             out_js_in_container = "/out/gdpm.js"
-            extra_mounts = ["-v", f"{out_dir}:/out"]
+            extra_mounts = ["--mount", _format_bind_mount(out_dir, "/out")]
         user_args: list[str] = []
         if hasattr(os, "getuid") and hasattr(os, "getgid"):
             user_args = ["-u", f"{os.getuid()}:{os.getgid()}"]
@@ -160,18 +184,22 @@ def run_build(repo_root: Path, out_dir: Path, backend: str, docker_image: str) -
             "run",
             "--rm",
             *user_args,
-            "-v",
-            f"{repo_root}:/work",
+            "-e",
+            "EM_CACHE=/tmp/emcache",
+            "-e",
+            "HOME=/tmp",
+            "--mount",
+            _format_bind_mount(repo_root, "/work"),
             *extra_mounts,
             "-w",
             "/work",
             docker_image,
-            *build_emxx_arguments(out_js_in_container),
+            *build_emxx_arguments(out_js_in_container, source_files=source_files, emxx_bin="em++"),
         ]
         proc = subprocess.run(cmd, cwd=repo_root, timeout=600)
     if proc.returncode != 0:
         raise RuntimeError(f"WASM build failed with exit code {proc.returncode}")
-    return verify_output(out_dir)
+    return verify_output(out_dir, repo_root=repo_root)
 
 
 def parse_arguments() -> argparse.Namespace:

@@ -30,7 +30,7 @@ jobs:
               r"^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)"
               r"(\([a-z0-9._/-]+\))?!?: .{1,120}$"
           )
-          if not pattern.match(title):
+          if not pattern.match(title) and not title.startswith('Revert "'):
               print(f"ERROR: PR title does not follow Conventional Commits: {title!r}", file=sys.stderr)
               print("Example: feat(cli): add --static-only verification flag", file=sys.stderr)
               sys.exit(1)

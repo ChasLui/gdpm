@@ -102,7 +102,11 @@ function createMockOpfsStorage() {
             throw makeNotFound(name);
           }
         }
-        if (child.kind !== "directory") throw new Error(`${name} is not a directory`);
+        if (child.kind !== "directory") {
+          const err = new Error(`${name} is not a directory`);
+          err.name = "TypeMismatchError";
+          throw err;
+        }
         return makeDirHandle(child);
       },
       async getFileHandle(name, options) {
@@ -115,7 +119,11 @@ function createMockOpfsStorage() {
             throw makeNotFound(name);
           }
         }
-        if (child.kind !== "file") throw new Error(`${name} is not a file`);
+        if (child.kind !== "file") {
+          const err = new Error(`${name} is not a file`);
+          err.name = "TypeMismatchError";
+          throw err;
+        }
         return makeFileHandle(child);
       },
       async removeEntry(name) {
@@ -232,10 +240,13 @@ const nsNode = mock.rootNode.children.get("gdpm-test-v1");
 assert.ok(nsNode, "Missing OPFS namespace dir");
 const wsNode = nsNode.children.get("workspace");
 const storeNode = nsNode.children.get("store");
+const metaNode = nsNode.children.get("_meta");
 assert.ok(wsNode.children.has("godot-lock.json"), "godot-lock.json not persisted in OPFS");
-assert.ok(wsNode.children.has(".gdpm_opfs_meta.json"), "Missing workspace OPFS meta sidecar");
-assert.ok(storeNode.children.has(".gdpm_opfs_meta.json"), "Missing store OPFS meta sidecar");
-const storeMeta = JSON.parse(new TextDecoder().decode(storeNode.children.get(".gdpm_opfs_meta.json").data));
+assert.equal(wsNode.children.has(".gdpm_opfs_meta.json"), false, "Legacy workspace OPFS meta sidecar must not exist in mirrored tree");
+assert.equal(storeNode.children.has(".gdpm_opfs_meta.json"), false, "Legacy store OPFS meta sidecar must not exist in mirrored tree");
+assert.ok(metaNode && metaNode.children.has("workspace.json"), "Missing workspace OPFS meta sidecar under _meta/");
+assert.ok(metaNode && metaNode.children.has("store.json"), "Missing store OPFS meta sidecar under _meta/");
+const storeMeta = JSON.parse(new TextDecoder().decode(metaNode.children.get("store.json").data));
 const blobRelKeys = Object.keys(storeMeta.modes).filter((key) => key.startsWith("files/"));
 assert.ok(blobRelKeys.length > 0, "Expected persisted CAS blobs in store meta");
 assert.equal(storeMeta.modes[blobRelKeys[0]], 0o444, "Expected CAS blob mode 0o444 preserved");
@@ -417,5 +428,53 @@ vfsFallback.mountPoint("/workspace", "workspace", 0o755);
 vfsFallback.mountPoint("/store", "store", 0o700);
 await vfsFallback.syncAll(false);
 
+const modCollision1 = await createGdpmModule({ wasmBinary });
+const vfsCollision1 = createOpfsVfs(modCollision1.FS, { storageApi: mock.storageApi, namespace: "gdpm-edge-v1" });
+assert.equal(await vfsCollision1.init("opfs"), "opfs-sync-handle");
+vfsCollision1.mountPoint("/workspace", "workspace", 0o755);
+vfsCollision1.mountPoint("/store", "store", 0o700);
+modCollision1.FS.mkdirTree("/workspace/.gdpm_opfs_meta.json");
+modCollision1.FS.writeFile("/workspace/.gdpm_opfs_meta.json/inside.txt", "user-dir");
+modCollision1.FS.writeFile("/workspace/morph", "as-file-1");
+await vfsCollision1.syncAll(false);
+
+const modCollision2 = await createGdpmModule({ wasmBinary });
+const vfsCollision2 = createOpfsVfs(modCollision2.FS, { storageApi: mock.storageApi, namespace: "gdpm-edge-v1" });
+await vfsCollision2.init("opfs");
+vfsCollision2.mountPoint("/workspace", "workspace", 0o755);
+vfsCollision2.mountPoint("/store", "store", 0o700);
+await vfsCollision2.syncAll(true);
+assert.equal(
+  modCollision2.FS.readFile("/workspace/.gdpm_opfs_meta.json/inside.txt", { encoding: "utf8" }),
+  "user-dir",
+  "User directory named .gdpm_opfs_meta.json must survive reload"
+);
+assert.equal(modCollision2.FS.readFile("/workspace/morph", { encoding: "utf8" }), "as-file-1");
+modCollision2.FS.unlink("/workspace/morph");
+modCollision2.FS.mkdirTree("/workspace/morph");
+modCollision2.FS.writeFile("/workspace/morph/child.txt", "as-dir");
+await vfsCollision2.syncAll(false);
+
+const modCollision3 = await createGdpmModule({ wasmBinary });
+const vfsCollision3 = createOpfsVfs(modCollision3.FS, { storageApi: mock.storageApi, namespace: "gdpm-edge-v1" });
+await vfsCollision3.init("opfs");
+vfsCollision3.mountPoint("/workspace", "workspace", 0o755);
+vfsCollision3.mountPoint("/store", "store", 0o700);
+await vfsCollision3.syncAll(true);
+assert.equal(modCollision3.FS.readFile("/workspace/morph/child.txt", { encoding: "utf8" }), "as-dir");
+modCollision3.FS.unlink("/workspace/morph/child.txt");
+modCollision3.FS.rmdir("/workspace/morph");
+modCollision3.FS.writeFile("/workspace/morph", "as-file-2");
+await vfsCollision3.syncAll(false);
+
+const modCollision4 = await createGdpmModule({ wasmBinary });
+const vfsCollision4 = createOpfsVfs(modCollision4.FS, { storageApi: mock.storageApi, namespace: "gdpm-edge-v1" });
+await vfsCollision4.init("opfs");
+vfsCollision4.mountPoint("/workspace", "workspace", 0o755);
+vfsCollision4.mountPoint("/store", "store", 0o700);
+await vfsCollision4.syncAll(true);
+assert.equal(modCollision4.FS.readFile("/workspace/morph", { encoding: "utf8" }), "as-file-2");
+await vfsCollision4.wipeOpfs();
+
 assert.equal(mock.getOpenHandles(), 0, "All OPFS sync handles must be closed");
-console.log(`[PASS] OPFS VFS end-to-end tests passed (${blobRelKeys.length} CAS blobs persisted across reload, same-size tamper caught, delete/ghost/abort/symlink/fallback OK)`);
+console.log(`[PASS] OPFS VFS end-to-end tests passed (${blobRelKeys.length} CAS blobs persisted across reload, same-size tamper caught, delete/ghost/abort/symlink/meta-collision/type-morph/fallback OK)`);

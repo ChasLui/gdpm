@@ -48,9 +48,8 @@ static func find_tier1_local_bin(project_root: String, tool_name: String) -> Str
 	return ""
 
 func build_args(project_root: String, entry_script: String, tool_args: PackedStringArray, requires_editor: bool) -> PackedStringArray:
-	var cmd_args := PackedStringArray(["--headless"])
 	if requires_editor:
-		cmd_args.append("--editor")
-	cmd_args.append_array(PackedStringArray(["--path", project_root, "--script", entry_script, "--"]))
+		return PackedStringArray()
+	var cmd_args := PackedStringArray(["--headless", "--path", project_root, "--script", entry_script, "--"])
 	cmd_args.append_array(tool_args)
 	return cmd_args

@@ -3,6 +3,7 @@
 #include "json_util.hpp"
 #include "../include/gdpm_c_api.h"
 #include <atomic>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -58,7 +59,9 @@ struct CommandResult {
         for (const auto& w : warnings) warns.as_array_mut().push_back(redact_secrets(w));
         o["warnings"] = std::move(warns);
         if (ok) {
-            o["data"] = data;
+            JsonValue safe_data = data;
+            redact_json_value(safe_data);
+            o["data"] = std::move(safe_data);
             o["error"] = nullptr;
         } else {
             o["data"] = nullptr;
@@ -80,6 +83,7 @@ struct CommandResult {
 
 class Engine {
     std::atomic<bool> cancelled_{false};
+    std::mutex exec_mutex_;
     std::string host_godot_version_ = "4.7.2";
     std::string host_engine_flavor_ = "standard";
 

@@ -12,15 +12,19 @@ static func _strip_trailing_slash(raw_path: String) -> String:
 	return p
 
 static func _has_unsafe_shell_chars(p: String) -> bool:
-	for ch in ["&", "|", ";", "^", "<", ">", "\"", "(", ")", "\n", "\r", "%", "!"]:
+	if p.is_empty() or p.begins_with("-") or p.begins_with("/"):
+		if OS.get_name() == "Windows" or p.begins_with("-"):
+			return true
+	for ch in ["&", "|", ";", "^", "<", ">", "\"", "'", "(", ")", "\n", "\r", "%", "!", "$", "`", ",", "="]:
 		if p.find(ch) != -1:
 			return true
-	if OS.get_name() == "Windows" and p.begins_with("/"):
-		return true
 	return false
 
+static func _win_native_path(p: String) -> String:
+	return _strip_trailing_slash(p).replace("/", "\\")
+
 static func is_link_path(abs_path: String) -> bool:
-	var clean := _strip_trailing_slash(abs_path)
+	var clean := _strip_trailing_slash(abs_path).replace("\\", "/")
 	var parent_path := clean.get_base_dir()
 	var entry_name := clean.get_file()
 	if parent_path.is_empty() or entry_name.is_empty():
@@ -36,10 +40,16 @@ static func safe_remove_path(abs_path: String) -> RefCounted:
 		return ResultScript.success(true)
 	if is_link_path(clean):
 		if OS.get_name() == "Windows":
-			if _has_unsafe_shell_chars(clean):
+			var win_clean := _win_native_path(clean)
+			if _has_unsafe_shell_chars(win_clean):
 				return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Unsafe shell characters in junction path")
+			if FileAccess.file_exists(clean):
+				var f_rm := DirAccess.remove_absolute(clean)
+				if f_rm != OK:
+					return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Failed removing file symlink: " + clean)
+				return ResultScript.success(true)
 			var out: Array = []
-			var rc := OS.execute("cmd", ["/c", "rmdir", clean], out, true)
+			var rc := OS.execute("cmd", ["/d", "/s", "/c", "rmdir", win_clean], out, true)
 			if rc != 0:
 				return ResultScript.fail("ERR_FS_IO_FAILED", 6, "Failed removing junction: " + clean)
 		else:
@@ -78,10 +88,12 @@ static func create_dir_link(link_path: String, target_path: String) -> RefCounte
 	var clean_link := _strip_trailing_slash(link_path)
 	var clean_target := _strip_trailing_slash(target_path)
 	if OS.get_name() == "Windows":
-		if _has_unsafe_shell_chars(clean_link) or _has_unsafe_shell_chars(clean_target):
+		var win_link := _win_native_path(clean_link)
+		var win_target := _win_native_path(clean_target)
+		if _has_unsafe_shell_chars(win_link) or _has_unsafe_shell_chars(win_target):
 			return ResultScript.fail("ERR_ZIP_SECURITY_VIOLATION", 5, "Unsafe shell characters in junction path")
 		var out: Array = []
-		var rc := OS.execute("cmd", ["/c", "mklink", "/J", clean_link, clean_target], out, true)
+		var rc := OS.execute("cmd", ["/d", "/s", "/c", "mklink", "/J", win_link, win_target], out, true)
 		if rc != 0:
 			return ResultScript.fail("ERR_FS_IO_FAILED", 6, "mklink /J failed")
 		return ResultScript.success("junction")

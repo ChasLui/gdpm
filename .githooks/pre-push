@@ -12,11 +12,17 @@ def resolve_repo_root() -> Path:
 
 def main() -> int:
     allow_main_push = os.environ.get("GDPM_ALLOW_MAIN_PUSH") == "1"
+    allow_force_push = os.environ.get("GDPM_ALLOW_FORCE_PUSH") == "1"
+    zero_sha = "0" * 40
+    repo_root = resolve_repo_root()
+    saw_ref = False
+    has_non_delete = False
     for raw_line in sys.stdin:
         parts = raw_line.strip().split()
         if len(parts) != 4:
             continue
-        _local_ref, _local_sha, remote_ref, _remote_sha = parts
+        saw_ref = True
+        _local_ref, local_sha, remote_ref, remote_sha = parts
         if remote_ref == "refs/heads/main" and not allow_main_push:
             print(
                 "[pre-push] ERROR: direct push to refs/heads/main is blocked. "
@@ -24,11 +30,41 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
+        if local_sha != zero_sha:
+            has_non_delete = True
+            if remote_sha != zero_sha and not allow_force_push:
+                has_remote = subprocess.run(
+                    ["git", "cat-file", "-e", remote_sha],
+                    cwd=repo_root,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if has_remote.returncode == 0:
+                    ancestor = subprocess.run(
+                        ["git", "merge-base", "--is-ancestor", remote_sha, local_sha],
+                        cwd=repo_root,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    if ancestor.returncode != 0:
+                        print(
+                            f"[pre-push] ERROR: non-fast-forward force push to {remote_ref} is blocked. "
+                            "Set GDPM_ALLOW_FORCE_PUSH=1 for an explicit override.",
+                            file=sys.stderr,
+                        )
+                        return 1
 
-    repo_root = resolve_repo_root()
+    if saw_ref and not has_non_delete:
+        return 0
+
     verify_script = repo_root / "scripts" / "verify_local.py"
     if verify_script.is_file() and os.environ.get("GDPM_SKIP_PREPUSH_STATIC") != "1":
-        result = subprocess.run([sys.executable, str(verify_script), "--static-only"], cwd=repo_root)
+        paseo_run = repo_root / "scripts" / "paseo_run.py"
+        if sys.version_info < (3, 11) and paseo_run.is_file():
+            cmd = [sys.executable, str(paseo_run), "py", str(verify_script), "--static-only"]
+        else:
+            cmd = [sys.executable, str(verify_script), "--static-only"]
+        result = subprocess.run(cmd, cwd=repo_root)
         if result.returncode != 0:
             print("[pre-push] ERROR: static verification gate failed", file=sys.stderr)
             return result.returncode

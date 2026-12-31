@@ -57,13 +57,26 @@ GDPM_API gdpm_result_t gdpm_exec_command(
         if (!ctx || !req_json) {
             cr = gdpm::CommandResult::fail("unknown", 2, "ERR_INVALID_ARGS", "Null ctx or req_json");
         } else {
+            gdpm::JsonValue req;
+            bool parsed_ok = false;
+            std::string cmd_name = "unknown";
             try {
-                gdpm::JsonValue req = gdpm::parse_json(req_json);
-                cr = ctx->engine.execute(req, progress_cb, user_data);
+                req = gdpm::parse_json(req_json);
+                if (req.is_object()) cmd_name = req.get_string("command", "unknown");
+                parsed_ok = true;
             } catch (const std::exception& e) {
                 cr = gdpm::CommandResult::fail("unknown", 2, "ERR_INVALID_ARGS", std::string("Invalid req_json: ") + e.what());
             } catch (...) {
-                cr = gdpm::CommandResult::fail("unknown", 1, "ERR_FS_IO_FAILED", "Unexpected native error during command execution");
+                cr = gdpm::CommandResult::fail("unknown", 2, "ERR_INVALID_ARGS", "Invalid req_json");
+            }
+            if (parsed_ok) {
+                try {
+                    cr = ctx->engine.execute(req, progress_cb, user_data);
+                } catch (const std::exception& e) {
+                    cr = gdpm::CommandResult::fail(cmd_name, 1, "ERR_FS_IO_FAILED", std::string("Native command error: ") + e.what());
+                } catch (...) {
+                    cr = gdpm::CommandResult::fail(cmd_name, 1, "ERR_FS_IO_FAILED", "Unexpected native error during command execution");
+                }
             }
         }
         auto t1 = std::chrono::steady_clock::now();

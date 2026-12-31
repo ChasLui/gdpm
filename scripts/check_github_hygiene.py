@@ -35,6 +35,8 @@ REQUIRED_HOOKS = (
 )
 
 PINNED_ACTION_PATTERN = re.compile(r"^[^/\s]+/[^@\s]+@[0-9a-f]{40}(\s+#\s+\S.*)?$")
+PINNED_ACTION_STRICT = re.compile(r"^[^/\s]+/[^@\s]+@[0-9a-f]{40}$")
+DOCKER_PINNED_PATTERN = re.compile(r"^docker://.+@sha256:[0-9a-f]{64}$")
 UNTRUSTED_INTERPOLATION_TERMS = (
     "github.event.issue.title",
     "github.event.issue.body",
@@ -42,14 +44,54 @@ UNTRUSTED_INTERPOLATION_TERMS = (
     "github.event.pull_request.body",
     "github.event.pull_request.head.ref",
     "github.event.pull_request.head.label",
+    "github.event.pull_request.review_comment.body",
     "github.event.comment.body",
     "github.event.review.body",
     "github.event.discussion.title",
     "github.event.discussion.body",
     "github.event.commits",
     "github.event.head_commit.message",
+    "github.event.workflow_run",
     "github.head_ref",
+    "github.ref_name",
+    "inputs.",
 )
+EXPRESSION_PATTERN = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+
+
+def _check_untrusted_expressions(text: str, relative_name: str, location: str, violations: list[str]) -> None:
+    for match in EXPRESSION_PATTERN.finditer(text):
+        expr = match.group(1)
+        for term in UNTRUSTED_INTERPOLATION_TERMS:
+            if term in expr:
+                violations.append(
+                    f"{relative_name}:{location}: untrusted expression interpolation '{term}' in {location}"
+                )
+
+
+def _has_trigger(triggers: object, target: str) -> bool:
+    if isinstance(triggers, str):
+        return triggers == target
+    if isinstance(triggers, list):
+        return any(_has_trigger(item, target) for item in triggers)
+    if isinstance(triggers, dict):
+        return target in triggers
+    return False
+
+
+def _validate_uses_ref(action_ref: str, relative_name: str, location: str, violations: list[str]) -> None:
+    if action_ref.startswith("./"):
+        return
+    if action_ref.startswith("docker://"):
+        if not DOCKER_PINNED_PATTERN.match(action_ref):
+            violations.append(
+                f"{relative_name}:{location}: docker action not pinned to @sha256 digest: {action_ref}"
+            )
+        return
+    if not PINNED_ACTION_STRICT.match(action_ref):
+        violations.append(
+            f"{relative_name}:{location}: action not pinned to 40-char SHA with version comment: {action_ref}"
+        )
 
 
 def try_parse_yaml(file_path: Path, text_content: str) -> list[str]:
@@ -62,6 +104,64 @@ def try_parse_yaml(file_path: Path, text_content: str) -> list[str]:
     except Exception as error:
         return [f"{file_path.name}: invalid YAML ({error})"]
     return []
+
+
+def _audit_workflow_yaml(doc: object, relative_name: str) -> list[str]:
+    violations: list[str] = []
+    if not isinstance(doc, dict):
+        return [f"{relative_name}: workflow root must be a YAML mapping"]
+
+    triggers = doc.get("on") if "on" in doc else doc.get(True)
+    if _has_trigger(triggers, "pull_request_target"):
+        violations.append(f"{relative_name}: forbidden pull_request_target trigger")
+
+    if "permissions" not in doc:
+        violations.append(f"{relative_name}: missing top-level permissions declaration")
+    elif doc.get("permissions") == "write-all":
+        violations.append(f"{relative_name}: forbidden 'permissions: write-all'")
+
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict) or not jobs:
+        violations.append(f"{relative_name}: missing timeout-minutes on jobs")
+        return violations
+
+    for job_id, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        if job.get("permissions") == "write-all":
+            violations.append(f"{relative_name}: job '{job_id}' uses forbidden 'permissions: write-all'")
+        if isinstance(job.get("uses"), str):
+            _validate_uses_ref(job["uses"].strip(), relative_name, f"job '{job_id}'", violations)
+        else:
+            timeout = job.get("timeout-minutes")
+            if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
+                violations.append(f"{relative_name}: job '{job_id}' missing valid integer timeout-minutes")
+        steps = job.get("steps")
+        if isinstance(steps, list):
+            for step_idx, step in enumerate(steps, 1):
+                if not isinstance(step, dict):
+                    continue
+                step_uses = step.get("uses")
+                if isinstance(step_uses, str):
+                    _validate_uses_ref(step_uses.strip(), relative_name, f"job '{job_id}' step {step_idx}", violations)
+                    if step_uses.strip().startswith("actions/github-script@"):
+                        with_cfg = step.get("with")
+                        if isinstance(with_cfg, dict) and isinstance(with_cfg.get("script"), str):
+                            _check_untrusted_expressions(
+                                with_cfg["script"],
+                                relative_name,
+                                f"job '{job_id}' step {step_idx} script",
+                                violations,
+                            )
+                step_run = step.get("run")
+                if isinstance(step_run, str):
+                    _check_untrusted_expressions(
+                        step_run,
+                        relative_name,
+                        f"job '{job_id}' step {step_idx} run",
+                        violations,
+                    )
+    return violations
 
 
 def extract_labeler_keys(labeler_text: str) -> list[str]:
@@ -80,36 +180,87 @@ def audit_workflow_file(workflow_path: Path, repo_root: Path) -> list[str]:
     relative_name = str(workflow_path.relative_to(repo_root))
     text_content = workflow_path.read_text(encoding="utf-8")
 
-    violations.extend(
-        f"{relative_name}: {message}" for message in try_parse_yaml(workflow_path, text_content)
-    )
+    parsed_doc = None
+    yaml_parsed = False
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        try:
+            parsed_doc = yaml.safe_load(text_content)
+            yaml_parsed = True
+        except Exception as error:
+            violations.append(f"{relative_name}: {workflow_path.name}: invalid YAML ({error})")
 
-    non_comment_text = "\n".join(
-        line for line in text_content.splitlines() if not line.lstrip().startswith("#")
-    )
-    if re.search(
-        r"(?:^\s*pull_request_target\b|^on:\s*[^\n#]*\bpull_request_target\b)",
-        non_comment_text,
-        re.MULTILINE,
-    ):
-        violations.append(f"{relative_name}: forbidden pull_request_target trigger")
+    if yaml_parsed:
+        violations.extend(_audit_workflow_yaml(parsed_doc, relative_name))
+    else:
+        non_comment_text = "\n".join(
+            line for line in text_content.splitlines() if not line.lstrip().startswith("#")
+        )
+        if re.search(
+            r"(?:^\s*(?:-\s*)?pull_request_target\b|^on:\s*[^\n#]*\bpull_request_target\b)",
+            non_comment_text,
+            re.MULTILINE,
+        ):
+            violations.append(f"{relative_name}: forbidden pull_request_target trigger")
 
-    if not re.search(r"^permissions:", text_content, re.MULTILINE):
-        violations.append(f"{relative_name}: missing top-level permissions declaration")
+        if not re.search(r"^permissions:", non_comment_text, re.MULTILINE):
+            violations.append(f"{relative_name}: missing top-level permissions declaration")
+        if re.search(r"^\s*permissions:\s*write-all\b", non_comment_text, re.MULTILINE):
+            violations.append(f"{relative_name}: forbidden 'permissions: write-all'")
 
-    if "timeout-minutes:" not in text_content:
-        violations.append(f"{relative_name}: missing timeout-minutes on jobs")
+        if "timeout-minutes:" not in non_comment_text:
+            violations.append(f"{relative_name}: missing timeout-minutes on jobs")
 
-    jobs_match = re.search(r"^jobs:\s*$", text_content, re.MULTILINE)
-    if jobs_match:
-        jobs_section = text_content[jobs_match.end():]
-        job_blocks = re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:\s*$)", jobs_section)
-        for block in job_blocks:
-            header_match = re.match(r"^([A-Za-z0-9_-]+):\s*$", block.splitlines()[0] if block.splitlines() else "")
-            if header_match:
-                job_id = header_match.group(1)
-                if "timeout-minutes:" not in block:
-                    violations.append(f"{relative_name}: job '{job_id}' missing timeout-minutes")
+        jobs_match = re.search(r"^jobs:\s*$", non_comment_text, re.MULTILINE)
+        if jobs_match:
+            jobs_section = non_comment_text[jobs_match.end():]
+            job_blocks = re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:\s*$)", jobs_section)
+            for block in job_blocks:
+                header_match = re.match(r"^([A-Za-z0-9_-]+):\s*$", block.splitlines()[0] if block.splitlines() else "")
+                if header_match:
+                    job_id = header_match.group(1)
+                    timeout_match = re.search(r"^\s*timeout-minutes:\s*(.+?)\s*(?:#.*)?$", block, re.MULTILINE)
+                    if not timeout_match:
+                        violations.append(f"{relative_name}: job '{job_id}' missing timeout-minutes")
+                    elif not re.fullmatch(r"[1-9][0-9]*", timeout_match.group(1).strip()):
+                        violations.append(f"{relative_name}: job '{job_id}' missing valid integer timeout-minutes")
+
+        in_run_block = False
+        run_indent = 0
+        run_buf: list[str] = []
+        run_start_line = 0
+        for line_number, raw_line in enumerate(text_content.splitlines(), 1):
+            stripped = raw_line.strip()
+            if not stripped:
+                if in_run_block:
+                    run_buf.append("")
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+            if in_run_block:
+                if indent <= run_indent:
+                    _check_untrusted_expressions("\n".join(run_buf), relative_name, str(run_start_line), violations)
+                    in_run_block = False
+                    run_buf = []
+                else:
+                    run_buf.append(raw_line)
+                    continue
+            if stripped.startswith("#"):
+                continue
+            run_match = re.match(r"^(\s*)(?:-\s*)?(?:run|script):\s*(.*)$", raw_line)
+            if run_match:
+                run_indent = indent
+                inline_value = run_match.group(2).strip()
+                if inline_value in ("|", "|-", "|+", ">", ">-", ">+"):
+                    in_run_block = True
+                    run_start_line = line_number
+                    run_buf = []
+                    continue
+                _check_untrusted_expressions(inline_value, relative_name, str(line_number), violations)
+        if in_run_block:
+            _check_untrusted_expressions("\n".join(run_buf), relative_name, str(run_start_line), violations)
 
     for line_number, raw_line in enumerate(text_content.splitlines(), 1):
         uses_match = re.match(r"^\s*(?:-\s*)?uses:\s*(.+?)\s*$", raw_line)
@@ -120,7 +271,7 @@ def audit_workflow_file(workflow_path: Path, repo_root: Path) -> list[str]:
             if action_ref.startswith("./"):
                 continue
             if action_ref.startswith("docker://"):
-                if "@sha256:" not in action_ref:
+                if not DOCKER_PINNED_PATTERN.match(action_ref):
                     violations.append(
                         f"{relative_name}:{line_number}: docker action not pinned to @sha256 digest: {action_ref}"
                     )
@@ -129,37 +280,6 @@ def audit_workflow_file(workflow_path: Path, repo_root: Path) -> list[str]:
                 violations.append(
                     f"{relative_name}:{line_number}: action not pinned to 40-char SHA with version comment: {action_ref}"
                 )
-
-    in_run_block = False
-    run_indent = 0
-    for line_number, raw_line in enumerate(text_content.splitlines(), 1):
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(raw_line) - len(raw_line.lstrip(" "))
-        run_match = re.match(r"^(\s*)(?:-\s*)?run:\s*(.*)$", raw_line)
-        if run_match:
-            run_indent = indent
-            inline_value = run_match.group(2).strip()
-            if inline_value in ("|", "|-", "|+", ">", ">-", ">+"):
-                in_run_block = True
-                continue
-            in_run_block = False
-            for term in UNTRUSTED_INTERPOLATION_TERMS:
-                if "${{" in inline_value and term in inline_value:
-                    violations.append(
-                        f"{relative_name}:{line_number}: untrusted expression interpolation '{term}' in run command"
-                    )
-            continue
-        if in_run_block:
-            if indent <= run_indent:
-                in_run_block = False
-            else:
-                for term in UNTRUSTED_INTERPOLATION_TERMS:
-                    if "${{" in raw_line and term in raw_line:
-                        violations.append(
-                            f"{relative_name}:{line_number}: untrusted expression interpolation '{term}' in run block"
-                        )
 
     return violations
 

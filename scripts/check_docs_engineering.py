@@ -89,13 +89,32 @@ def strip_blockquote_prefix(line: str) -> tuple[bool, str]:
     return False, line
 
 
+def strip_yaml_frontmatter(lines: list[str]) -> tuple[list[str], int]:
+    if not lines or lines[0].strip() != "---":
+        return lines, 0
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            return lines[idx + 1 :], idx + 1
+    return lines, 0
+
+
+def _split_markdown_link_target(raw_inner: str) -> str:
+    stripped = raw_inner.strip()
+    if stripped.startswith("<"):
+        close_idx = stripped.find(">")
+        if close_idx != -1:
+            return stripped[1:close_idx]
+    return stripped.split()[0].strip("<>") if stripped else ""
+
+
 def extract_heading_slugs(text: str) -> set[str]:
     slugs: set[str] = set()
     counts: dict[str, int] = {}
     in_fence = False
     fence_char = ""
     fence_len = 0
-    for line in text.splitlines():
+    body_lines, _ = strip_yaml_frontmatter(text.splitlines())
+    for line in body_lines:
         _, body = strip_blockquote_prefix(line)
         fence_match = re.match(r"^\s*(`{3,}|~{3,})(.*)$", body)
         if fence_match:
@@ -229,7 +248,8 @@ def audit_markdown_file(
     if _audit_common.CONFLICT_MARKER_PATTERN.search(text):
         violations.append(f"{rel_path}: unresolved merge conflict marker detected")
 
-    lines = text.splitlines()
+    all_lines = text.splitlines()
+    lines, line_offset = strip_yaml_frontmatter(all_lines)
     in_fence = False
     fence_char = ""
     fence_len = 0
@@ -243,7 +263,7 @@ def audit_markdown_file(
     siblings_seen: dict[tuple[tuple[int, str], ...], set[str]] = {}
     table_cols: int | None = None
 
-    for index, raw_line in enumerate(lines, 1):
+    for index, raw_line in enumerate(lines, line_offset + 1):
         _is_bq, body = strip_blockquote_prefix(raw_line)
         fence_match = re.match(r"^\s*(`{3,}|~{3,})(.*)$", body)
         if fence_match:
@@ -253,7 +273,7 @@ def audit_markdown_file(
                 in_fence = True
                 fence_char = marker[0]
                 fence_len = len(marker)
-                fence_lang = info.split()[0] if info else ""
+                fence_lang = info.split()[0].lower() if info else ""
                 fence_start = index
                 fence_lines = []
                 if not fence_lang:
@@ -357,10 +377,11 @@ def audit_markdown_file(
         link_scan_text = re.sub(r"`[^`]*`", "", body)
         for pattern in (INLINE_LINK_PATTERN, IMAGE_LINK_PATTERN):
             for match in pattern.finditer(link_scan_text):
-                raw_target = match.group(2).strip().split()[0].strip("<>")
-                if raw_target.startswith(("http://", "https://", "mailto:", "file://")):
+                raw_target = _split_markdown_link_target(match.group(2))
+                if not raw_target or raw_target.startswith(("http://", "https://", "mailto:", "file://")):
                     continue
                 path_part, _, fragment = raw_target.partition("#")
+                path_part = path_part.partition("?")[0]
                 if not path_part:
                     target_path = file_path.resolve()
                 else:
@@ -416,10 +437,10 @@ def collect_local_links(file_path: Path, repo_root: Path) -> set[Path]:
             continue
         clean = re.sub(r"`[^`]*`", "", line)
         for match in INLINE_LINK_PATTERN.finditer(clean):
-            raw_target = match.group(2).strip().split()[0].strip("<>")
-            if raw_target.startswith(("http://", "https://", "mailto:", "file://", "#")):
+            raw_target = _split_markdown_link_target(match.group(2))
+            if not raw_target or raw_target.startswith(("http://", "https://", "mailto:", "file://", "#")):
                 continue
-            path_part = raw_target.partition("#")[0]
+            path_part = raw_target.partition("#")[0].partition("?")[0]
             if not path_part:
                 continue
             resolved = (file_path.parent / urllib.parse.unquote(path_part)).resolve()
@@ -482,8 +503,9 @@ def check_ssot_drift(repo_root: Path) -> list[str]:
         "skills/gdpm/references/error-remediation.md",
         "skills/gdpm/references/cli-json-schema.md",
     )
-    if any(not (repo_root / rel).is_file() for rel in required_files):
-        return violations
+    missing_required = [rel for rel in required_files if not (repo_root / rel).is_file()]
+    if missing_required:
+        return [f"SSOT drift check missing required file: {rel}" for rel in missing_required]
 
     error_catalog = generate_docs.parse_error_catalog(repo_root)
     module_contracts_text = (repo_root / "docs/module-contracts.md").read_text(encoding="utf-8")
@@ -546,13 +568,17 @@ def run_mermaid_cli_check(repo_root: Path, md_files: list[Path]) -> list[str]:
     mermaid_bin = shutil.which("mermaid-lint")
     if not mermaid_bin:
         return []
+    mermaid_fence = re.compile(r"^\s*(?:`{3,}|~{3,})mermaid\b", re.IGNORECASE | re.MULTILINE)
     targets: list[str] = []
     for path in md_files:
-        if "```mermaid" in path.read_text(encoding="utf-8"):
+        if mermaid_fence.search(path.read_text(encoding="utf-8")):
             targets.append(str(path.relative_to(repo_root)))
     if not targets:
         return []
-    proc = subprocess.run([mermaid_bin, *targets], cwd=repo_root, capture_output=True, text=True, timeout=30)
+    try:
+        proc = subprocess.run([mermaid_bin, *targets], cwd=repo_root, capture_output=True, text=True, timeout=30)
+    except (subprocess.TimeoutExpired, OSError) as error:
+        return [f"mermaid-lint execution failed: {error}"]
     if proc.returncode != 0:
         output = (proc.stdout + "\n" + proc.stderr).strip()
         return [f"mermaid-lint failed:\n{output}"]
@@ -592,20 +618,22 @@ def audit_repository(
         for index, line in enumerate(llms_text.splitlines(), 1):
             clean = re.sub(r"`[^`]*`", "", line)
             for match in INLINE_LINK_PATTERN.finditer(clean):
-                raw_target = match.group(2).strip().split()[0].strip("<>")
-                if raw_target.startswith(("http://", "https://", "mailto:")):
+                raw_target = _split_markdown_link_target(match.group(2))
+                if not raw_target or raw_target.startswith(("http://", "https://", "mailto:")):
                     continue
                 path_part, _, fragment = raw_target.partition("#")
+                path_part = urllib.parse.unquote(path_part.partition("?")[0])
+                decoded_frag = urllib.parse.unquote(fragment)
                 target_path = (llms_path.parent / path_part).resolve()
                 if not target_path.exists():
                     violations.append(f"llms.txt:{index}: broken link target '{raw_target}'")
-                elif fragment and target_path.is_file() and target_path.suffix == ".md":
+                elif decoded_frag and target_path.is_file() and target_path.suffix == ".md":
                     if target_path not in slug_cache:
                         slug_cache[target_path] = extract_heading_slugs(
                             target_path.read_text(encoding="utf-8")
                         )
-                    if fragment not in slug_cache[target_path]:
-                        violations.append(f"llms.txt:{index}: broken anchor '#{fragment}' in {path_part}")
+                    if decoded_frag not in slug_cache[target_path]:
+                        violations.append(f"llms.txt:{index}: broken anchor '#{decoded_frag}' in {path_part}")
 
     missing_schema_examples = [
         target for target in EXPECTED_SCHEMA_TARGETS if target not in schema_targets_seen

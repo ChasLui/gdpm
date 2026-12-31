@@ -15,7 +15,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -37,6 +39,29 @@ func CoreVersion() string {
 	return C.GoString(ptr)
 }
 
+func defaultRemediation(errCode string) []map[string]any {
+	switch errCode {
+	case "ERR_CANCELLED":
+		return []map[string]any{{"action": "retry_if_needed", "description": "Operation was cancelled before completion; re-run safely when ready.", "safe_auto": false}}
+	case "ERR_INVALID_ARGS":
+		return []map[string]any{{"action": "fix_cli_args", "description": "Check command flags, positional arguments, and integer bounds.", "command": "gdpm --help", "safe_auto": false}}
+	case "ERR_FS_IO_FAILED":
+		return []map[string]any{{"action": "check_filesystem_state", "description": "Check disk space, file permissions, and lock ownership, then retry.", "command": "gdpm store status --json", "safe_auto": false}}
+	default:
+		return []map[string]any{}
+	}
+}
+
+func extractCommandName(reqJSON string) string {
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(reqJSON), &parsed); err == nil {
+		if cmd, ok := parsed["command"].(string); ok && cmd != "" {
+			return cmd
+		}
+	}
+	return "unknown"
+}
+
 func makeErrorEnvelope(command string, exitCode int32, errCode string, message string) (int32, string) {
 	envelope := map[string]any{
 		"schema_version": 1,
@@ -51,7 +76,7 @@ func makeErrorEnvelope(command string, exitCode int32, errCode string, message s
 			"code":        errCode,
 			"message":     message,
 			"context":     map[string]any{},
-			"remediation": []any{},
+			"remediation": defaultRemediation(errCode),
 		},
 	}
 	raw, err := json.Marshal(envelope)
@@ -62,6 +87,9 @@ func makeErrorEnvelope(command string, exitCode int32, errCode string, message s
 }
 
 func NewClient(configJSON string) (*Client, error) {
+	if strings.ContainsRune(configJSON, 0) {
+		return nil, fmt.Errorf("NUL byte forbidden in configJSON")
+	}
 	if AbiVersion() != 1 {
 		return nil, fmt.Errorf("unsupported gdpm ABI version")
 	}
@@ -75,12 +103,24 @@ func NewClient(configJSON string) (*Client, error) {
 }
 
 func (c *Client) ExecCommand(ctx context.Context, reqJSON string) (int32, string) {
+	cmdName := extractCommandName(reqJSON)
+	if strings.ContainsRune(reqJSON, 0) {
+		return makeErrorEnvelope(cmdName, 2, "ERR_INVALID_ARGS", "NUL byte forbidden in reqJSON")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return makeErrorEnvelope(cmdName, 130, "ERR_CANCELLED", ctx.Err().Error())
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || c.ctx == nil {
-		return makeErrorEnvelope("unknown", 2, "ERR_INVALID_ARGS", "client is closed")
+		return makeErrorEnvelope(cmdName, 2, "ERR_INVALID_ARGS", "client is closed")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return makeErrorEnvelope(cmdName, 130, "ERR_CANCELLED", ctx.Err().Error())
 	}
 	done := make(chan struct{})
+	var finished atomic.Bool
+	var cancelMu sync.Mutex
 	var wg sync.WaitGroup
 	if ctx != nil && ctx.Done() != nil {
 		wg.Add(1)
@@ -88,7 +128,11 @@ func (c *Client) ExecCommand(ctx context.Context, reqJSON string) (int32, string
 			defer wg.Done()
 			select {
 			case <-ctx.Done():
-				C.gdpm_cancel(nativeCtx)
+				cancelMu.Lock()
+				if !finished.Load() {
+					C.gdpm_cancel(nativeCtx)
+				}
+				cancelMu.Unlock()
 			case <-done:
 			}
 		}(c.ctx)
@@ -96,6 +140,9 @@ func (c *Client) ExecCommand(ctx context.Context, reqJSON string) (int32, string
 	cReq := C.CString(reqJSON)
 	res := C.gdpm_exec_command(c.ctx, cReq, nil, nil)
 	C.free(unsafe.Pointer(cReq))
+	cancelMu.Lock()
+	finished.Store(true)
+	cancelMu.Unlock()
 	close(done)
 	wg.Wait()
 	defer C.gdpm_result_free(&res)
@@ -104,18 +151,47 @@ func (c *Client) ExecCommand(ctx context.Context, reqJSON string) (int32, string
 		if code == 0 {
 			code = 1
 		}
-		return makeErrorEnvelope("unknown", code, "ERR_FS_IO_FAILED", "native core returned nil json_envelope")
+		return makeErrorEnvelope(cmdName, code, "ERR_FS_IO_FAILED", "native core returned nil json_envelope")
 	}
 	if uint64(res.json_len) > math.MaxInt32 {
-		return makeErrorEnvelope("unknown", 1, "ERR_FS_IO_FAILED", "native response exceeds Go C.int limit")
+		return makeErrorEnvelope(cmdName, 1, "ERR_FS_IO_FAILED", "native response exceeds Go C.int limit")
 	}
 	return int32(res.exit_code), C.GoStringN(res.json_envelope, C.int(res.json_len))
+}
+
+func containsNul(val any) bool {
+	switch typed := val.(type) {
+	case string:
+		return strings.ContainsRune(typed, 0)
+	case []string:
+		for _, item := range typed {
+			if strings.ContainsRune(item, 0) {
+				return true
+			}
+		}
+	case map[string]any:
+		for k, v := range typed {
+			if strings.ContainsRune(k, 0) || containsNul(v) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range typed {
+			if containsNul(item) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (c *Client) execPayload(ctx context.Context, payload map[string]any) (int32, string) {
 	cmd, _ := payload["command"].(string)
 	if cmd == "" {
 		cmd = "unknown"
+	}
+	if containsNul(payload) {
+		return makeErrorEnvelope(cmd, 2, "ERR_INVALID_ARGS", "NUL byte forbidden in command argument")
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

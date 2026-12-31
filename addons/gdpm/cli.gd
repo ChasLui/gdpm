@@ -62,10 +62,7 @@ func _host_godot_version() -> String:
 	var info := Engine.get_version_info()
 	return "%d.%d.%d" % [int(info.get("major", 4)), int(info.get("minor", 7)), int(info.get("patch", 0))]
 
-func _host_engine_flavor(manifest: Dictionary) -> String:
-	var declared := str(manifest.get("engine_flavor", "any"))
-	if declared != "any":
-		return declared
+func _host_engine_flavor(_manifest: Dictionary) -> String:
 	return "mono" if OS.has_feature("dotnet") else "standard"
 
 func _collect_files_recursive(dir_path: String, out_files: Array[String]) -> void:
@@ -276,7 +273,9 @@ func _cmd_install(project_root: String, store_override: String, is_ci: bool, off
 	var host_flavor := _host_engine_flavor(manifest)
 	var locked_pkgs_map: Dictionary = lock_res.value.get("packages", {}) if lock_res.ok else {}
 
-	if offline and lock_res.ok:
+	if offline:
+		if not lock_res.ok:
+			return ResultScript.fail("ERR_NETWORK_TIMEOUT", 4, "Offline mode requires an existing valid godot-lock.json")
 		for pkg_key in locked_pkgs_map.keys():
 			var pkg_id := str(pkg_key)
 			if not ManifestScript.is_valid_pkg_id(pkg_id):
@@ -408,7 +407,7 @@ func _cmd_install(project_root: String, store_override: String, is_ci: bool, off
 				lock_pkg["dev"] = true
 			new_packages[pkg_id] = lock_pkg
 
-	if not is_ci:
+	if not is_ci and not offline:
 		var lock_dict := {
 			"gdpm_version": "0.1.0",
 			"godot_version_constraint": str(manifest.get("godot_version", ">=4.7.0 <5.0.0")),
@@ -784,6 +783,11 @@ func _cmd_remove(opts: Dictionary) -> RefCounted:
 		if lock_doc.has("packages") and typeof(lock_doc["packages"]) == TYPE_DICTIONARY:
 			lock_doc["packages"].erase(pkg_id)
 		LockfileScript.save_to_file(lock_path, lock_doc)
+	var ej_file := project_root.path_join(".godot_pm/ejected.json")
+	var ej_doc := _load_ejected_set(project_root)
+	if ej_doc.has(pkg_id):
+		ej_doc.erase(pkg_id)
+		_write_json_atomic(ej_file, ej_doc)
 	return ResultScript.success({"removed": pkg_id})
 
 func _cmd_exec(cmd: String, opts: Dictionary) -> RefCounted:
@@ -824,7 +828,12 @@ func _cmd_store(opts: Dictionary) -> RefCounted:
 		_collect_files_recursive(store_root.path_join("files"), files)
 		var bad: Array[String] = []
 		for fp in files:
-			var expected := fp.get_base_dir().get_file() + fp.get_file()
+			var pdir_name := fp.get_base_dir().get_file()
+			var fname := fp.get_file()
+			var expected := pdir_name + fname
+			if pdir_name.length() != 2 or fname.length() != 62 or not ManifestScript.is_hex64(expected):
+				bad.append(expected)
+				continue
 			var actual := CasStoreScript.sha256_bytes(FileAccess.get_file_as_bytes(fp))
 			if actual != expected:
 				bad.append(expected)
@@ -853,7 +862,7 @@ func _cmd_store(opts: Dictionary) -> RefCounted:
 		var files: Array[String] = []
 		_collect_files_recursive(store_root.path_join("files"), files)
 		var now_unix := int(Time.get_unix_time_from_system())
-		var max_age_days: int = opts["max_age_days"]
+		var max_age_days: int = mini(int(opts["max_age_days"]), 106751991)
 		var min_age := 600 if opts["force"] else maxi(600, max_age_days * 86400)
 		var pruned: int = 0
 		var retained: int = 0
@@ -920,55 +929,78 @@ func _parse_args(args: PackedStringArray) -> Dictionary:
 		"error": "",
 	}
 	var idx := 0
+	var after_dashdash := false
 	while idx < args.size():
 		var arg: String = args[idx]
-		if arg == "--json":
-			opts["json_mode"] = true
-		elif arg == "--offline":
-			opts["offline"] = true
-		elif arg == "--dry-run":
-			opts["dry_run"] = true
-		elif arg == "--force":
-			opts["force"] = true
-		elif arg == "--production":
-			opts["production"] = true
-		elif arg == "--dev":
-			opts["is_dev"] = true
-		elif arg == "--link":
-			opts["use_link"] = true
-		elif arg == "--remove":
-			opts["remove_flag"] = true
-		elif arg == "--strict":
-			opts["strict"] = true
-		elif arg in ["--project", "--store-dir", "--fields", "--local", "--out", "--limit", "--cursor", "--max-age"]:
-			if idx + 1 >= args.size():
-				opts["error"] = "Missing value for flag: " + arg
-				return opts
+		if after_dashdash:
+			opts["positionals"].append(arg)
 			idx += 1
-			var val: String = args[idx]
-			if arg == "--project":
+			continue
+		if arg == "--":
+			after_dashdash = true
+			idx += 1
+			continue
+		var flag_name := arg
+		var eq_val := ""
+		var has_eq := false
+		if arg.begins_with("--"):
+			var eq_idx := arg.find("=")
+			if eq_idx != -1:
+				flag_name = arg.substr(0, eq_idx)
+				eq_val = arg.substr(eq_idx + 1)
+				has_eq = true
+		if flag_name == "--json":
+			opts["json_mode"] = true
+		elif flag_name == "--offline":
+			opts["offline"] = true
+		elif flag_name == "--dry-run":
+			opts["dry_run"] = true
+		elif flag_name == "--force":
+			opts["force"] = true
+		elif flag_name == "--production":
+			opts["production"] = true
+		elif flag_name == "--dev":
+			opts["is_dev"] = true
+		elif flag_name == "--link":
+			opts["use_link"] = true
+		elif flag_name == "--remove":
+			opts["remove_flag"] = true
+		elif flag_name == "--strict":
+			opts["strict"] = true
+		elif flag_name in ["--project", "--store-dir", "--fields", "--local", "--out", "--limit", "--cursor", "--max-age"]:
+			var val := eq_val
+			if not has_eq:
+				if idx + 1 >= args.size():
+					opts["error"] = "Missing value for flag: " + flag_name
+					return opts
+				idx += 1
+				val = args[idx]
+			if flag_name == "--project":
 				opts["project_root"] = val
-			elif arg == "--store-dir":
+			elif flag_name == "--store-dir":
 				opts["store_override"] = val
-			elif arg == "--fields":
+			elif flag_name == "--fields":
 				opts["fields_csv"] = val
-			elif arg == "--local":
+			elif flag_name == "--local":
 				opts["local_path"] = val
-			elif arg == "--out":
+			elif flag_name == "--out":
 				opts["out_dir"] = val
 			else:
 				var parsed_int := _parse_nonneg_int(val)
 				if parsed_int < 0:
-					opts["error"] = "Expected non-negative integer for %s: %s" % [arg, val]
+					opts["error"] = "Expected non-negative integer for %s: %s" % [flag_name, val]
 					return opts
-				if arg == "--limit":
+				if flag_name == "--limit":
 					opts["limit"] = parsed_int
 					opts["has_pagination"] = true
-				elif arg == "--cursor":
+				elif flag_name == "--cursor":
 					opts["cursor"] = parsed_int
 					opts["has_pagination"] = true
-				elif arg == "--max-age":
+				elif flag_name == "--max-age":
 					opts["max_age_days"] = parsed_int
+		elif arg.begins_with("-") and arg.length() >= 2:
+			opts["error"] = "Unknown flag: " + arg
+			return opts
 		else:
 			opts["positionals"].append(arg)
 		idx += 1
@@ -1024,8 +1056,12 @@ func _run_async() -> void:
 				res = ResultScript.fail("ERR_INVALID_ARGS", 2, "Unknown or unsupported fallback command: " + cmd)
 
 	var fields_csv: String = opts["fields_csv"]
-	if res.ok and not fields_csv.is_empty() and typeof(res.value) == TYPE_DICTIONARY:
-		res.value = _project_fields(res.value, fields_csv)
+	if res.ok and not fields_csv.is_empty():
+		var projected := _project_fields(res.value, fields_csv) if typeof(res.value) == TYPE_DICTIONARY else {}
+		if fields_csv.strip_edges().is_empty():
+			res = ResultScript.fail("ERR_INVALID_ARGS", 2, "Invalid --fields selector: empty")
+		elif typeof(res.value) == TYPE_DICTIONARY:
+			res.value = projected
 
 	var dt := Time.get_ticks_msec() - t0
 	if opts["json_mode"]:

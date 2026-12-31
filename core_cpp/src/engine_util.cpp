@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <limits>
 #include <sstream>
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #include <csignal>
@@ -49,7 +50,12 @@ int64_t read_live_editor_pid(const fs::path& project_root) {
     try {
         size_t parsed_len = 0;
         long long parsed = std::stoll(trimmed_pid, &parsed_len, 10);
-        if (parsed_len != trimmed_pid.size() || parsed <= 0) {
+#if !defined(_WIN32)
+        constexpr long long kMaxPid = static_cast<long long>(std::numeric_limits<pid_t>::max());
+#else
+        constexpr long long kMaxPid = static_cast<long long>(std::numeric_limits<uint32_t>::max());
+#endif
+        if (parsed_len != trimmed_pid.size() || parsed <= 0 || parsed > kMaxPid) {
             return 0;
         }
         pid_value = static_cast<int64_t>(parsed);
@@ -57,6 +63,7 @@ int64_t read_live_editor_pid(const fs::path& project_root) {
         return 0;
     }
 #if !defined(_WIN32)
+    errno = 0;
     if (::kill(static_cast<pid_t>(pid_value), 0) == 0 || errno == EPERM) {
         return pid_value;
     }
@@ -107,11 +114,42 @@ bool resolve_install_root_safe(
     std::error_code ec;
     fs::path base_canon = fs::weakly_canonical(project_root, ec);
     if (ec) base_canon = project_root.lexically_normal();
-    fs::path target = (base_canon / rel).lexically_normal();
-    auto base_it = base_canon.begin();
-    auto target_it = target.begin();
-    for (; base_it != base_canon.end(); ++base_it, ++target_it) {
-        if (target_it == target.end() || *base_it != *target_it) {
+    fs::path rel_norm = fs::path(rel).lexically_normal();
+    fs::path walk = base_canon;
+    for (const auto& part : rel_norm) {
+        std::string ps = part.string();
+        if (ps.empty() || ps == ".") continue;
+        if (ps == "..") {
+            err_out = "install_root escapes project_root: " + raw;
+            return false;
+        }
+        walk /= part;
+        std::error_code lec;
+        auto st = fs::symlink_status(walk, lec);
+        if (!lec && fs::is_symlink(st)) {
+            err_out = "install_root traverses symlink component: " + raw;
+            return false;
+        }
+    }
+    ec.clear();
+    fs::path target = fs::weakly_canonical(walk, ec);
+    if (ec) target = walk.lexically_normal();
+    std::vector<std::string> base_parts;
+    for (const auto& part : base_canon) {
+        std::string ps = part.string();
+        if (!ps.empty()) base_parts.push_back(ps);
+    }
+    std::vector<std::string> target_parts;
+    for (const auto& part : target) {
+        std::string ps = part.string();
+        if (!ps.empty()) target_parts.push_back(ps);
+    }
+    if (target_parts.size() < base_parts.size()) {
+        err_out = "install_root escapes project_root: " + raw;
+        return false;
+    }
+    for (size_t i = 0; i < base_parts.size(); ++i) {
+        if (base_parts[i] != target_parts[i]) {
             err_out = "install_root escapes project_root: " + raw;
             return false;
         }
@@ -130,13 +168,9 @@ fs::path resolve_store_dir(
         return fs::path(env_store);
     }
     std::string ms = manifest.get_string("store_dir", "");
-    if (!ms.empty()) return fs::path(ms);
-    if (const char* home = std::getenv("HOME"); home && *home) {
-#if defined(__APPLE__)
-        return fs::path(home) / "Library" / "gdpm" / "store";
-#else
-        return fs::path(home) / ".local" / "share" / "gdpm" / "store";
-#endif
+    if (!ms.empty()) {
+        fs::path mp(ms);
+        return mp.is_absolute() ? mp : (project_root / mp).lexically_normal();
     }
 #if defined(_WIN32)
     if (const char* local_app_data = std::getenv("LOCALAPPDATA"); local_app_data && *local_app_data) {
@@ -146,6 +180,13 @@ fs::path resolve_store_dir(
         return fs::path(user_profile) / "AppData" / "Local" / "gdpm" / "store";
     }
 #endif
+    if (const char* home = std::getenv("HOME"); home && *home) {
+#if defined(__APPLE__)
+        return fs::path(home) / "Library" / "gdpm" / "store";
+#else
+        return fs::path(home) / ".local" / "share" / "gdpm" / "store";
+#endif
+    }
     return project_root / ".godot_pm" / "store";
 }
 
@@ -191,25 +232,85 @@ void sync_project_godot_plugin(const fs::path& project_root, const std::string& 
         lines.push_back(line);
     }
 
-    int sec_idx = -1, enabled_idx = -1, sec_end = static_cast<int>(lines.size());
+    int sec_idx = -1, enabled_start = -1, enabled_end = -1, sec_end = static_cast<int>(lines.size());
     for (int i = 0; i < static_cast<int>(lines.size()); ++i) {
         std::string t = GdpmRcConfig::trim(lines[i]);
         if (t == "[editor_plugins]") { sec_idx = i; continue; }
         if (sec_idx >= 0 && !t.empty() && t.front() == '[') { sec_end = i; break; }
-        if (sec_idx >= 0 && t.rfind("enabled=", 0) == 0) { enabled_idx = i; }
+        if (sec_idx >= 0 && enabled_start < 0) {
+            if (t.rfind("enabled", 0) == 0) {
+                size_t pos = 7;
+                while (pos < t.size() && (t[pos] == ' ' || t[pos] == '\t')) ++pos;
+                if (pos < t.size() && t[pos] == '=') {
+                    enabled_start = i;
+                    enabled_end = i;
+                    bool in_q = false;
+                    bool esc = false;
+                    int paren_depth = 0;
+                    bool saw_paren = false;
+                    auto scan_line = [&](const std::string& s, size_t from) {
+                        for (size_t k = from; k < s.size(); ++k) {
+                            char c = s[k];
+                            if (in_q) {
+                                if (esc) esc = false;
+                                else if (c == '\\') esc = true;
+                                else if (c == '"') in_q = false;
+                            } else {
+                                if (c == '"') in_q = true;
+                                else if (c == '(') { ++paren_depth; saw_paren = true; }
+                                else if (c == ')' && paren_depth > 0) --paren_depth;
+                            }
+                        }
+                    };
+                    scan_line(t, pos + 1);
+                    while (saw_paren && paren_depth > 0 && enabled_end + 1 < static_cast<int>(lines.size())) {
+                        ++enabled_end;
+                        scan_line(lines[enabled_end], 0);
+                    }
+                }
+            }
+        }
     }
 
     std::vector<std::string> items;
-    if (enabled_idx >= 0) {
-        const std::string& el = lines[enabled_idx];
-        auto lp = el.find('('), rp = el.rfind(')');
+    if (enabled_start >= 0) {
+        std::string block;
+        for (int i = enabled_start; i <= enabled_end; ++i) {
+            if (i > enabled_start) block.push_back('\n');
+            block += lines[i];
+        }
+        auto lp = block.find('(');
+        auto rp = block.rfind(')');
         if (lp != std::string::npos && rp != std::string::npos && rp > lp + 1) {
-            std::string inner = el.substr(lp + 1, rp - lp - 1);
-            std::stringstream iss(inner);
-            std::string tok;
-            while (std::getline(iss, tok, ',')) {
-                std::string u = GdpmRcConfig::unquote(tok);
-                if (!u.empty()) items.push_back(u);
+            std::string inner = block.substr(lp + 1, rp - lp - 1);
+            size_t pos = 0;
+            while (pos < inner.size()) {
+                while (pos < inner.size() && (std::isspace(static_cast<unsigned char>(inner[pos])) || inner[pos] == ',')) ++pos;
+                if (pos >= inner.size()) break;
+                if (inner[pos] == '"') {
+                    ++pos;
+                    std::string val;
+                    while (pos < inner.size() && inner[pos] != '"') {
+                        if (inner[pos] == '\\' && pos + 1 < inner.size()) {
+                            ++pos;
+                            char esc = inner[pos];
+                            if (esc == 'n') val.push_back('\n');
+                            else if (esc == 't') val.push_back('\t');
+                            else if (esc == 'r') val.push_back('\r');
+                            else val.push_back(esc);
+                        } else {
+                            val.push_back(inner[pos]);
+                        }
+                        ++pos;
+                    }
+                    if (pos < inner.size() && inner[pos] == '"') ++pos;
+                    if (!val.empty()) items.push_back(std::move(val));
+                } else {
+                    size_t start = pos;
+                    while (pos < inner.size() && inner[pos] != ',') ++pos;
+                    std::string u = GdpmRcConfig::unquote(inner.substr(start, pos - start));
+                    if (!u.empty()) items.push_back(std::move(u));
+                }
             }
         }
     }
@@ -229,12 +330,20 @@ void sync_project_godot_plugin(const fs::path& project_root, const std::string& 
     std::string new_line = "enabled=PackedStringArray(";
     for (size_t i = 0; i < items.size(); ++i) {
         if (i > 0) new_line += ", ";
-        new_line += "\"" + items[i] + "\"";
+        new_line.push_back('"');
+        for (char c : items[i]) {
+            if (c == '\\' || c == '"') new_line.push_back('\\');
+            new_line.push_back(c);
+        }
+        new_line.push_back('"');
     }
     new_line += ")";
 
-    if (enabled_idx >= 0) {
-        lines[enabled_idx] = new_line;
+    if (enabled_start >= 0) {
+        lines[enabled_start] = new_line;
+        if (enabled_end > enabled_start) {
+            lines.erase(lines.begin() + enabled_start + 1, lines.begin() + enabled_end + 1);
+        }
     } else if (sec_idx >= 0) {
         lines.insert(lines.begin() + sec_end, new_line);
     } else {
@@ -293,31 +402,73 @@ bool atomic_swap_directory(
 ) {
     std::error_code ec;
     fs::create_directories(dest.parent_path(), ec);
+    if (ec) {
+        err_out = "Failed creating destination parent directory: " + ec.message();
+        return false;
+    }
     bool backed_up = false;
     auto st = fs::symlink_status(dest, ec);
-    if (!ec && fs::exists(st)) {
+    if (!ec && (fs::exists(st) || fs::is_symlink(st))) {
         std::string rerr;
-        if (fs::is_symlink(st)) {
-            if (!safe_remove_path(dest, rerr)) {
-                err_out = rerr;
-                return false;
-            }
-        } else {
-            fs::create_directories(backup.parent_path(), ec);
-            safe_remove_path(backup, rerr);
-            fs::rename(dest, backup, ec);
+        fs::create_directories(backup.parent_path(), ec);
+        if (ec) {
+            err_out = "Failed creating backup parent directory: " + ec.message();
+            return false;
+        }
+        if (!safe_remove_path(backup, rerr)) {
+            err_out = "Failed clearing stale backup path: " + rerr;
+            return false;
+        }
+        ec.clear();
+        fs::rename(dest, backup, ec);
+        if (ec == std::errc::cross_device_link) {
+            ec.clear();
+            fs::copy(dest, backup, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
             if (ec) {
-                err_out = "Failed moving existing directory to backup: " + ec.message();
+                err_out = "Failed copying existing entry to backup: " + ec.message();
                 return false;
             }
-            backed_up = true;
+            if (!safe_remove_path(dest, rerr)) {
+                safe_remove_path(backup, rerr);
+                err_out = "Failed removing existing entry after cross-device backup: " + rerr;
+                return false;
+            }
+        } else if (ec) {
+            err_out = "Failed moving existing directory to backup: " + ec.message();
+            return false;
+        }
+        backed_up = true;
+    }
+    ec.clear();
+    fs::rename(staging, dest, ec);
+    if (ec == std::errc::cross_device_link) {
+        ec.clear();
+        fs::path temp_sibling = dest.parent_path() / (dest.filename().string() + ".gdpm_swap_tmp");
+        std::string rerr;
+        safe_remove_path(temp_sibling, rerr);
+        fs::copy(staging, temp_sibling, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
+        if (!ec) {
+            fs::rename(temp_sibling, dest, ec);
+        }
+        if (ec) {
+            safe_remove_path(temp_sibling, rerr);
+        } else {
+            safe_remove_path(staging, rerr);
         }
     }
-    fs::rename(staging, dest, ec);
     if (ec) {
         std::error_code restore_ec;
-        if (backed_up && fs::exists(fs::symlink_status(backup, restore_ec))) {
+        auto bst = fs::symlink_status(backup, restore_ec);
+        if (backed_up && !restore_ec && (fs::exists(bst) || fs::is_symlink(bst))) {
             fs::rename(backup, dest, restore_ec);
+            if (restore_ec == std::errc::cross_device_link) {
+                restore_ec.clear();
+                fs::copy(backup, dest, fs::copy_options::recursive | fs::copy_options::copy_symlinks, restore_ec);
+                if (!restore_ec) {
+                    std::string rerr;
+                    safe_remove_path(backup, rerr);
+                }
+            }
         }
         err_out = "Atomic swap failed: " + ec.message();
         return false;
@@ -375,7 +526,8 @@ void apply_pagination_array(
     int64_t safe_cursor = std::max<int64_t>(0, cursor);
     int64_t total_count = static_cast<int64_t>(all_items.size());
     int64_t start_index = std::min<int64_t>(safe_cursor, total_count);
-    int64_t end_index = std::min<int64_t>(start_index + safe_limit, total_count);
+    int64_t remaining = total_count - start_index;
+    int64_t end_index = start_index + std::min<int64_t>(safe_limit, remaining);
     JsonValue page = JsonValue::array();
     for (int64_t i = start_index; i < end_index; ++i) {
         page.as_array_mut().push_back(std::move(all_items[static_cast<size_t>(i)]));

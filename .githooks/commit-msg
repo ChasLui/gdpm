@@ -10,12 +10,14 @@ CONVENTIONAL_HEADER_PATTERN = re.compile(
 EXEMPT_HEADER_PATTERNS = (
     re.compile(r"^Merge "),
     re.compile(r'^Revert "'),
-    re.compile(r"^(fixup|squash)! "),
+    re.compile(r"^(fixup|squash|amend)! "),
 )
 
 
 def extract_subject_line(message_text: str) -> str:
     for raw_line in message_text.splitlines():
+        if raw_line.startswith("# ------------------------ >8 ------------------------"):
+            break
         stripped_line = raw_line.strip()
         if not stripped_line or stripped_line.startswith("#"):
             continue

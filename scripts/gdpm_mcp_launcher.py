@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -19,17 +21,24 @@ def find_gdpm_binary(repo_root: Path = REPO_ROOT) -> Path | None:
     env_bin = os.environ.get("GDPM_BIN", "").strip()
     if env_bin:
         candidate = Path(env_bin).expanduser().resolve()
-        if _is_executable(candidate):
-            return candidate
+        return candidate if _is_executable(candidate) else None
     env_build_dir = os.environ.get("GDPM_BUILD_DIR", "").strip()
     if env_build_dir:
         candidate = Path(env_build_dir).expanduser().resolve() / binary_name
-        if _is_executable(candidate):
-            return candidate
+        return candidate if _is_executable(candidate) else None
     default_candidate = repo_root.resolve() / "build" / binary_name
     if _is_executable(default_candidate):
         return default_candidate
-    which_hit = shutil.which("gdpm")
+    search_path = os.environ.get("PATH", "")
+    if os.name == "nt":
+        cwd_norm = os.path.normcase(os.path.abspath(os.getcwd()))
+        parts = [
+            entry
+            for entry in search_path.split(os.pathsep)
+            if entry and entry != "." and os.path.normcase(os.path.abspath(entry)) != cwd_norm
+        ]
+        search_path = os.pathsep.join(parts)
+    which_hit = shutil.which("gdpm", path=search_path)
     if which_hit:
         candidate = Path(which_hit).resolve()
         if _is_executable(candidate):
@@ -43,7 +52,7 @@ def resolve_read_only(read_only_flag: bool, read_write_flag: bool) -> bool:
     if read_only_flag:
         return True
     env_mode = os.environ.get("GDPM_MCP_MODE", "").strip().lower()
-    if env_mode in ("readwrite", "rw", "write"):
+    if env_mode in ("read-write", "readwrite", "rw", "write"):
         return False
     return True
 
@@ -79,8 +88,8 @@ def main() -> int:
     if arguments.check:
         try:
             version_proc = subprocess.run([str(binary_path), "--version"], capture_output=True, text=True, timeout=15)
-        except subprocess.TimeoutExpired:
-            print(json.dumps({"ok": False, "binary": str(binary_path), "mode": mode_label, "project": str(project_path), "error": "Binary timed out"}))
+        except (subprocess.TimeoutExpired, OSError) as error:
+            print(json.dumps({"ok": False, "binary": str(binary_path), "mode": mode_label, "project": str(project_path), "error": str(error)}))
             return 1
         payload = {
             "ok": version_proc.returncode == 0,

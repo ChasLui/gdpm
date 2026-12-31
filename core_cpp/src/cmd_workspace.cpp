@@ -64,22 +64,37 @@ CommandResult cmd_pack(const RequestContext& ctx) {
             }
         }
     }
+    fs::path zip_out = fs::path(out_dir) / (pkg_name + "-" + pkg_ver + ".zip");
+    fs::path zip_out_canon = fs::weakly_canonical(zip_out, ec);
+    if (ec) zip_out_canon = zip_out.lexically_normal();
+    ec.clear();
 
     std::map<std::string, std::vector<uint8_t>> zip_files;
     JsonValue files_meta = JsonValue::object();
-    for (const auto& entry : fs::recursive_directory_iterator(ctx.project_root, ec)) {
+    std::error_code it_ec;
+    for (fs::recursive_directory_iterator it(ctx.project_root, it_ec), end; !it_ec && it != end; it.increment(it_ec)) {
+        const auto& entry = *it;
         std::error_code st_ec;
         auto st = fs::symlink_status(entry.path(), st_ec);
         if (st_ec || fs::is_symlink(st) || !fs::is_regular_file(st)) continue;
         std::error_code rel_ec;
         auto rel = fs::relative(entry.path(), ctx.project_root, rel_ec).generic_string();
         if (rel_ec || rel.empty()) continue;
-        std::string fname = entry.path().filename().string();
-        if (rel.rfind(".git/", 0) == 0 || rel.rfind(".godot/", 0) == 0 ||
+        std::string fname_lower = to_lower_ascii(entry.path().filename().string());
+        std::error_code ec_eq;
+        fs::path entry_canon = fs::weakly_canonical(entry.path(), ec_eq);
+        if (ec_eq) entry_canon = entry.path().lexically_normal();
+        if (entry_canon == zip_out_canon) continue;
+        if (rel == ".git" || rel.rfind(".git/", 0) == 0 || rel.rfind(".godot/", 0) == 0 ||
             rel.rfind(".godot_pm/", 0) == 0 || rel.rfind("dist/", 0) == 0 ||
             (!out_rel_prefix.empty() && rel.rfind(out_rel_prefix, 0) == 0) ||
-            fname == ".gdpmrc" || fname == ".env" || fname.rfind(".env.", 0) == 0) {
+            fname_lower == ".gdpmrc" || fname_lower == ".env" || fname_lower.rfind(".env.", 0) == 0) {
             continue;
+        }
+        std::string zip_entry_name = pkg_name + "-" + pkg_ver + "/" + rel;
+        std::string perr;
+        if (!validate_safe_rel_path(zip_entry_name, perr, false)) {
+            return CommandResult::fail(ctx.cmd, 5, "ERR_ZIP_SECURITY_VIOLATION", "Unsafe pack entry path: " + perr);
         }
         if (entry.path().extension() == ".gd" && !fs::exists(entry.path().string() + ".uid", ec)) {
             warnings.push_back("Missing .uid companion for " + rel);
@@ -95,16 +110,24 @@ CommandResult cmd_pack(const RequestContext& ctx) {
             }
         }
         std::ifstream f(entry.path(), std::ios::binary);
+        if (!f.is_open()) {
+            return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", "Failed opening file for pack: " + entry.path().string());
+        }
         std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (f.bad()) {
+            return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", "Failed reading file for pack: " + entry.path().string());
+        }
         std::string fsha = sha256_bytes(bytes.data(), bytes.size());
         JsonValue fm = JsonValue::object();
         fm.as_object_mut()["sha256"] = fsha;
         fm.as_object_mut()["size"] = int64_t(bytes.size());
         fm.as_object_mut()["executable"] = is_exec;
         files_meta.as_object_mut()[rel] = std::move(fm);
-        zip_files[pkg_name + "-" + pkg_ver + "/" + rel] = std::move(bytes);
+        zip_files[zip_entry_name] = std::move(bytes);
     }
-    fs::path zip_out = fs::path(out_dir) / (pkg_name + "-" + pkg_ver + ".zip");
+    if (it_ec) {
+        return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", "Directory iteration failed during pack: " + it_ec.message());
+    }
     std::string arch_sha;
     if (!ctx.dry_run) {
         fs::create_directories(out_dir, ec);
@@ -112,7 +135,11 @@ CommandResult cmd_pack(const RequestContext& ctx) {
         if (!write_zip_from_memory(zip_out.string(), zip_files, zerr)) {
             return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", zerr);
         }
-        arch_sha = sha256_file(zip_out.string());
+        bool ok_sha = false;
+        arch_sha = sha256_file(zip_out.string(), &ok_sha);
+        if (!ok_sha) {
+            return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", "Failed computing SHA-256 of archive: " + zip_out.string());
+        }
     }
     JsonValue d = JsonValue::object();
     d.as_object_mut()["archive"] = zip_out.string();
@@ -156,7 +183,10 @@ CommandResult cmd_eject(const RequestContext& ctx) {
         JsonValue ejected = JsonValue::object();
         std::string eraw;
         if (read_file_text(ctx.project_root / ".godot_pm" / "ejected.json", eraw)) {
-            try { ejected = parse_json(eraw); } catch (...) {}
+            try {
+                JsonValue parsed_ej = parse_json(eraw);
+                if (parsed_ej.is_object()) ejected = std::move(parsed_ej);
+            } catch (...) {}
         }
         JsonValue d = JsonValue::object();
         d.as_object_mut()["dry_run"] = true;
@@ -166,11 +196,22 @@ CommandResult cmd_eject(const RequestContext& ctx) {
         d.as_object_mut()["already_ejected"] = ejected.contains(pkg);
         return CommandResult::success(ctx.cmd, std::move(d));
     }
-    fs::path tmp_copy = ctx.project_root / ".godot_pm" / "tmp" / (pkg + "_eject_copy");
+    std::string nonce = std::to_string(next_tmp_seq());
+    fs::path tmp_copy = ctx.project_root / ".godot_pm" / "tmp" / (pkg + "_nonce_" + nonce);
     std::string rerr;
     safe_remove_path(tmp_copy, rerr);
     fs::create_directories(tmp_copy.parent_path(), ec);
-    fs::copy(pkg_dir, tmp_copy, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
+    fs::path copy_src = pkg_dir;
+    auto pkg_st = fs::symlink_status(pkg_dir, ec);
+    if (!ec && fs::is_symlink(pkg_st)) {
+        fs::path raw_target = fs::read_symlink(pkg_dir, ec);
+        if (ec) {
+            return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", "Failed reading symlink for eject: " + ec.message());
+        }
+        copy_src = raw_target.is_absolute() ? raw_target : (pkg_dir.parent_path() / raw_target);
+    }
+    ec.clear();
+    fs::copy(copy_src, tmp_copy, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
     if (ec) {
         safe_remove_path(tmp_copy, rerr);
         return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", "Failed to copy for eject: " + ec.message());
@@ -186,7 +227,7 @@ CommandResult cmd_eject(const RequestContext& ctx) {
         fs::permissions(e.path(), fs::perms::owner_write, fs::perm_options::add, st_ec);
 #endif
     }
-    fs::path backup = ctx.project_root / ".godot_pm" / "backup" / (pkg + "_eject_backup");
+    fs::path backup = ctx.project_root / ".godot_pm" / "backup" / (pkg + "_nonce_" + nonce);
     if (!atomic_swap_directory(tmp_copy, pkg_dir, backup, rerr)) {
         safe_remove_path(tmp_copy, rerr);
         return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", rerr);
@@ -195,10 +236,15 @@ CommandResult cmd_eject(const RequestContext& ctx) {
     JsonValue ejected = JsonValue::object();
     std::string eraw;
     if (read_file_text(ctx.project_root / ".godot_pm" / "ejected.json", eraw)) {
-        try { ejected = parse_json(eraw); } catch (...) {}
+        try {
+            JsonValue parsed_ej = parse_json(eraw);
+            if (parsed_ej.is_object()) ejected = std::move(parsed_ej);
+        } catch (...) {}
     }
     ejected.as_object_mut()[pkg] = iso8601_now();
-    write_file_atomic(ctx.project_root / ".godot_pm" / "ejected.json", dump_json(ejected), rerr);
+    if (!write_file_atomic(ctx.project_root / ".godot_pm" / "ejected.json", dump_json(ejected), rerr)) {
+        return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", rerr);
+    }
     emit_editor_reload_signal(ctx.project_root, ctx.cmd, build_manifest_hash_or_empty(ctx.project_root));
 
     JsonValue d = JsonValue::object();
@@ -236,10 +282,34 @@ CommandResult cmd_export_prepare(const RequestContext& ctx) {
     bool restore = ctx.req.get_bool("restore", false);
     std::error_code ec;
 
+    auto is_strict_child_of = [](const fs::path& child, const fs::path& base) -> bool {
+        std::error_code cec;
+        fs::path base_c = fs::weakly_canonical(base, cec);
+        if (cec) base_c = base.lexically_normal();
+        cec.clear();
+        fs::path child_parent = fs::weakly_canonical(child.parent_path(), cec);
+        if (cec) child_parent = child.parent_path().lexically_normal();
+        fs::path child_norm = (child_parent / child.filename()).lexically_normal();
+        std::vector<std::string> bp, cp;
+        for (const auto& p : base_c) {
+            std::string s = p.string();
+            if (!s.empty()) bp.push_back(s);
+        }
+        for (const auto& p : child_norm) {
+            std::string s = p.string();
+            if (!s.empty()) cp.push_back(s);
+        }
+        if (cp.size() <= bp.size()) return false;
+        for (size_t i = 0; i < bp.size(); ++i) {
+            if (bp[i] != cp[i]) return false;
+        }
+        return child.filename() != "." && child.filename() != "..";
+    };
+
     if (restore) {
         JsonValue bdoc;
         std::string berr;
-        if (!load_and_parse_json_file(backup_file, bdoc, berr)) {
+        if (!load_and_parse_json_file(backup_file, bdoc, berr) || !bdoc.is_object()) {
             return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", "No valid export_backup.json found to restore");
         }
         if (ctx.dry_run) {
@@ -252,12 +322,15 @@ CommandResult cmd_export_prepare(const RequestContext& ctx) {
             d.as_object_mut()["dereferenced"] = false;
             return CommandResult::success(ctx.cmd, std::move(d));
         }
-        int64_t restored = 0;
-        bool all_restored = true;
-        std::vector<std::string> restore_errors;
         for (const auto& [name, entry] : bdoc.as_object()) {
+            if (!entry.is_object()) {
+                return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", "Invalid backup entry for '" + name + "'");
+            }
             fs::path link_path = entry.get_string("link_path");
-            fs::path target_path = entry.get_string("target_path");
+            if (link_path.empty() || !is_strict_child_of(link_path, install_root)) {
+                return CommandResult::fail(ctx.cmd, 5, "ERR_ZIP_SECURITY_VIOLATION",
+                    "export_backup.json link_path escapes install_root for '" + name + "'");
+            }
             if (!ctx.force && entry.contains("file_hashes") && entry.at_or_null("file_hashes").is_object()) {
                 const auto& expected_hashes = entry.at_or_null("file_hashes").as_object();
                 for (const auto& [rel, old_sha] : expected_hashes) {
@@ -272,7 +345,12 @@ CommandResult cmd_export_prepare(const RequestContext& ctx) {
                     for (const auto& fe : fs::recursive_directory_iterator(link_path, ec)) {
                         std::error_code st_ec;
                         auto st = fs::symlink_status(fe.path(), st_ec);
-                        if (st_ec || !fs::is_regular_file(st)) continue;
+                        if (st_ec) continue;
+                        if (fs::is_symlink(st)) {
+                            return CommandResult::fail(ctx.cmd, 5, "ERR_USER_REJECTED",
+                                "Dereferenced package '" + name + "' contains new local symlink; pass --force to discard edits and restore symlink");
+                        }
+                        if (!fs::is_regular_file(st)) continue;
                         auto rel = fs::relative(fe.path(), link_path, st_ec).generic_string();
                         if (!expected_hashes.count(rel)) {
                             return CommandResult::fail(ctx.cmd, 5, "ERR_USER_REJECTED",
@@ -281,19 +359,40 @@ CommandResult cmd_export_prepare(const RequestContext& ctx) {
                     }
                 }
             }
+        }
+        int64_t restored = 0;
+        bool all_restored = true;
+        std::vector<std::string> restore_errors;
+        for (const auto& [name, entry] : bdoc.as_object()) {
+            fs::path link_path = entry.get_string("link_path");
+            fs::path target_path = entry.get_string("target_path");
+            fs::path restore_bak = ctx.project_root / ".godot_pm" / "backup" / (name + "_nonce_" + std::to_string(next_tmp_seq()));
             std::string rerr;
-            if (!safe_remove_path(link_path, rerr)) {
-                all_restored = false;
-                restore_errors.push_back(rerr);
-                continue;
+            bool backed_up = false;
+            std::error_code st_ec;
+            auto st = fs::symlink_status(link_path, st_ec);
+            if (!st_ec && (fs::exists(st) || fs::is_symlink(st))) {
+                fs::create_directories(restore_bak.parent_path(), st_ec);
+                fs::rename(link_path, restore_bak, st_ec);
+                if (st_ec) {
+                    all_restored = false;
+                    restore_errors.push_back("Failed backing up '" + name + "': " + st_ec.message());
+                    continue;
+                }
+                backed_up = true;
             }
             std::error_code sym_ec;
             fs::create_directory_symlink(target_path, link_path, sym_ec);
             if (sym_ec) {
+                if (backed_up) {
+                    std::error_code rec_ec;
+                    fs::rename(restore_bak, link_path, rec_ec);
+                }
                 all_restored = false;
                 restore_errors.push_back("Failed to restore symlink for '" + name + "': " + sym_ec.message());
                 continue;
             }
+            if (backed_up) safe_remove_path(restore_bak, rerr);
             ++restored;
         }
         if (!all_restored) {
@@ -311,6 +410,16 @@ CommandResult cmd_export_prepare(const RequestContext& ctx) {
     JsonValue case_conflicts = JsonValue::array();
     JsonValue missing_libs = JsonValue::array();
     JsonValue backup_map = JsonValue::object();
+    if (apply_deref) {
+        std::string existing_braw;
+        if (read_file_text(backup_file, existing_braw)) {
+            try {
+                JsonValue parsed_b = parse_json(existing_braw);
+                if (parsed_b.is_object()) backup_map = std::move(parsed_b);
+            } catch (...) {}
+        }
+    }
+    bool backup_dirty = false;
     std::set<std::string> seen_lower;
     if (fs::exists(install_root, ec)) {
         for (const auto& e : fs::directory_iterator(install_root, ec)) {
@@ -322,9 +431,14 @@ CommandResult cmd_export_prepare(const RequestContext& ctx) {
             if (fs::is_symlink(st)) {
                 symlinks.as_array_mut().push_back(e.path().string());
                 if (apply_deref) {
-                    fs::path raw_target = fs::read_symlink(e.path(), ec);
+                    std::error_code rl_ec;
+                    fs::path raw_target = fs::read_symlink(e.path(), rl_ec);
+                    if (rl_ec) {
+                        return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", "Failed reading symlink: " + rl_ec.message());
+                    }
                     fs::path resolved_target = raw_target.is_absolute() ? raw_target : (e.path().parent_path() / raw_target);
-                    fs::path tmp = ctx.project_root / ".godot_pm" / "tmp" / (name + "_deref");
+                    std::string nonce = std::to_string(next_tmp_seq());
+                    fs::path tmp = ctx.project_root / ".godot_pm" / "tmp" / (name + "_nonce_" + nonce);
                     std::string rerr;
                     safe_remove_path(tmp, rerr);
                     fs::create_directories(tmp.parent_path(), ec);
@@ -333,7 +447,7 @@ CommandResult cmd_export_prepare(const RequestContext& ctx) {
                         safe_remove_path(tmp, rerr);
                         return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", "Dereference copy failed: " + ec.message());
                     }
-                    fs::path backup = ctx.project_root / ".godot_pm" / "backup" / (name + "_deref_backup");
+                    fs::path backup = ctx.project_root / ".godot_pm" / "backup" / (name + "_nonce_" + nonce);
                     if (!atomic_swap_directory(tmp, e.path(), backup, rerr)) {
                         safe_remove_path(tmp, rerr);
                         return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", rerr);
@@ -347,10 +461,20 @@ CommandResult cmd_export_prepare(const RequestContext& ctx) {
                         auto fst = fs::symlink_status(fe.path(), fe_ec);
                         if (fe_ec || fs::is_symlink(fst) || !fs::is_regular_file(fst)) continue;
                         auto rel = fs::relative(fe.path(), e.path(), fe_ec).generic_string();
-                        fhashes.as_object_mut()[rel] = sha256_file(fe.path().string());
+                        bool ok_sha = false;
+                        std::string fsha = sha256_file(fe.path().string(), &ok_sha);
+                        if (!ok_sha) {
+                            return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", "Failed hashing dereferenced file: " + fe.path().string());
+                        }
+                        fhashes.as_object_mut()[rel] = fsha;
                     }
                     bentry.as_object_mut()["file_hashes"] = std::move(fhashes);
                     backup_map.as_object_mut()[name] = std::move(bentry);
+                    backup_dirty = true;
+                    std::string werr;
+                    if (!write_file_atomic(backup_file, dump_json(backup_map), werr)) {
+                        return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", werr);
+                    }
                 }
             }
             if (fs::is_directory(e.path(), ec)) {
@@ -361,8 +485,9 @@ CommandResult cmd_export_prepare(const RequestContext& ctx) {
                         bool in_libs = false;
                         while (std::getline(gf, line)) {
                             auto t = GdpmRcConfig::trim(line);
+                            if (t.empty() || t.front() == ';' || t.front() == '#') continue;
                             if (t == "[libraries]") { in_libs = true; continue; }
-                            if (!t.empty() && t.front() == '[') { in_libs = false; continue; }
+                            if (t.front() == '[') { in_libs = false; continue; }
                             if (in_libs) {
                                 auto eq = t.find('=');
                                 if (eq == std::string::npos) continue;
@@ -384,9 +509,7 @@ CommandResult cmd_export_prepare(const RequestContext& ctx) {
             }
         }
     }
-    if (apply_deref && !backup_map.as_object().empty()) {
-        std::string werr;
-        write_file_atomic(backup_file, dump_json(backup_map), werr);
+    if (apply_deref && backup_dirty) {
         emit_editor_reload_signal(ctx.project_root, ctx.cmd, build_manifest_hash_or_empty(ctx.project_root));
     }
     JsonValue d = JsonValue::object();

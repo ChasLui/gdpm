@@ -51,12 +51,22 @@ func _ready() -> void:
 
 func _collect_risk_files() -> PackedStringArray:
 	var project_root := ProjectSettings.globalize_path("res://")
-	var addons_dir := project_root.path_join("addons")
+	var rel := "addons"
+	var mres := ManifestScript.load_from_file(project_root.path_join("godot.json"))
+	if mres.ok:
+		var ir := str(mres.value.get("install_root", "res://addons"))
+		if ir.begins_with("res://") and ir.length() > 6:
+			rel = ir.substr(6)
+	var addons_dir := project_root.path_join(rel)
 	var hits := PackedStringArray()
-	_scan_risk_dir(addons_dir, addons_dir, hits)
+	var visited: Dictionary = {}
+	_scan_risk_dir(addons_dir, addons_dir, hits, visited, 0)
 	return hits
 
-func _scan_risk_dir(root_dir: String, cur_dir: String, hits: PackedStringArray) -> void:
+func _scan_risk_dir(root_dir: String, cur_dir: String, hits: PackedStringArray, visited: Dictionary, depth: int) -> void:
+	if depth > 32 or visited.has(cur_dir):
+		return
+	visited[cur_dir] = true
 	var d := DirAccess.open(cur_dir)
 	if d == null:
 		return
@@ -65,8 +75,11 @@ func _scan_risk_dir(root_dir: String, cur_dir: String, hits: PackedStringArray) 
 	while not name.is_empty():
 		if name != "." and name != "..":
 			var child := cur_dir.path_join(name)
+			if d.is_link(name):
+				name = d.get_next()
+				continue
 			if d.current_is_dir():
-				_scan_risk_dir(root_dir, child, hits)
+				_scan_risk_dir(root_dir, child, hits, visited, depth + 1)
 			elif name.ends_with(".gdextension"):
 				hits.append(child.substr(root_dir.length()).trim_prefix("/"))
 			elif name.ends_with(".gd"):

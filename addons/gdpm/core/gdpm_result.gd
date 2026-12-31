@@ -15,30 +15,50 @@ static var _re_cookie: RegEx = null
 static var _re_query: RegEx = null
 static var _re_tok: RegEx = null
 static var _re_url: RegEx = null
+static var _re_pem: RegEx = null
+static var _re_json_kv: RegEx = null
 
 static func _ensure_regexes() -> void:
 	if _re_auth != null:
 		return
 	_re_auth = RegEx.new()
-	_re_auth.compile("(?i)\\b(authorization|proxy-authorization):\\s*(?:(?:bearer|basic|token|digest|apikey|api-key|negotiate|ntlm|aws4-hmac-sha256)\\s+)?[^\\s;,\"']+")
+	_re_auth.compile("(?i)\\b(authorization|proxy-authorization):\\s*(?:(?:bearer|basic|token|digest|apikey|api-key|negotiate|ntlm|aws4-hmac-sha256)\\s+)?(?:\"[^\"]*\"|[^\\r\\n;,]+)")
 	_re_cookie = RegEx.new()
 	_re_cookie.compile("(?i)\\b(set-cookie|cookie|x-api-key|private-token):\\s*[^\\r\\n]+")
 	_re_query = RegEx.new()
-	_re_query.compile("(?i)([?&](?:token|access_token|api_key|apikey|secret|password|passwd|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token)=)[^&#\\s\"'),;]+")
+	_re_query.compile("(?i)([?&](?:token|access_token|api_key|apikey|secret|password|passwd|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token)=)[^&#\\s\"')]+")
 	_re_tok = RegEx.new()
 	_re_tok.compile("\\b(?:github_pat_|glpat-|ghp_|gho_|ghu_|ghs_|ghr_|sk-proj-|sk-)[A-Za-z0-9_-]{8,}")
 	_re_url = RegEx.new()
-	_re_url.compile("([a-zA-Z][a-zA-Z0-9+.-]*://)[^\\s/?#@\"']+@")
+	_re_url.compile("([a-zA-Z][a-zA-Z0-9+.-]*://)[^\\s/?#\"]+@")
+	_re_pem = RegEx.new()
+	_re_pem.compile("-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\\s\\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)")
+	_re_json_kv = RegEx.new()
+	_re_json_kv.compile("(?i)(\"(?:authorization|proxy-authorization|cookie|set-cookie|token|access_token|refresh_token|id_token|api_key|apikey|secret|client_secret|password|passwd|private_key|private-token|x-api-key|bearer|[a-z0-9_-]*(?:_token|_secret|_password|_api_key))\"\\s*:\\s*)(\"(?:\\\\.|[^\"\\\\])*\"|[^,}\\]]+)")
 
 static func redact_secrets(text: String) -> String:
 	_ensure_regexes()
 	var out := text
+	out = _re_pem.sub(out, "[REDACTED_PRIVATE_KEY]", true)
 	out = _re_cookie.sub(out, "$1: [REDACTED]", true)
 	out = _re_auth.sub(out, "$1: [REDACTED]", true)
+	out = _re_json_kv.sub(out, "$1\"[REDACTED]\"", true)
 	out = _re_query.sub(out, "$1[REDACTED]", true)
 	out = _re_tok.sub(out, "[REDACTED_TOKEN]", true)
 	out = _re_url.sub(out, "$1[REDACTED]@", true)
 	return out
+
+static func _is_sensitive_key(key: String) -> bool:
+	var low := key.to_lower()
+	if low in [
+		"authorization", "proxy-authorization", "cookie", "set-cookie",
+		"token", "access_token", "refresh_token", "id_token",
+		"api_key", "apikey", "secret", "client_secret",
+		"password", "passwd", "private_key", "private-token",
+		"x-api-key", "bearer",
+	]:
+		return true
+	return low.ends_with("_token") or low.ends_with("_secret") or low.ends_with("_password") or low.ends_with("_api_key")
 
 static func _redact_variant(val: Variant) -> Variant:
 	var kind := typeof(val)
@@ -52,7 +72,10 @@ static func _redact_variant(val: Variant) -> Variant:
 	if kind == TYPE_DICTIONARY:
 		var out_dict: Dictionary = {}
 		for key in val.keys():
-			out_dict[key] = _redact_variant(val[key])
+			if _is_sensitive_key(str(key)):
+				out_dict[key] = "[REDACTED]"
+			else:
+				out_dict[key] = _redact_variant(val[key])
 		return out_dict
 	return val
 
@@ -107,7 +130,7 @@ static func default_remediation(code: String) -> Array[Dictionary]:
 			action = "check_network_or_offline"
 			desc = "Check connectivity, .gdpmrc mirrors, or retry using --offline with a populated CAS."
 			cmd = "gdpm ci-install --offline"
-			safe_auto = true
+			safe_auto = false
 		"ERR_SCHEMA_INVALID":
 			action = "fix_registry_payload"
 			desc = "Verify the upstream registry index or package metadata returns valid JSON matching schemas/v1."
@@ -196,7 +219,7 @@ func to_envelope(command: String, duration_ms: int) -> Dictionary:
 		"warnings": safe_warnings,
 	}
 	if ok:
-		env["data"] = value
+		env["data"] = _redact_variant(value)
 		env["error"] = null
 	else:
 		env["data"] = null

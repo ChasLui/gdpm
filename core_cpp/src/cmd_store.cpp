@@ -1,9 +1,11 @@
 #include "engine_internal.hpp"
 #include "gdpmrc.hpp"
+#include "schema_validator.hpp"
 #include "sha256.hpp"
 #include "zip_guard.hpp"
 #include <algorithm>
 #include <limits>
+#include <sstream>
 #if !defined(__EMSCRIPTEN__)
 #include <mutex>
 #include <thread>
@@ -27,15 +29,20 @@ CommandResult cmd_store(const RequestContext& ctx) {
         uint64_t obj_count = 0, total_bytes = 0, proj_count = 0;
         if (fs::exists(store_root / "files", ec)) {
             for (const auto& entry : fs::recursive_directory_iterator(store_root / "files", ec)) {
-                if (entry.is_regular_file(ec)) {
-                    ++obj_count;
-                    total_bytes += entry.file_size(ec);
-                }
+                std::error_code st_ec;
+                auto st = fs::symlink_status(entry.path(), st_ec);
+                if (st_ec || fs::is_symlink(st) || !fs::is_regular_file(st)) continue;
+                ++obj_count;
+                total_bytes += fs::file_size(entry.path(), st_ec);
             }
         }
         if (fs::exists(store_root / "projects", ec)) {
             for (const auto& entry : fs::directory_iterator(store_root / "projects", ec)) {
-                if (entry.path().extension() == ".json") ++proj_count;
+                std::error_code st_ec;
+                auto st = fs::symlink_status(entry.path(), st_ec);
+                if (!st_ec && !fs::is_symlink(st) && fs::is_regular_file(st) && entry.path().extension() == ".json") {
+                    ++proj_count;
+                }
             }
         }
         JsonValue d = JsonValue::object();
@@ -50,72 +57,93 @@ CommandResult cmd_store(const RequestContext& ctx) {
         bool quarantine = ctx.req.get_bool("quarantine", false);
         bool repair = ctx.req.get_bool("repair", false);
         std::vector<fs::path> blobs;
+        std::vector<std::string> bad_list;
         if (fs::exists(store_root / "files", ec)) {
             for (const auto& entry : fs::recursive_directory_iterator(store_root / "files", ec)) {
-                if (entry.is_regular_file(ec)) blobs.push_back(entry.path());
+                std::error_code st_ec;
+                auto st = fs::symlink_status(entry.path(), st_ec);
+                if (st_ec) continue;
+                if (fs::is_symlink(st)) {
+                    bad_list.push_back(entry.path().filename().string());
+                    continue;
+                }
+                if (fs::is_regular_file(st)) blobs.push_back(entry.path());
             }
         }
-        std::vector<std::string> bad_list;
-        if (!blobs.empty()) {
+        if (fast) {
             ctx.emit_progress("verify", 0, static_cast<uint64_t>(blobs.size()));
-            if (fast) {
-                std::string lock_raw;
-                if (read_file_text(ctx.project_root / "godot-lock.json", lock_raw)) {
-                    try {
-                        JsonValue lock_doc = parse_json(lock_raw);
-                        if (lock_doc.contains("packages") && lock_doc.at_or_null("packages").is_object()) {
-                            for (const auto& [_, pkg_meta] : lock_doc.at_or_null("packages").as_object()) {
-                                if (!pkg_meta.contains("files") || !pkg_meta.at_or_null("files").is_object()) continue;
-                                for (const auto& [__, fmeta] : pkg_meta.at_or_null("files").as_object()) {
-                                    std::string fsha = fmeta.get_string("sha256");
-                                    int64_t expected_size = fmeta.get_int("size", -1);
-                                    fs::path bp = cas_blob_path(store_root, fsha);
-                                    std::error_code fec;
-                                    if (bp.empty() || !fs::is_regular_file(bp, fec)) {
-                                        bad_list.push_back(fsha);
-                                    } else if (expected_size >= 0 && static_cast<int64_t>(fs::file_size(bp, fec)) != expected_size) {
-                                        bad_list.push_back(fsha);
-                                    }
+            std::string lock_raw;
+            if (read_file_text(ctx.project_root / "godot-lock.json", lock_raw)) {
+                try {
+                    JsonValue lock_doc = parse_json(lock_raw);
+                    if (lock_doc.is_object() && lock_doc.contains("packages") && lock_doc.at_or_null("packages").is_object()) {
+                        for (const auto& [_, pkg_meta] : lock_doc.at_or_null("packages").as_object()) {
+                            if (!pkg_meta.is_object() || !pkg_meta.contains("files") || !pkg_meta.at_or_null("files").is_object()) continue;
+                            for (const auto& [__, fmeta] : pkg_meta.at_or_null("files").as_object()) {
+                                std::string fsha = fmeta.get_string("sha256");
+                                int64_t expected_size = fmeta.get_int("size", -1);
+                                fs::path bp = cas_blob_path(store_root, fsha);
+                                std::error_code fec;
+                                auto bst = bp.empty() ? fs::file_status{} : fs::symlink_status(bp, fec);
+                                if (bp.empty() || fec || fs::is_symlink(bst) || !fs::is_regular_file(bst)) {
+                                    bad_list.push_back(fsha);
+                                } else if (expected_size >= 0 && static_cast<int64_t>(fs::file_size(bp, fec)) != expected_size) {
+                                    bad_list.push_back(fsha);
                                 }
                             }
                         }
-                    } catch (...) {}
-                }
-            } else {
-#if defined(__EMSCRIPTEN__)
-                for (const auto& bp : blobs) {
-                    std::string expected = bp.parent_path().filename().string() + bp.filename().string();
-                    bool ok_read = false;
-                    std::string actual = sha256_file(bp.string(), &ok_read);
-                    if (!ok_read || actual != expected) {
-                        bad_list.push_back(expected);
                     }
-                }
-#else
-                unsigned int n_threads = std::min<unsigned int>(std::max<unsigned int>(1, std::thread::hardware_concurrency()), 8);
-                n_threads = std::min<unsigned int>(n_threads, static_cast<unsigned int>(blobs.size()));
-                std::atomic<size_t> next_idx{0};
-                std::mutex bad_mu;
-                std::vector<std::thread> workers;
-                for (unsigned int t = 0; t < n_threads; ++t) {
-                    workers.emplace_back([&]() {
-                        while (true) {
-                            size_t i = next_idx.fetch_add(1);
-                            if (i >= blobs.size()) break;
-                            const auto& bp = blobs[i];
-                            std::string expected = bp.parent_path().filename().string() + bp.filename().string();
-                            bool ok_read = false;
-                            std::string actual = sha256_file(bp.string(), &ok_read);
-                            if (!ok_read || actual != expected) {
-                                std::lock_guard<std::mutex> lk(bad_mu);
-                                bad_list.push_back(expected);
-                            }
-                        }
-                    });
-                }
-                for (auto& w : workers) w.join();
-#endif
+                } catch (...) {}
             }
+            ctx.emit_progress("verify", static_cast<uint64_t>(blobs.size()), static_cast<uint64_t>(blobs.size()));
+        } else if (!blobs.empty()) {
+            ctx.emit_progress("verify", 0, static_cast<uint64_t>(blobs.size()));
+#if defined(__EMSCRIPTEN__)
+            for (const auto& bp : blobs) {
+                std::string pdir = bp.parent_path().filename().string();
+                std::string fname = bp.filename().string();
+                std::string expected = pdir + fname;
+                if (pdir.size() != 2 || fname.size() != 62 || !is_hex64(expected)) {
+                    bad_list.push_back(expected);
+                    continue;
+                }
+                bool ok_read = false;
+                std::string actual = sha256_file(bp.string(), &ok_read);
+                if (!ok_read || actual != expected) {
+                    bad_list.push_back(expected);
+                }
+            }
+#else
+            unsigned int n_threads = std::min<unsigned int>(std::max<unsigned int>(1, std::thread::hardware_concurrency()), 8);
+            n_threads = std::min<unsigned int>(n_threads, static_cast<unsigned int>(blobs.size()));
+            std::atomic<size_t> next_idx{0};
+            std::mutex bad_mu;
+            std::vector<std::thread> workers;
+            for (unsigned int t = 0; t < n_threads; ++t) {
+                workers.emplace_back([&]() {
+                    while (true) {
+                        size_t i = next_idx.fetch_add(1);
+                        if (i >= blobs.size()) break;
+                        const auto& bp = blobs[i];
+                        std::string pdir = bp.parent_path().filename().string();
+                        std::string fname = bp.filename().string();
+                        std::string expected = pdir + fname;
+                        if (pdir.size() != 2 || fname.size() != 62 || !is_hex64(expected)) {
+                            std::lock_guard<std::mutex> lk(bad_mu);
+                            bad_list.push_back(expected);
+                            continue;
+                        }
+                        bool ok_read = false;
+                        std::string actual = sha256_file(bp.string(), &ok_read);
+                        if (!ok_read || actual != expected) {
+                            std::lock_guard<std::mutex> lk(bad_mu);
+                            bad_list.push_back(expected);
+                        }
+                    }
+                });
+            }
+            for (auto& w : workers) w.join();
+#endif
             ctx.emit_progress("verify", static_cast<uint64_t>(blobs.size()), static_cast<uint64_t>(blobs.size()));
         }
         std::sort(bad_list.begin(), bad_list.end());
@@ -123,14 +151,27 @@ CommandResult cmd_store(const RequestContext& ctx) {
         if (!bad_list.empty()) {
             std::set<std::string> bad_set(bad_list.begin(), bad_list.end());
             JsonValue quarantined = JsonValue::array();
+            ScopedFileLock slock;
             if (quarantine || repair) {
+                std::string slerr;
+                if (!slock.lock(store_root / ".lock", slerr)) {
+                    return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED", slerr);
+                }
+                fs::path trees_dir = store_root / "trees";
+                if (fs::exists(trees_dir, ec)) {
+                    std::string rerr;
+                    for (const auto& te : fs::directory_iterator(trees_dir, ec)) {
+                        safe_remove_path(te.path(), rerr);
+                    }
+                }
                 fs::path qdir = store_root / "quarantine";
                 fs::create_directories(qdir, ec);
                 for (const auto& bad_sha : bad_list) {
+                    if (!is_hex64(bad_sha)) continue;
                     fs::path src_blob = cas_blob_path(store_root, bad_sha);
                     fs::path dst_q = qdir / bad_sha;
                     std::error_code qec;
-                    if (!src_blob.empty() && fs::exists(src_blob, qec)) {
+                    if (!src_blob.empty() && fs::exists(fs::symlink_status(src_blob, qec))) {
 #if !defined(_WIN32)
                         ::chmod(src_blob.c_str(), 0644);
 #else
@@ -149,16 +190,14 @@ CommandResult cmd_store(const RequestContext& ctx) {
             }
             int64_t repaired_count = 0;
             if (repair) {
-                ScopedFileLock slock;
-                std::string slerr;
-                slock.lock(store_root / ".lock", slerr);
                 std::string lock_raw;
                 if (read_file_text(ctx.project_root / "godot-lock.json", lock_raw)) {
                     try {
                         JsonValue lock_doc = parse_json(lock_raw);
                         GdpmRcConfig rc = GdpmRcConfig::load(ctx.project_root);
-                        if (lock_doc.contains("packages") && lock_doc.at_or_null("packages").is_object()) {
+                        if (lock_doc.is_object() && lock_doc.contains("packages") && lock_doc.at_or_null("packages").is_object()) {
                             for (const auto& [pkg_id, pkg_meta] : lock_doc.at_or_null("packages").as_object()) {
+                                if (!is_valid_pkg_id(pkg_id) || !pkg_meta.is_object()) continue;
                                 if (!pkg_meta.contains("files") || !pkg_meta.at_or_null("files").is_object()) continue;
                                 bool needs_repair = false;
                                 for (const auto& [_, fmeta] : pkg_meta.at_or_null("files").as_object()) {
@@ -170,16 +209,45 @@ CommandResult cmd_store(const RequestContext& ctx) {
                                 if (!needs_repair) continue;
                                 std::string dl_url = pkg_meta.at_or_null("download").get_string("url");
                                 std::string arch_sha = pkg_meta.at_or_null("download").get_string("archive_sha256");
+                                std::string reg_alias = pkg_meta.at_or_null("resolved_from").get_string("registry");
                                 std::string reg_url = pkg_meta.at_or_null("resolved_from").get_string("registry_url");
-                                if (reg_url.empty()) reg_url = pkg_meta.at_or_null("resolved_from").get_string("bridge_registry_url");
+                                if (reg_url.empty()) {
+                                    reg_alias = pkg_meta.at_or_null("resolved_from").get_string("bridge_registry");
+                                    reg_url = pkg_meta.at_or_null("resolved_from").get_string("bridge_registry_url");
+                                }
                                 std::string src_kind = pkg_meta.get_string("source", "registry");
                                 bool remote_origin = reg_url.empty()
                                     ? (src_kind != "local")
                                     : is_remote_origin_url(reg_url, rc.mirrors);
                                 if (dl_url.empty() || (remote_origin && is_file_url(dl_url))) continue;
+                                bool reg_m = false, dl_m = false;
+                                std::string eff_reg = reg_url.empty() ? "" : rewrite_mirror_url(reg_url, rc.mirrors, reg_m);
+                                std::string eff_dl = rewrite_mirror_url(dl_url, rc.mirrors, dl_m);
+                                if (!eff_reg.empty() && extract_scheme_lower(eff_reg) == "https" &&
+                                    extract_scheme_lower(eff_dl) == "http") {
+                                    continue;
+                                }
+                                std::map<std::string, std::string> dl_hdrs;
+                                std::string dl_ca;
+                                if (src_kind == "github" && !rc.github_token.empty() &&
+                                    extract_scheme_lower(eff_dl) == "https") {
+                                    std::string dh = extract_host_only(eff_dl);
+                                    if (dh == "github.com" || dh == "api.github.com" || dh == "codeload.github.com") {
+                                        dl_hdrs["Authorization"] = "Bearer " + rc.github_token;
+                                    }
+                                } else if (!eff_reg.empty() &&
+                                           extract_scheme_lower(eff_dl) == extract_scheme_lower(eff_reg) &&
+                                           extract_host_port(eff_dl) == extract_host_port(eff_reg)) {
+                                    if (auto it = rc.registry_tokens.find(reg_alias); it != rc.registry_tokens.end() && !it->second.empty()) {
+                                        dl_hdrs["Authorization"] = "Bearer " + it->second;
+                                    }
+                                    if (auto cit = rc.registry_ca_bundles.find(reg_alias); cit != rc.registry_ca_bundles.end()) {
+                                        dl_ca = cit->second;
+                                    }
+                                }
                                 fs::path tmp_zip = ctx.project_root / ".godot_pm" / "tmp" / (pkg_id + ".repair.zip");
                                 fs::create_directories(tmp_zip.parent_path(), ec);
-                                auto dl_resp = http_get(dl_url, {}, tmp_zip.string(), rc.mirrors, rc.request_timeout_sec, "", rc.max_retries);
+                                auto dl_resp = http_get(dl_url, dl_hdrs, tmp_zip.string(), rc.mirrors, rc.request_timeout_sec, dl_ca, rc.max_retries);
                                 if (!dl_resp.error.empty() || dl_resp.status_code != 200) {
                                     fs::remove(tmp_zip, ec);
                                     continue;
@@ -250,27 +318,47 @@ CommandResult cmd_store(const RequestContext& ctx) {
     std::set<std::string> live_hashes, live_trees;
     if (fs::exists(store_root / "projects", ec)) {
         for (const auto& pe : fs::directory_iterator(store_root / "projects", ec)) {
+            std::error_code st_ec;
+            auto st = fs::symlink_status(pe.path(), st_ec);
+            if (st_ec || fs::is_symlink(st) || !fs::is_regular_file(st)) continue;
+            if (pe.path().extension() != ".json") continue;
             std::string praw;
-            if (!read_file_text(pe.path(), praw)) continue;
+            if (!read_file_text(pe.path(), praw)) {
+                return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED",
+                    "Aborting prune: unreadable project reference file " + pe.path().string());
+            }
+            JsonValue pj;
             try {
-                JsonValue pj = parse_json(praw);
-                fs::path lf = pj.get_string("lockfile");
-                std::error_code lf_ec;
-                bool exists = fs::exists(lf, lf_ec);
-                if (!lf_ec && !exists) {
-                    if (!ctx.dry_run) {
-                        std::error_code rm_ec;
-                        fs::remove(pe.path(), rm_ec);
-                    }
-                    continue;
+                pj = parse_json(praw);
+            } catch (const std::exception& e) {
+                return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED",
+                    "Aborting prune: corrupt project reference file " + pe.path().string() + ": " + e.what());
+            }
+            if (!pj.is_object() || !pj.contains("lockfile") || !pj.at_or_null("lockfile").is_string() ||
+                pj.get_string("lockfile").empty()) {
+                return CommandResult::fail(ctx.cmd, 6, "ERR_FS_IO_FAILED",
+                    "Aborting prune: invalid project reference schema in " + pe.path().string());
+            }
+            fs::path lf = pj.get_string("lockfile");
+            std::error_code lf_ec;
+            bool exists = fs::exists(lf, lf_ec);
+            if (!lf_ec && !exists) {
+                if (!ctx.dry_run) {
+                    std::error_code rm_ec;
+                    fs::remove(pe.path(), rm_ec);
                 }
-                if (pj.contains("referenced_hashes") && pj.at_or_null("referenced_hashes").is_array()) {
-                    for (const auto& h : pj.at_or_null("referenced_hashes").as_array()) live_hashes.insert(h.as_string());
+                continue;
+            }
+            if (pj.contains("referenced_hashes") && pj.at_or_null("referenced_hashes").is_array()) {
+                for (const auto& h : pj.at_or_null("referenced_hashes").as_array()) {
+                    if (h.is_string()) live_hashes.insert(h.as_string());
                 }
-                if (pj.contains("referenced_trees") && pj.at_or_null("referenced_trees").is_array()) {
-                    for (const auto& t : pj.at_or_null("referenced_trees").as_array()) live_trees.insert(t.as_string());
+            }
+            if (pj.contains("referenced_trees") && pj.at_or_null("referenced_trees").is_array()) {
+                for (const auto& t : pj.at_or_null("referenced_trees").as_array()) {
+                    if (t.is_string()) live_trees.insert(t.as_string());
                 }
-            } catch (...) {}
+            }
         }
     }
     uint64_t pruned = 0, pruned_trees = 0, pruned_tmp = 0, pruned_dlx = 0, retained_window = 0, retained_nlink = 0;
@@ -283,17 +371,6 @@ CommandResult cmd_store(const RequestContext& ctx) {
 #endif
         return fs::remove(p, rm_ec) && !rm_ec;
     };
-    if (fs::exists(store_root / "files", ec)) {
-        for (const auto& entry : fs::recursive_directory_iterator(store_root / "files", ec)) {
-            if (!entry.is_regular_file(ec)) continue;
-            std::string h = entry.path().parent_path().filename().string() + entry.path().filename().string();
-            if (live_hashes.count(h)) continue;
-            if (get_link_count(entry.path()) > 1) { ++retained_nlink; continue; }
-            int64_t age = file_age_seconds(entry.path());
-            if (age < kActiveWindowSec || age < ttl_sec) { ++retained_window; continue; }
-            if (remove_file_checked(entry.path())) ++pruned;
-        }
-    }
     if (fs::exists(store_root / "trees", ec)) {
         for (const auto& te : fs::directory_iterator(store_root / "trees", ec)) {
             std::string tname = te.path().filename().string();
@@ -302,6 +379,19 @@ CommandResult cmd_store(const RequestContext& ctx) {
             if (age < kActiveWindowSec || age < ttl_sec) { ++retained_window; continue; }
             std::string rerr;
             if (ctx.dry_run || safe_remove_path(te.path(), rerr)) ++pruned_trees;
+        }
+    }
+    if (fs::exists(store_root / "files", ec)) {
+        for (const auto& entry : fs::recursive_directory_iterator(store_root / "files", ec)) {
+            std::error_code st_ec;
+            auto st = fs::symlink_status(entry.path(), st_ec);
+            if (st_ec || fs::is_symlink(st) || !fs::is_regular_file(st)) continue;
+            std::string h = entry.path().parent_path().filename().string() + entry.path().filename().string();
+            if (live_hashes.count(h)) continue;
+            if (get_link_count(entry.path()) > 1) { ++retained_nlink; continue; }
+            int64_t age = file_age_seconds(entry.path());
+            if (age < kActiveWindowSec || age < ttl_sec) { ++retained_window; continue; }
+            if (remove_file_checked(entry.path())) ++pruned;
         }
     }
     if (fs::exists(store_root / "tmp", ec)) {
@@ -317,11 +407,39 @@ CommandResult cmd_store(const RequestContext& ctx) {
         : (ctx.project_root / ".godot_pm" / "dlx_cache");
     if (fs::exists(dlx_cache, ec) && fs::is_directory(dlx_cache, ec)) {
         for (const auto& dlx_entry : fs::directory_iterator(dlx_cache, ec)) {
-            if (!dlx_entry.is_directory(ec)) continue;
+            std::error_code st_ec;
+            auto st = fs::symlink_status(dlx_entry.path(), st_ec);
+            if (st_ec || fs::is_symlink(st) || !fs::is_directory(st)) continue;
             int64_t age = file_age_seconds(dlx_entry.path());
             if (age < kActiveWindowSec || age < ttl_sec) { ++retained_window; continue; }
             std::string rerr;
             if (ctx.dry_run || safe_remove_path(dlx_entry.path(), rerr)) ++pruned_dlx;
+        }
+        if (!ctx.dry_run && pruned_dlx > 0) {
+            fs::path fast_idx = dlx_cache / "fast_index.tsv";
+            std::string raw_idx;
+            if (read_file_text(fast_idx, raw_idx)) {
+                ScopedFileLock dlock;
+                std::string dlerr;
+                if (dlock.lock(dlx_cache / ".lock", dlerr)) {
+                    std::stringstream ss(raw_idx);
+                    std::string line, out;
+                    while (std::getline(ss, line)) {
+                        if (line.empty()) continue;
+                        std::vector<std::string> cols;
+                        std::stringstream ls(line);
+                        std::string cell;
+                        while (std::getline(ls, cell, '\t')) cols.push_back(cell);
+                        std::error_code fec;
+                        if (cols.size() >= 3 && fs::exists(cols[2], fec)) {
+                            out += line;
+                            out.push_back('\n');
+                        }
+                    }
+                    std::string werr;
+                    write_file_atomic(fast_idx, out, werr);
+                }
+            }
         }
     }
     JsonValue d = JsonValue::object();

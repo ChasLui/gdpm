@@ -6,12 +6,24 @@ import sys
 from pathlib import Path
 from typing import Dict, List
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
 
 def build_enriched_env() -> Dict[str, str]:
     env = dict(os.environ)
     existing_raw = env.get("PATH", "")
     existing_parts = [part for part in existing_raw.split(os.pathsep) if part]
+    venv_dirs: List[str] = []
+    active_venv = env.get("VIRTUAL_ENV", "").strip()
+    if active_venv:
+        venv_bin = Path(active_venv) / ("Scripts" if os.name == "nt" else "bin")
+        if venv_bin.is_dir():
+            venv_dirs.append(str(venv_bin))
+    repo_venv_bin = REPO_ROOT / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+    if repo_venv_bin.is_dir():
+        venv_dirs.append(str(repo_venv_bin))
     preferred_dirs = [
+        *venv_dirs,
         str(Path.home() / ".local" / "share" / "mise" / "shims"),
         str(Path.home() / ".pyenv" / "shims"),
         "/opt/homebrew/bin",
@@ -57,6 +69,7 @@ def resolve_python311(env: Dict[str, str]) -> str:
     path_val = env.get("PATH", "")
     raw_candidates = [
         shutil.which("python3", path=path_val),
+        shutil.which("python", path=path_val) if os.name == "nt" else None,
         shutil.which("python3.13", path=path_val),
         shutil.which("python3.12", path=path_val),
         shutil.which("python3.11", path=path_val),
@@ -81,15 +94,24 @@ def resolve_tool(tool_name: str, env: Dict[str, str]) -> str:
     return shutil.which(tool_name, path=env.get("PATH", "")) or tool_name
 
 
-def exec_or_run(argv: List[str], env: Dict[str, str]) -> None:
-    if os.name != "nt":
-        os.execve(argv[0], argv, env)
-    sys.exit(subprocess.call(argv, env=env))
+def exec_or_run(argv: List[str], env: Dict[str, str], cwd: Path = REPO_ROOT) -> None:
+    try:
+        if os.name != "nt":
+            os.chdir(cwd)
+            os.execve(argv[0], argv, env)
+        sys.exit(subprocess.call(argv, cwd=cwd, env=env))
+    except OSError as error:
+        sys.stderr.write(f"paseo_run.py: failed to execute {argv[0]!r}: {error}\n")
+        sys.exit(127)
 
 
-def run_sequence(commands: List[List[str]], env: Dict[str, str]) -> int:
+def run_sequence(commands: List[List[str]], env: Dict[str, str], cwd: Path = REPO_ROOT) -> int:
     for argv in commands:
-        code = subprocess.call(argv, env=env)
+        try:
+            code = subprocess.call(argv, cwd=cwd, env=env)
+        except OSError as error:
+            sys.stderr.write(f"paseo_run.py: failed to execute {argv[0]!r}: {error}\n")
+            return 127
         if code != 0:
             return code
     return 0
@@ -106,14 +128,14 @@ def main() -> int:
             sys.stderr.write("Usage: paseo_run.py py <script> [args...]\n")
             return 2
         py_bin = resolve_python311(env)
-        exec_or_run([py_bin, *sys.argv[2:]], env)
+        exec_or_run([py_bin, *sys.argv[2:]], env, cwd=Path.cwd())
         return 0
     if action == "test-wasm":
         node_bin = resolve_tool("node", env)
         return run_sequence(
             [
-                [node_bin, "tests/test_wasm_runtime.mjs", "build/wasm"],
-                [node_bin, "tests/test_opfs_vfs.mjs", "build/wasm"],
+                [node_bin, str(REPO_ROOT / "tests/test_wasm_runtime.mjs"), str(REPO_ROOT / "build/wasm")],
+                [node_bin, str(REPO_ROOT / "tests/test_opfs_vfs.mjs"), str(REPO_ROOT / "build/wasm")],
             ],
             env,
         )
@@ -131,8 +153,8 @@ def main() -> int:
         py_bin = resolve_python311(env)
         return run_sequence(
             [
-                [py_bin, "scripts/sync_embedded_schemas.py", "--write"],
-                [py_bin, "scripts/generate_docs.py", "--write"],
+                [py_bin, str(REPO_ROOT / "scripts/sync_embedded_schemas.py"), "--write"],
+                [py_bin, str(REPO_ROOT / "scripts/generate_docs.py"), "--write"],
             ],
             env,
         )
@@ -140,24 +162,28 @@ def main() -> int:
         py_bin = resolve_python311(env)
         port = env.get("PASEO_PORT") or "4173"
         host = env.get("HOST") or "127.0.0.1"
-        url = env.get("PASEO_URL") or f"http://127.0.0.1:{port}"
-        build_code = subprocess.call(
+        url = env.get("PASEO_URL") or f"http://{host}:{port}"
+        site_dir = str(REPO_ROOT / "_site")
+        wasm_dir = str(REPO_ROOT / "build/wasm")
+        build_code = run_sequence(
             [
-                py_bin,
-                "scripts/build_pages_site.py",
-                "--out",
-                "_site",
-                "--base-url",
-                url,
-                "--wasm-dir",
-                "build/wasm",
+                [
+                    py_bin,
+                    str(REPO_ROOT / "scripts/build_pages_site.py"),
+                    "--out",
+                    site_dir,
+                    "--base-url",
+                    url,
+                    "--wasm-dir",
+                    wasm_dir,
+                ]
             ],
-            env=env,
+            env,
         )
         if build_code != 0:
             return build_code
         exec_or_run(
-            [py_bin, "-m", "http.server", port, "--bind", host, "--directory", "_site"],
+            [py_bin, "-m", "http.server", port, "--bind", host, "--directory", site_dir],
             env,
         )
         return 0

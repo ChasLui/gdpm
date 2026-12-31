@@ -50,16 +50,16 @@ jobs:
       - name: Run Full Verification Gate
         run: |
           set -o pipefail
-          python3 scripts/verify_local.py 2>&1 | tee verify_output.log
+          python3 scripts/verify_local.py 2>&1 | tee "${RUNNER_TEMP:-/tmp}/verify_output.log"
       - name: Publish benchmark summary
         if: always()
         run: |
           {
             echo "### gdpm Verification Summary (${{ matrix.os }})"
             echo ""
-            if [ -f verify_output.log ]; then
+            if [ -f "${RUNNER_TEMP:-/tmp}/verify_output.log" ]; then
               echo '```text'
-              grep -E "(BM-01|BM-02|\[PASS\]|ALL LOCAL VERIFICATION)" verify_output.log | tail -n 30 || true
+              grep -E "(BM-01|BM-02|\[PASS\]|ALL LOCAL VERIFICATION)" "${RUNNER_TEMP:-/tmp}/verify_output.log" | tail -n 30 || true
               echo '```'
             else
               echo "No verification log captured."
@@ -70,7 +70,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verify-log-${{ matrix.os }}
-          path: verify_output.log
+          path: ${{ runner.temp }}/verify_output.log
           if-no-files-found: ignore
 
   docker-build:
