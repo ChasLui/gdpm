@@ -6,6 +6,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import _audit_common  # noqa: E402
+
 HOOK_NAMES = ("pre-commit", "commit-msg", "pre-push")
 
 GIT_CONFIG_SETTINGS = {
@@ -111,6 +116,7 @@ def parse_arguments() -> argparse.Namespace:
 
 
 def main() -> int:
+    _audit_common.configure_utf8_stdio()
     arguments = parse_arguments()
     repo_root = arguments.repo.resolve()
     if arguments.check:

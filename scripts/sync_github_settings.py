@@ -7,6 +7,11 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import _audit_common  # noqa: E402
+
 
 def run_gh_api(
     endpoint: str,
@@ -181,6 +186,7 @@ def parse_arguments() -> argparse.Namespace:
 
 
 def main() -> int:
+    _audit_common.configure_utf8_stdio()
     arguments = parse_arguments()
     spec = load_spec(arguments.config.resolve())
     repo = spec["repo"]

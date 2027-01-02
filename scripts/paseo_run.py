@@ -6,6 +6,11 @@ import sys
 from pathlib import Path
 from typing import Dict, List
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import _audit_common  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -118,6 +123,7 @@ def run_sequence(commands: List[List[str]], env: Dict[str, str], cwd: Path = REP
 
 
 def main() -> int:
+    _audit_common.configure_utf8_stdio()
     if len(sys.argv) < 2:
         sys.stderr.write("Usage: paseo_run.py <py|test-wasm|lint|docs-sync|i18n-check|pages-preview> [args...]\n")
         return 2

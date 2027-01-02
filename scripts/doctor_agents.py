@@ -16,6 +16,7 @@ except ImportError:
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+import _audit_common  # noqa: E402
 import gdpm_mcp_launcher  # noqa: E402
 
 BUILD_TOOLS = ("python3", "git", "cmake", "ninja", "godot", "markdownlint-cli2", "mermaid-lint", "docker")
@@ -173,6 +174,7 @@ def parse_arguments() -> argparse.Namespace:
 
 
 def main() -> int:
+    _audit_common.configure_utf8_stdio()
     arguments = parse_arguments()
     repo_root = arguments.repo.resolve()
     report = build_report(repo_root, portable=arguments.portable)
