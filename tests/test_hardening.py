@@ -1188,6 +1188,79 @@ def test_t92_guard_hook_and_hygiene_hardening():
     dep_issues = verify_local._audit_worker_wasm_ownership_and_registry(bad_dep_worker)
     assert any("package_details" in item and "dependencies" in item for item in dep_issues), dep_issues
 
+    assert verify_local._audit_version_ssot(REPO) == []
+    version_fixture_files = (
+        "core_cpp/src/engine.hpp",
+        "core_cpp/CMakeLists.txt",
+        "core_cpp/src/http_client.hpp",
+        "addons/gdpm/cli.gd",
+        "addons/gdpm/core/gdpm_result.gd",
+        "addons/gdpm/godot.json",
+        "addons/gdpm/plugin.cfg",
+        "addons/gdpm/ui/gdpm_panel.gd",
+        "bindings/go/gdpm_cgo.go",
+        "bindings/go/gdpm_wazero.go",
+        "bindings/nodejs/package.json",
+        "bindings/python/pyproject.toml",
+        "bindings/rust/Cargo.toml",
+        "tests/test_wasm_runtime.mjs",
+        "CHANGELOG.md",
+        "docs/zh-CN/CHANGELOG.md",
+    )
+    with tempfile.TemporaryDirectory(prefix="gdpm_t92_ver_") as ver_tmp:
+        ver_root = Path(ver_tmp)
+        for rel in version_fixture_files:
+            dst = ver_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO / rel, dst)
+        assert verify_local._audit_version_ssot(ver_root) == []
+
+        import re
+
+        eng_txt = (ver_root / "core_cpp/src/engine.hpp").read_text(encoding="utf-8")
+        ver_m = re.search(r'kGdpmVersion\s*=\s*"([^"]+)"', eng_txt)
+        assert ver_m is not None
+        live_ver = ver_m.group(1)
+
+        ua_path = ver_root / "core_cpp/src/http_client.hpp"
+        ua_orig = ua_path.read_text(encoding="utf-8")
+        ua_path.write_text(ua_orig.replace(f"gdpm/{live_ver}", "gdpm/0.0.0", 1), encoding="utf-8")
+        assert any("http_client.hpp" in item for item in verify_local._audit_version_ssot(ver_root))
+        ua_path.write_text(ua_orig, encoding="utf-8")
+
+        panel_path = ver_root / "addons/gdpm/ui/gdpm_panel.gd"
+        panel_orig = panel_path.read_text(encoding="utf-8")
+        panel_path.write_text(panel_orig.replace(f"gdpm {live_ver} | Ready", "gdpm 0.0.0 | Ready", 1), encoding="utf-8")
+        assert any("gdpm_panel.gd" in item for item in verify_local._audit_version_ssot(ver_root))
+        panel_path.write_text(panel_orig, encoding="utf-8")
+
+        cl_path = ver_root / "CHANGELOG.md"
+        cl_orig = cl_path.read_text(encoding="utf-8")
+        cl_path.write_text(cl_orig.replace(f"## [{live_ver}]", "## [0.0.0]", 1), encoding="utf-8")
+        assert any("CHANGELOG.md" in item for item in verify_local._audit_version_ssot(ver_root))
+        cl_path.write_text(cl_orig, encoding="utf-8")
+
+        wasm_manifest = ver_root / "build/wasm/manifest.json"
+        wasm_manifest.parent.mkdir(parents=True, exist_ok=True)
+        wasm_manifest.write_text(json.dumps({"core_version": "0.0.0"}), encoding="utf-8")
+        wasm_issues = verify_local._audit_version_ssot(ver_root)
+        assert any("build/wasm/manifest.json" in item and "0.0.0" in item for item in wasm_issues), wasm_issues
+
+    ascii_env = os.environ.copy()
+    ascii_env["PYTHONIOENCODING"] = "ascii:strict"
+    ascii_env["PYTHONUTF8"] = "0"
+    doc_proc = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "doctor_agents.py"), "--portable", "--json"],
+        cwd=REPO,
+        env=ascii_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert doc_proc.returncode == 0, f"T92 doctor_agents ASCII stdio failed: {doc_proc.stderr}"
+    doc_report = json.loads(doc_proc.stdout)
+    assert doc_report.get("ok") is True and isinstance(doc_report.get("harnesses"), dict), doc_report
+
     print("[PASS] T92: agent_guard_hook, pre-commit real-after-dummy secret & embedded schema sync")
 
 

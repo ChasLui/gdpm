@@ -7,6 +7,11 @@ import urllib.request
 from pathlib import Path
 import subprocess
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import _audit_common  # noqa: E402
+
 DEFAULT_INDEX_URL = "https://raw.githubusercontent.com/ChasLui/gdpm-registry/main/index.json"
 
 
@@ -17,6 +22,8 @@ def run_gdpm(gdpm_bin: Path, args: list[str], env=None) -> tuple[int, dict, str]
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
     )
     try:
@@ -38,6 +45,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    _audit_common.configure_utf8_stdio()
     args = parse_args()
     gdpm_bin = args.gdpm_bin.resolve()
     if not gdpm_bin.is_file():

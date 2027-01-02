@@ -3,6 +3,11 @@ import argparse
 import sys
 from pathlib import Path
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import _audit_common  # noqa: E402
+
 SCHEMA_SPECS = (
     ("godot", "godot.schema.json"),
     ("lock", "godot-lock.schema.json"),
@@ -80,6 +85,7 @@ def sync_embedded_schemas(repo_root: Path) -> bool:
 
 
 def main() -> int:
+    _audit_common.configure_utf8_stdio()
     repo_default = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description="Synchronize verbatim schemas/v1/*.schema.json into core_cpp/src/embedded_schemas.hpp.")
     parser.add_argument("--repo", type=Path, default=repo_default)

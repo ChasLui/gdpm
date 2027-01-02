@@ -590,6 +590,7 @@ def parse_arguments() -> argparse.Namespace:
 
 
 def main() -> int:
+    _audit_common.configure_utf8_stdio()
     arguments = parse_arguments()
     raw_input = sys.stdin.read().strip()
     if not raw_input:

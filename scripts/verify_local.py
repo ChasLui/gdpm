@@ -214,13 +214,13 @@ def _audit_cross_platform_and_structural_contracts() -> None:
 
     hook_txt = hook_file.read_text(encoding="utf-8")
     require("sync_i18n_docs" in hook_txt, "Missing sync_i18n_docs check in .githooks/pre-commit")
-    for utf8_rel in (
-        "scripts/sync_i18n_docs.py",
-        "scripts/generate_docs.py",
-        "scripts/check_docs_engineering.py",
-        "scripts/check_agent_environment.py",
-        ".githooks/pre-commit",
-    ):
+    utf8_targets = [
+        p.relative_to(REPO).as_posix()
+        for p in sorted((REPO / "scripts").glob("*.py"))
+        if p.name != "gdpm_mcp_launcher.py" and "def main(" in p.read_text(encoding="utf-8")
+    ]
+    utf8_targets.append(".githooks/pre-commit")
+    for utf8_rel in utf8_targets:
         utf8_txt = (REPO / utf8_rel).read_text(encoding="utf-8")
         require("configure_utf8_stdio" in utf8_txt, f"Missing configure_utf8_stdio in {utf8_rel}")
 
@@ -247,9 +247,19 @@ def _audit_cross_platform_and_structural_contracts() -> None:
         for flag in shared_cli_flags:
             require(f'"{flag}"' in cli_txt, f"CLI flag parity missing '{flag}' in {cli_rel}")
 
-    engine_hpp_txt = (REPO / "core_cpp/src/engine.hpp").read_text(encoding="utf-8")
+    version_issues = _audit_version_ssot(REPO)
+    require(not version_issues, "\n".join(version_issues))
+
+
+def _audit_version_ssot(repo_root: Path) -> list[str]:
+    issues: list[str] = []
+    engine_hpp_path = repo_root / "core_cpp/src/engine.hpp"
+    if not engine_hpp_path.is_file():
+        return ["Missing core_cpp/src/engine.hpp"]
+    engine_hpp_txt = engine_hpp_path.read_text(encoding="utf-8")
     ver_match = re.search(r'kGdpmVersion\s*=\s*"([^"]+)"', engine_hpp_txt)
-    require(bool(ver_match), "Missing kGdpmVersion in core_cpp/src/engine.hpp")
+    if not ver_match:
+        return ["Missing kGdpmVersion in core_cpp/src/engine.hpp"]
     expected_ver = ver_match.group(1)
     version_surfaces = (
         ("core_cpp/CMakeLists.txt", f"project(gdpm_core VERSION {expected_ver} LANGUAGES CXX)"),
@@ -267,14 +277,39 @@ def _audit_cross_platform_and_structural_contracts() -> None:
         ("tests/test_wasm_runtime.mjs", f'assert.equal(coreVersion, "{expected_ver}");'),
     )
     for ver_rel, needle in version_surfaces:
-        v_txt = (REPO / ver_rel).read_text(encoding="utf-8")
-        require(needle in v_txt, f"Version SSOT drift in {ver_rel}: expected {needle!r}")
-    panel_txt = (REPO / "addons/gdpm/ui/gdpm_panel.gd").read_text(encoding="utf-8")
-    panel_versions = re.findall(r'"gdpm ([^"| ]+) \|', panel_txt)
-    require(
-        len(panel_versions) >= 4 and all(v == expected_ver for v in panel_versions),
-        f"Version SSOT drift in addons/gdpm/ui/gdpm_panel.gd: {panel_versions} vs {expected_ver}",
-    )
+        ver_path = repo_root / ver_rel
+        if not ver_path.is_file():
+            issues.append(f"Version SSOT missing file {ver_rel}")
+            continue
+        if needle not in ver_path.read_text(encoding="utf-8"):
+            issues.append(f"Version SSOT drift in {ver_rel}: expected {needle!r}")
+    panel_path = repo_root / "addons/gdpm/ui/gdpm_panel.gd"
+    if not panel_path.is_file():
+        issues.append("Version SSOT missing file addons/gdpm/ui/gdpm_panel.gd")
+    else:
+        panel_versions = re.findall(r'"gdpm ([^"| ]+) \|', panel_path.read_text(encoding="utf-8"))
+        if len(panel_versions) < 4 or not all(v == expected_ver for v in panel_versions):
+            issues.append(f"Version SSOT drift in addons/gdpm/ui/gdpm_panel.gd: {panel_versions} vs {expected_ver}")
+    for changelog_rel in ("CHANGELOG.md", "docs/zh-CN/CHANGELOG.md"):
+        cl_path = repo_root / changelog_rel
+        if cl_path.is_file():
+            cl_txt = cl_path.read_text(encoding="utf-8")
+            if f"## [{expected_ver}]" not in cl_txt:
+                issues.append(f"Version SSOT drift in {changelog_rel}: missing '## [{expected_ver}]'")
+    wasm_manifest_path = repo_root / "build/wasm/manifest.json"
+    if wasm_manifest_path.is_file():
+        try:
+            wasm_manifest = json.loads(wasm_manifest_path.read_text(encoding="utf-8"))
+            wasm_ver = wasm_manifest.get("core_version")
+        except (OSError, json.JSONDecodeError) as error:
+            issues.append(f"Invalid build/wasm/manifest.json: {error}")
+        else:
+            if wasm_ver != expected_ver:
+                issues.append(
+                    f"Stale local build/wasm/manifest.json: core_version={wasm_ver!r}, expected {expected_ver!r} "
+                    "(rebuild with: python3 scripts/build_wasm.py --backend docker --out build/wasm)"
+                )
+    return issues
 
 
 def static_audit():

@@ -12,6 +12,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import _audit_common  # noqa: E402
 import doctor_agents  # noqa: E402
 import generate_docs  # noqa: E402
 import pages_i18n  # noqa: E402
@@ -465,6 +466,7 @@ def parse_arguments() -> argparse.Namespace:
 
 
 def main() -> int:
+    _audit_common.configure_utf8_stdio()
     arguments = parse_arguments()
     repo_root = arguments.repo.resolve()
     out_dir = arguments.out.resolve()

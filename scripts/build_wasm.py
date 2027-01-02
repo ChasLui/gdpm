@@ -213,6 +213,7 @@ def parse_arguments() -> argparse.Namespace:
 
 
 def main() -> int:
+    _audit_common.configure_utf8_stdio()
     arguments = parse_arguments()
     manifest = run_build(arguments.repo, arguments.out, arguments.backend, arguments.docker_image)
     print(
